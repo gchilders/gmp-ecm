@@ -1,4 +1,4 @@
-/* gpu_kset_20.cu: GPU ECM kernels for solo L 29..30 (even only), no
+/* gpu_kset_20.cu: GPU ECM kernels for solo L 29..30, no
    distributed L (see gpu_kset.cuh).  Copyright 2026 Greg Childers; GPL v3
    or later. */
 #define GPU_KSET 20

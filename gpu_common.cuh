@@ -27,9 +27,10 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 
 #define GPU_TPB 128
 #define GPU_SOLO_MAX_L 32
-/* above this, solo kernels only for even L (the even/odd product of
-   gpu_mont.cuh); an odd number of limbs takes the next even L */
-#define GPU_SOLO_ODD_MAX_L 16
+/* above this, solo kernels only for even L; an odd number of limbs takes
+   the next even L (all odd L have the even/odd forms of gpu_mont.cuh now,
+   so every L up to GPU_SOLO_MAX_L is compiled) */
+#define GPU_SOLO_ODD_MAX_L 32
 #define GPU_DIST_MAX_L 24
 #define GPU_WIDE_MAX_TPI 128   /* wide groups: 64 or 128 threads per curve */
 /* N must be below 2^(32n - GPU_SPARE_BITS) */

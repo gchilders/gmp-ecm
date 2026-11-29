@@ -1,4 +1,4 @@
-/* gpu_kset_14.cu: GPU ECM kernels for solo L 17..18 (even only), no
+/* gpu_kset_14.cu: GPU ECM kernels for solo L 17..18, no
    distributed L (see gpu_kset.cuh).  Copyright 2026 Greg Childers; GPL v3
    or later. */
 #define GPU_KSET 14

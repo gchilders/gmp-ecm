@@ -302,6 +302,16 @@ main (int argc, char **argv)
   run_shape<28, true> (1, iters);
   run_shape<30, true> (1, iters);
   run_shape<32, true> (1, iters);
+  run_shape<3, true> (1, iters);
+  run_shape<5, true> (1, iters);
+  run_shape<7, true> (1, iters);
+  run_shape<11, true> (1, iters);
+  run_shape<15, true> (1, iters);
+  run_shape<17, true> (1, iters);
+  run_shape<21, true> (1, iters);
+  run_shape<27, true> (1, iters);
+  run_shape<29, true> (1, iters);
+  run_shape<31, true> (1, iters);
   printf ("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures != 0;
 #endif

@@ -171,9 +171,19 @@ gpu_stage1_body (const G &g, const uint32_t * __restrict__ s_bits,
     }
 }
 
+/* minimum resident blocks per SM asked of ptxas (register cap) */
+template<int L, bool SOLO>
+struct gpu_s1_minb {
+#ifdef GPU_S1_MINB
+  static constexpr int value = GPU_S1_MINB;
+#else
+  static constexpr int value = 1;
+#endif
+};
+
 /* TPI = 1 (SOLO) or 2..32 threads per curve, within a warp */
 template<int L, bool SOLO>
-__global__ void __launch_bounds__ (GPU_TPB)
+__global__ void __launch_bounds__ (GPU_TPB, (gpu_s1_minb<L, SOLO>::value))
 gpu_stage1_kernel (const uint32_t * __restrict__ s_bits, uint64_t s_nbits,
                    uint64_t b_start, uint64_t b_count,
                    uint32_t * __restrict__ data,

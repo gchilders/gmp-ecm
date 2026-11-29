@@ -442,3 +442,81 @@ i.e. drift.  Headline 3.0410 -> 3.2846 (+8.0 %); vs baseline 2.9036 ->
 
 Correctness: check_suite PASS (full build: 22 residue comparisons, 12
 planted, test.gpuecm).
+
+### C1. Even/odd product and squaring for odd solo L (all L 3..31 solo)
+
+What (an item-C ladder-level saving: fewer limbs per number): odd L had
+only the rotating-accumulator product (gm_rows, misaligned pairs) and
+gm_sqr_solo, and above L = 16 no solo kernel at all, so an odd limb count
+ran as L + 1.  New gm_mul_eox / gm_sqr_eox (gpu_mont.cuh, additive; same
+algorithms as gm_mul_eo / gm_sqr_eo): accumulators of L + 1 entries, the
+missing multiplicand limb L counts as zero and its products are left out
+(a carry chain over it becomes two additions), L rows so R = W^L and the
+results equal the L-limb CIOS product (same quotient digits).  gm_mul /
+gm_sqr dispatch to them for solo odd L >= GM_EOX_MIN_L (3; 99 disables).
+GPU_SOLO_ODD_MAX_L 16 -> 32, so kernel sets 14-21 now also hold the odd
+L 17..31 (full build 5:50 -> 7:07).  The planner times L and L + 1 for an
+odd limb count as before and now picks the odd L everywhere: c60 1x7,
+c100 1x11, c155 1x17 (was 1x18), c200 1x21 (was 1x22), c250 1x27 (was
+1x28), c270 1x29 (was 1x30).  gm_mul_ui keeps the old one-row form.
+
+gpu_arith_test -DSOLO_ONLY with L 3, 5, 7, 11, 15, 17, 21, 27, 29, 31
+added: ALL OK.  s1_bench (20000 bits, ns per curve-bit), old odd forms
+vs new, and the even neighbour from item B:
+
+| L | 3 | 5 | 7 | 9 | 11 | 13 | 15 | 17 | 21 | 27 | 29 | 31 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| old odd | .0763 | .193 | .346 | .557 | .830 | 1.171 | 1.664 | - | - | - | - | - |
+| new odd | .0690 | .168 | .294 | .464 | .675 | 1.023 | 1.355 | 1.534 | 2.362 | 3.861 | 4.423 | 5.052 |
+| L+1 (B) | .111 | .216 | .369 | .577 | .819 | 1.162 | 1.518 | 1.698 | 2.609 | 4.194 | 4.735 | 5.325 |
+
+Registers: odd L up to 25 fit without spills (L 21: 234), L 27/29/31 spill
+24/124/176 B (255 registers).
+
+Bench `C1_oddeo` vs `B_sqr`:
+
+     size      B1 |    s1 old    s1 new      x |   c/s old   c/s new      x
+       60   3e+06 |      1.51      1.29  1.171 |   192.256   199.514  1.038
+       60 1.1e+07 |      5.51      4.70  1.172 |    54.581    57.511  1.054
+       60 4.3e+07 |     21.49     18.33  1.173 |    17.023    18.073  1.062
+       60 1.1e+08 |     54.97     46.88  1.172 |     5.465     5.776  1.057
+       60 2.6e+08 |    129.91    110.81  1.172 |     2.504     2.636  1.053
+      100   3e+06 |      3.60      2.95  1.223 |   109.463   116.227  1.062
+      100 1.1e+07 |     13.17     10.75  1.225 |    30.728    33.057  1.076
+      100 4.3e+07 |     51.43     41.96  1.225 |     9.212    10.092  1.095
+      100 1.1e+08 |    131.55    107.34  1.226 |     3.028     3.264  1.078
+      100 2.6e+08 |    310.92    253.70  1.226 |     1.394     1.523  1.092
+      155   3e+06 |      7.51      6.72  1.117 |    59.224    62.123  1.049
+      155 1.1e+07 |     27.43     24.53  1.118 |    16.394    17.194  1.049
+      155 4.3e+07 |    107.13     95.79  1.118 |     4.854     5.130  1.057
+      155 1.1e+08 |    274.06    245.03  1.118 |     1.614     1.686  1.045
+      155 2.6e+08 |    647.75    579.12  1.119 |     0.736     0.771  1.047
+      200   3e+06 |     11.51     10.38  1.109 |    40.585    42.307  1.042
+      200 1.1e+07 |     42.11     37.97  1.109 |    10.930    11.457  1.048
+      200 4.3e+07 |    164.53    148.31  1.109 |     3.270     3.455  1.056
+      200 1.1e+08 |    420.89    379.40  1.109 |     1.047     1.094  1.045
+      200 2.6e+08 |    994.77    896.72  1.109 |     0.474     0.500  1.055
+      250   3e+06 |     18.38     16.84  1.091 |    27.749    28.933  1.043
+      250 1.1e+07 |     67.29     61.63  1.092 |     7.545     7.881  1.045
+      250 4.3e+07 |    262.92    240.80  1.092 |     2.192     2.308  1.053
+      250 1.1e+08 |    672.62    616.00  1.092 |     0.725     0.756  1.042
+      250 2.6e+08 |   1589.74   1455.91  1.092 |     0.325     0.341  1.049
+      270   3e+06 |     20.74     19.38  1.070 |    25.361    26.268  1.036
+      270 1.1e+07 |     75.94     70.94  1.071 |     6.947     7.197  1.036
+      270 4.3e+07 |    296.75    277.17  1.071 |     2.013     2.095  1.040
+      270 1.1e+08 |    759.15    709.07  1.071 |     0.677     0.700  1.035
+      270 2.6e+08 |   1794.25   1675.88  1.071 |     0.304     0.315  1.036
+      300   3e+06 |     23.37     23.47  0.996 |    23.091    23.053  0.998
+      300 1.1e+07 |     85.57     85.95  0.995 |     6.344     6.328  0.998
+      300 4.3e+07 |    334.37    335.90  0.995 |     1.829     1.826  0.999
+      300 1.1e+08 |    855.39    859.31  0.995 |     0.626     0.623  0.996
+      300 2.6e+08 |   2021.73   2031.00  0.995 |     0.279     0.279  0.998
+    HEADLINE over 35 common cells: 3.2846 -> 3.4129 curves/s, speedup 1.0391x (+3.91%)
+
+Stage 1 x1.17 (c60), x1.22 (c100), x1.12 (c155), x1.11 (c200), x1.09
+(c250), x1.07 (c270); c300 (L 32, unchanged) 0.995 = noise.  Headline
+3.2846 -> 3.4129 (+3.9 %); vs baseline +17.5 %.
+
+Correctness: check_suite PASS (full build; the default shapes are now
+1x7, 1x11, 1x17, 1x21, 1x27, 1x29, 1x32; c155 BSGS planted runs on the
+solo L 17 stage-2 kernels).
