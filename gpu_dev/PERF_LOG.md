@@ -384,3 +384,147 @@ Headline 2.9036 -> 3.1354 curves/s (+7.98 %); stage 2 alone 1.176x
 Correctness: check_suite PASS (residues, planted stage-1/poly/BSGS
 factors, test.gpuecm); the change only regroups curves, every curve's
 stage 2 is the same computation.
+
+### B. Roots of F and G: solo kernels, timed shapes, window 8, solo Z/N tree
+
+Starting point (after A; nsys, c200 43e6, 38 curves, stream overlap off
+so that kernel times add up): kernels 5.12 s, of which roots step 1.53 s,
+Z/N tree levels (rt_tree_kernel, part of the roots module) 0.31 s, roots
+scalar setup 0.25 s, and the RNS polynomial work 2.4 s (k_ntt_rad 0.99,
+k_from_z 0.42, k_to_z 0.40, k_mul 0.35, k_ntt_small 0.24).  With A's
+batches the roots no longer dominate: at 11e6-43e6 they are 35-40 % of
+stage 2, at 110e6 about 55 %.  (GMPECM_S2POLY_PROF/ROOTS_PROF time with
+a sync after every phase; the overlap of the roots stream with the
+polynomial work is real but small: 4.80 s vs 4.88 s without it.)
+
+Why the step kernel ran at ~30 % of stage 1's product rate in the
+baseline: mostly fill (2 curves per sub-batch at 110e6: 2 x 2944
+instances, a quarter of the GPU; item A fixed most of that, step time per
+curve halved) and the distributed shape (TPI >= 2, chosen by the A10 rule
+"L <= 12").  Measured on the 3070 with the new timing harness, ns per
+Edwards addition GPU-wide at full fill (gpu_dev/roots_solo_bench.cu and
+rt_time_step):
+
+| limbs | solo | 2 x | 4 x | 8 x | chosen |
+|---|---|---|---|---|---|
+| 7 (c60) | 1x8 0.78-0.93 | 2x4 1.60 | 4x2 2.76 | 8x1 5.34 | solo |
+| 11 (c100) | 1x12 1.66 | 2x6 2.37 | 4x3 3.35 | 8x2 8.62 | solo |
+| 17 (c155) | 1x18 5.05 | 2x9 4.03 | 4x5 5.85 | 8x3 11.5 | 2x9 |
+| 21 (c200) | 1x22 8.26 | 2x12 6.58-7.12 | 4x6 8.15 | 8x3 11.5 | 2x12 |
+| 27 (c250) | 1x28 15.5 | 2x16 18.0 | 4x8 12.6 | 8x4 17.1 | 4x8 |
+| 29-32 (c270, c300) | 1x30/32 18.5/20.5 | 2x16 18.0 | 4x8 12.7 | 8x4 17.2 | 4x8 |
+
+The same additions with the second point in L1/L2 run at 3.9-4.1 ns at
+L = 22 (stage 1's rate: 4.2 ns for 11 products), from DRAM 6.3 ns, from
+DRAM plus the stores of the results 7.8 ns, the real step 8.2-8.7 ns:
+the solo step is bound by the DRAM traffic of the finite-difference
+tables (one point loaded and one stored per addition, 2 warps per SM
+sub-partition at 255 registers), not by arithmetic.  Instruction counts
+per addition are the same as the register-only loop (cuobjdump).
+
+What changed (gpu_roots_sb.cuh: the schoolbook kernels moved out of
+gpu_roots.cu; gpu_roots_solo.cu + gpu_roots_solo1..4.cu: solo kernels for
+even L = 4..32, compiled in parallel with gpu_roots.cu):
+
+* Solo (one thread per curve instance) kernels for setup, step, vec, and
+  the Z/N tree and transposed-evaluation levels: gpu_mont.cuh's SOLO
+  products, N and 2N from __constant__ memory (no registers; IMADs take
+  them as c[][] operands), the Edwards addition rewritten (rt_add_lean)
+  with the second point read as needed so that only P plus two numbers
+  are live; the progression tables in a 32-column blocked layout (limbs
+  at constant offsets: without it the step kernel spilled 736 bytes); the
+  solo step updates the table top-down (fd[t] += new fd[t+1]; host
+  coefficients Delta^t f(-t), rt_coeffs DESC), so the running sum stays in
+  registers, and stages the next point to add into shared memory with
+  cp.async while the current addition runs.
+* Shapes chosen by timing (rt_pick_shape: the step kernel of each TPI =
+  1..32 with the fewest limbs, at its fill, on zeros; rt_pick_zshape: the
+  Z/N tree kernel, solo vs rt_shape's choice), once per limb count;
+  GMPECM_ROOTS_PROF prints them.  Solo wins the roots at <= 12 limbs and
+  the Z/N tree at all sizes measured (c200: 3.5 vs 5.1 ns per coefficient;
+  solo also skips the products with a zero factor, half of them).
+* Fixed-base window up to 8 (was 4): w minimises (E + 2^w) K additions
+  (E coefficients per curve, K digits) within RT_WCAP (2 dF numbers per
+  curve) and a quarter of free memory; the progressions' balance target
+  uses K at w = 8.  Scalar setup time halves (c200 110e6: 1088 -> 546 ms
+  per 16 curves).
+* s2p_bytes budgets the wider table (A's memory model).
+
+Correctness: the roots are the same affine values (projective factors
+differ: other addition chains, zero digits skipped in solo, top-down
+tables), so every "Product of G(f_i)" is identical.  New
+gpu_dev/check_products.sh compares them with GMP-ECM's CPU stage 2
+(-cpustage2) on resume files of every bench size: 17 cells (3e6, 11e6 all
+sizes; 110e6 at 155/200/300 digits) PASS; check_suite PASS.
+
+Result (itemB vs itemA):
+
+```
+old: # label=itemA git=741976a+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.135392 elapsed_s=1583 noise_med=0.0021 noise_max=0.0080
+new: # label=itemB git=40fe02b+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.209741 elapsed_s=1431 noise_med=0.0020 noise_max=0.0088
+ size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
+   60   3e+06 |      1.51      1.52  0.994 |      3.31      2.97  1.116 |   207.431   222.832  1.074
+   60 1.1e+07 |      5.50      5.54  0.994 |     10.37      8.86  1.170 |    63.001    69.440  1.102
+   60 4.3e+07 |     21.48     21.61  0.994 |     32.17     27.95  1.151 |    18.641    20.178  1.082
+   60 1.1e+08 |     54.94     55.29  0.994 |     77.15     62.15  1.241 |     7.571     8.516  1.125
+   60 2.6e+08 |    129.84    130.68  0.994 |    162.76    130.31  1.249 |     3.418     3.832  1.121
+  100   3e+06 |      3.90      3.91  0.997 |      5.39      4.81  1.121 |   107.647   114.711  1.066
+  100 1.1e+07 |     14.22     14.26  0.997 |     16.50     14.48  1.139 |    32.559    34.801  1.069
+  100 4.3e+07 |     55.51     55.66  0.997 |     50.50     45.75  1.104 |     9.433     9.861  1.045
+  100 1.1e+08 |    142.00    142.38  0.997 |    128.94    104.58  1.233 |     3.691     4.049  1.097
+  100 2.6e+08 |    335.62    336.54  0.997 |    271.26    221.58  1.224 |     1.648     1.792  1.087
+  155   3e+06 |      8.68      8.69  0.999 |      9.00      8.79  1.024 |    56.556    57.220  1.012
+  155 1.1e+07 |     31.75     31.77  0.999 |     28.24     27.67  1.020 |    16.670    16.823  1.009
+  155 4.3e+07 |    124.03    124.10  0.999 |     88.31     86.41  1.022 |     4.710     4.750  1.009
+  155 1.1e+08 |    317.29    317.48  0.999 |    242.11    221.16  1.095 |     1.788     1.857  1.039
+  155 2.6e+08 |    749.92    750.42  0.999 |    507.42    476.42  1.065 |     0.795     0.815  1.025
+  200   3e+06 |     13.06     13.07  0.999 |     12.42     11.95  1.040 |    39.247    39.975  1.019
+  200 1.1e+07 |     47.79     47.81  1.000 |     41.24     39.27  1.050 |    11.232    11.484  1.022
+  200 4.3e+07 |    186.73    186.81  1.000 |    125.53    121.47  1.033 |     3.202     3.244  1.013
+  200 1.1e+08 |    477.69    477.90  1.000 |    375.07    336.32  1.115 |     1.173     1.228  1.047
+  200 2.6e+08 |   1129.05   1129.55  1.000 |    795.76    704.64  1.129 |     0.520     0.545  1.049
+  250   3e+06 |     20.83     20.98  0.993 |     18.16     16.13  1.126 |    25.643    26.943  1.051
+  250 1.1e+07 |     76.29     76.84  0.993 |     58.19     55.74  1.044 |     7.436     7.543  1.014
+  250 4.3e+07 |    298.13    300.25  0.993 |    180.03    173.97  1.035 |     2.091     2.109  1.008
+  250 1.1e+08 |    762.69    768.13  0.993 |    565.68    533.67  1.060 |     0.753     0.768  1.020
+  250 2.6e+08 |   1802.64   1815.51  0.993 |   1161.01   1059.18  1.096 |     0.337     0.348  1.031
+  270   3e+06 |     30.48     30.72  0.992 |     18.25     17.64  1.034 |    20.521    20.679  1.008
+  270 1.1e+07 |    111.61    112.47  0.992 |     61.90     60.31  1.026 |     5.763     5.788  1.004
+  270 4.3e+07 |    436.13    439.49  0.992 |    187.69    181.24  1.036 |     1.603     1.611  1.005
+  270 1.1e+08 |   1115.73   1124.35  0.992 |    588.76    544.19  1.082 |     0.587     0.599  1.022
+  270 2.6e+08 |   2637.07   2657.50  0.992 |   1193.69   1094.52  1.091 |     0.261     0.267  1.021
+  300   3e+06 |     33.91     33.92  1.000 |     19.84     19.65  1.010 |    18.605    18.667  1.003
+  300 1.1e+07 |    124.17    124.21  1.000 |     66.45     65.07  1.021 |     5.246     5.283  1.007
+  300 4.3e+07 |    485.22    485.37  1.000 |    198.76    198.13  1.003 |     1.462     1.463  1.001
+  300 1.1e+08 |   1241.32   1241.72  1.000 |    605.02    565.41  1.070 |     0.542     0.553  1.022
+  300 2.6e+08 |   2933.90   2934.90  1.000 |   1323.54   1191.29  1.111 |     0.235     0.242  1.032
+HEADLINE over 35 common cells: 3.1354 -> 3.2097 curves/s, speedup 1.0237x (+2.37%)
+```
+
+Headline 3.1354 -> 3.2097 curves/s (+2.37 %; vs baseline +10.54 %);
+stage 2 1.062x weighted (1.10-1.25x at 60/100 digits where solo wins,
+1.0-1.13x elsewhere, most at 110e6-260e6 from the window).  Well short of
+the 2x-on-roots target: on this GPU the step for 155-300 digits is
+limited by the table traffic and the 255-register occupancy, which a solo
+kernel does not remove.
+
+Tried, did not help (kept out):
+* L1 or L2 software prefetch of the next table point (prefetch.global):
+  solo step 8.74 -> 9.0-9.4 ns (worse).
+* __launch_bounds__ (128, 3) on the solo step (168 registers, 3 blocks
+  per SM): spills 1.9 KB, 13.0 ns.  Streaming stores (__stcs): no change.
+* Shared-memory staging (cp.async) of the next point: 8.55 -> 8.25 ns
+  (kept, small).
+* Top-down tables for the distributed step: 2 % slower than bottom-up
+  (1563 vs 1529 ms, c200 43e6); the distributed kernels stay bottom-up.
+* More progressions (fill = resident threads per SM by occupancy, up to
+  1024, GMPECM_ROOTS_FILL): the step kernel gets 10-34 % faster
+  (c300 11e6 1851 -> 1407 ms, c60 110e6 1086 -> 716 ms at 1024) but the
+  setup grows linearly (100 -> 343, 118 -> 421 ms) and the unprofiled
+  stage 2 is no faster (c60 110e6 3057 -> 3221 ms, c300 110e6 5524 ->
+  5686 ms, c300 11e6 4260 -> 4210 ms).  Kept at 256 per SM.
+* Item C (small NTT lengths): with A's batches the k_ntt_rad launches of
+  2^6 .. 2^9 point rows take 0.85-0.9 ms each for 37440 x 16 rows
+  (~350 GB/s, near the 448 GB/s DRAM peak), so the "10 ms fixed cost per
+  level" of the baseline profile is gone; what remains is bandwidth that
+  only fusing conversions, transforms and products per level would save.

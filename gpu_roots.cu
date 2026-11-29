@@ -83,752 +83,20 @@
 #include "gpu_mont.cuh"
 #include "gpu_nmul.cuh"
 
-/* kernels for L up to this (dev builds instantiate fewer) */
-#ifndef GPU_ROOTS_MAX_L
-#define GPU_ROOTS_MAX_L 24
-#endif
+#include "gpu_roots_sb.cuh"
 
-/* steps or digits per launch */
-#define RT_SLICE 32
-
-/* per-curve constants (Montgomery form, contiguous numbers of n limbs) */
-enum { RC_A, RC_D, RC_C1, RC_C2, RC_C3, RC_PX, RC_PY, RC_PZ, RC_PT,
-       RC_COUNT };
-
-/* modes of rt_vec_kernel */
-enum { RV_UP, RV_DOWN, RV_FINAL };
-
-template<int L>
-struct rt_pt {
-  uint32_t X[L], Y[L], Z[L], T[L];
-};
-
-/* contiguous numbers: number I at I n, this lane's limbs at OFF */
-template<int L>
-GM_DEV void
-rt_cload (uint32_t (&x)[L], const uint32_t * __restrict__ buf, size_t i,
-          uint32_t n, uint32_t off)
+/* the widest window of the fixed-base tables (digits are bytes), and the
+   most bytes of table per curve for a window above 4: as many as two dF
+   numbers of N words (GMPECM_ROOTS_WMAX overrides the window) */
+static uint32_t
+rt_wmax (void)
 {
-  const uint32_t *p = buf + i * n + off;
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    x[k] = p[k];
+  const char *env = getenv ("GMPECM_ROOTS_WMAX");
+  int w = env != NULL ? atoi (env) : 8;
+  return (uint32_t) std::max (1, std::min (8, w));
 }
-
-template<int L>
-GM_DEV void
-rt_cstore (uint32_t * __restrict__ buf, const uint32_t (&x)[L], size_t i,
-           uint32_t n, uint32_t off)
-{
-  uint32_t *p = buf + i * n + off;
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    p[k] = x[k];
-}
-
-/* a point is four numbers I .. I+3 */
-template<int L>
-GM_DEV void
-rt_cload_pt (rt_pt<L> &p, const uint32_t * __restrict__ buf, size_t i,
-             uint32_t n, uint32_t off)
-{
-  rt_cload<L> (p.X, buf, i, n, off);
-  rt_cload<L> (p.Y, buf, i + 1, n, off);
-  rt_cload<L> (p.Z, buf, i + 2, n, off);
-  rt_cload<L> (p.T, buf, i + 3, n, off);
-}
-
-template<int L>
-GM_DEV void
-rt_cstore_pt (uint32_t * __restrict__ buf, const rt_pt<L> &p, size_t i,
-              uint32_t n, uint32_t off)
-{
-  rt_cstore<L> (buf, p.X, i, n, off);
-  rt_cstore<L> (buf, p.Y, i + 1, n, off);
-  rt_cstore<L> (buf, p.Z, i + 2, n, off);
-  rt_cstore<L> (buf, p.T, i + 3, n, off);
-}
-
-/* interleaved numbers (the progression tables): limb k of number S of
-   thread column C (of T) at (S L + k) T + C, so that warps load whole
-   lines */
-template<int L>
-GM_DEV void
-rt_iload (uint32_t (&x)[L], const uint32_t * __restrict__ buf, size_t s,
-          uint32_t T, uint32_t c)
-{
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    x[k] = buf[(s * L + k) * T + c];
-}
-
-template<int L>
-GM_DEV void
-rt_istore (uint32_t * __restrict__ buf, const uint32_t (&x)[L], size_t s,
-           uint32_t T, uint32_t c)
-{
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    buf[(s * L + k) * T + c] = x[k];
-}
-
-template<int L>
-GM_DEV void
-rt_iload_pt (rt_pt<L> &p, const uint32_t * __restrict__ buf, size_t s,
-             uint32_t T, uint32_t c)
-{
-  rt_iload<L> (p.X, buf, s, T, c);
-  rt_iload<L> (p.Y, buf, s + 1, T, c);
-  rt_iload<L> (p.Z, buf, s + 2, T, c);
-  rt_iload<L> (p.T, buf, s + 3, T, c);
-}
-
-template<int L>
-GM_DEV void
-rt_istore_pt (uint32_t * __restrict__ buf, const rt_pt<L> &p, size_t s,
-              uint32_t T, uint32_t c)
-{
-  rt_istore<L> (buf, p.X, s, T, c);
-  rt_istore<L> (buf, p.Y, s + 1, T, c);
-  rt_istore<L> (buf, p.Z, s + 2, T, c);
-  rt_istore<L> (buf, p.T, s + 3, T, c);
-}
-
-template<int L>
-GM_DEV void
-rt_copy_pt (rt_pt<L> &r, const rt_pt<L> &a)
-{
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    {
-      r.X[k] = a.X[k];
-      r.Y[k] = a.Y[k];
-      r.Z[k] = a.Z[k];
-      r.T[k] = a.T[k];
-    }
-}
-
-/* the identity (0 : 1 : 1 : 0); ONEG is R mod N */
-template<int L>
-GM_DEV void
-rt_identity (rt_pt<L> &p, const uint32_t * __restrict__ oneg, uint32_t off)
-{
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    {
-      p.X[k] = 0;
-      p.T[k] = 0;
-      p.Y[k] = oneg[off + k];
-      p.Z[k] = oneg[off + k];
-    }
-}
-
-template<int L, class G>
-GM_DEV void
-rt_modulus (const G &g, uint32_t (&N)[L], uint32_t (&N2)[L],
-            const uint32_t * __restrict__ Ng, uint32_t off)
-{
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    N[k] = Ng[off + k];
-  gm_dbl<L, false> (g, N2, N);
-}
-
-/* r = p + q (unified: also for p = q, or either the identity), with the
-   curve constants a, d of CST.  Inputs below 2N, outputs below 2N.  R may
-   alias P and Q. */
-template<int L, class G>
-GM_DEV void
-rt_add (const G &g, rt_pt<L> &r, const rt_pt<L> &p,
-        const rt_pt<L> &q, const uint32_t * __restrict__ cst, uint32_t n,
-        uint32_t off, const uint32_t (&N)[L], const uint32_t (&N2)[L],
-        uint32_t np0)
-{
-  uint32_t A[L], B[L], C[L], D[L], E[L], t[L];
-  gm_mul<L, false> (g, A, p.X, q.X, N, np0);
-  gm_mul<L, false> (g, B, p.Y, q.Y, N, np0);
-  gm_mul<L, false> (g, C, p.T, q.T, N, np0);
-  rt_cload<L> (t, cst, RC_D, n, off);
-  gm_mul<L, false> (g, C, C, t, N, np0);          /* C = d T1 T2 */
-  gm_mul<L, false> (g, D, p.Z, q.Z, N, np0);
-  gm_add<L, false> (g, E, p.X, p.Y);              /* < 4N */
-  gm_add<L, false> (g, t, q.X, q.Y);
-  gm_mul<L, false> (g, E, E, t, N, np0);
-  gm_sub<L, false> (g, E, E, A, N2);
-  gm_sub<L, false> (g, E, E, B, N2);              /* (X1+Y1)(X2+Y2)-A-B */
-  rt_cload<L> (t, cst, RC_A, n, off);
-  gm_mul<L, false> (g, A, A, t, N, np0);
-  gm_sub<L, false> (g, t, B, A, N2);              /* H = B - a A */
-  gm_add<L, false> (g, B, D, C);                  /* G = D + C < 4N */
-  gm_sub<L, false> (g, D, D, C, N2);              /* F = D - C */
-  gm_mul<L, false> (g, r.X, E, D, N, np0);
-  gm_mul<L, false> (g, r.Y, B, t, N, np0);
-  gm_mul<L, false> (g, r.T, E, t, N, np0);
-  gm_mul<L, false> (g, r.Z, D, B, N, np0);
-}
-
-/* modes of rt_setup_kernel */
-enum { RS_CHAIN, RS_FILL, RS_SCALAR };
-
-/* The fixed-base tables and the starting tables of the progressions, in one
-   kernel with a single addition (each inlined addition costs much compile
-   time).  The point j 2^(w k) P of curve c, W[c][k][j], is at numbers
-   ((c K + k) NW + j - 1) 4 of W.
-   RS_CHAIN: one instance per curve: W[c][k][1] for k in [K0, K1), by
-     doublings.
-   RS_FILL: one instance per (c, k), i = c K + k: W[c][k][j] =
-     W[c][k][j-1] + W[c][k][1] for 1 < j <= NW.
-   RS_SCALAR: one instance per (c, e), i = c E + e: digits [K0, K1) of
-     |coefficient e| (base 2^w, DIG[e K + k]), added into its table point,
-     negated after the last digit if SGN[e].
-     Coefficient e < nr S is Delta^(e % S) of progression e / S, e = nr S
-     the shared Delta^S (copied to every progression after the last
-     digit).  Table point t of progression r of curve c is the interleaved
-     point t (numbers 4t .. 4t+3) of thread column (c nr + r) TPI + lane, of
-     TS columns. */
-template<int L, class G>
-__device__ __forceinline__ void
-rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
-                 const uint32_t * __restrict__ cst, uint32_t * __restrict__ W,
-                 uint32_t K, uint32_t w, uint32_t nw, uint32_t k0,
-                 uint32_t k1, uint32_t E, uint32_t nr, uint32_t S,
-                 const uint8_t * __restrict__ dig,
-                 const uint8_t * __restrict__ sgn,
-                 uint32_t * __restrict__ state, uint32_t Ts,
-                 const uint32_t * __restrict__ Ng,
-                 const uint32_t * __restrict__ oneg, uint32_t np0)
-{
-  const uint32_t inst = (blockIdx.x * blockDim.x + threadIdx.x) / g.tpi;
-  const uint32_t n = g.tpi * L, off = g.lane * L;
-  const bool live = inst < count;
-  const uint32_t i = live ? inst : count - 1;
-  const uint32_t c = mode == RS_CHAIN ? i : mode == RS_FILL ? i / K : i / E;
-  uint32_t N[L], N2[L];
-  rt_modulus<L> (g, N, N2, Ng, off);
-  const uint32_t *cc = cst + (size_t) c * RC_COUNT * n;
-  const size_t wc = (size_t) c * K * nw * 4;      /* this curve's W */
-
-  rt_pt<L> acc, q;
-  uint32_t iters, kstart = 0, e = 0, pt = 0, col = 0;
-  bool shared = false;
-  if (mode == RS_CHAIN)
-    {
-      if (k0 == 0)
-        {
-          rt_cload_pt<L> (acc, cc, RC_PX, n, off);
-          if (live)
-            rt_cstore_pt<L> (W, acc, wc, n, off);
-          kstart = 1;
-        }
-      else
-        {
-          rt_cload_pt<L> (acc, W, wc + (size_t) (k0 - 1) * nw * 4, n, off);
-          kstart = k0;
-        }
-      iters = k1 > kstart ? (k1 - kstart) * w : 0;
-    }
-  else if (mode == RS_FILL)
-    {
-      rt_cload_pt<L> (acc, W, (size_t) i * nw * 4, n, off);
-      iters = nw - 1;
-    }
-  else
-    {
-      e = i % E;
-      shared = e == nr * S;
-      const uint32_t r = shared ? 0 : e / S;
-      pt = shared ? S : e % S;
-      col = (c * nr + r) * g.tpi + g.lane;
-      if (k0 == 0)
-        rt_identity<L> (acc, oneg, off);
-      else
-        rt_iload_pt<L> (acc, state, (size_t) pt * 4, Ts, col);
-      iters = k1 - k0;
-    }
-
-  for (uint32_t it = 0; it < iters; it++)
-    {
-      if (mode == RS_CHAIN)
-        rt_copy_pt<L> (q, acc);
-      else if (mode == RS_FILL)
-        rt_cload_pt<L> (q, W, (size_t) i * nw * 4, n, off);
-      else
-        {
-          uint32_t k = k0 + it, d = dig[(size_t) e * K + k];
-          if (d != 0)
-            rt_cload_pt<L> (q, W, wc + ((size_t) k * nw + d - 1) * 4, n, off);
-          else
-            rt_identity<L> (q, oneg, off);
-        }
-      rt_add<L> (g, acc, acc, q, cc, n, off, N, N2, np0);
-      if (live && mode == RS_CHAIN && (it + 1) % w == 0)
-        rt_cstore_pt<L> (W, acc, wc + (size_t) (kstart + it / w) * nw * 4, n,
-                         off);
-      if (live && mode == RS_FILL)
-        rt_cstore_pt<L> (W, acc, ((size_t) i * nw + it + 1) * 4, n, off);
-    }
-
-  if (mode == RS_SCALAR && k1 == K)
-    {
-      /* -(X : Y : Z : T) = (-X : Y : Z : -T) */
-      uint32_t zero[L];
-#pragma unroll
-      for (int k = 0; k < L; k++)
-        zero[k] = 0;
-      gm_sub<L, false> (g, q.X, zero, acc.X, N2);
-      gm_sub<L, false> (g, q.T, zero, acc.T, N2);
-      if (sgn[e])
-#pragma unroll
-        for (int k = 0; k < L; k++)
-          {
-            acc.X[k] = q.X[k];
-            acc.T[k] = q.T[k];
-          }
-    }
-  if (live && mode == RS_SCALAR)
-    {
-      rt_istore_pt<L> (state, acc, (size_t) pt * 4, Ts, col);
-      if (shared && k1 == K)
-        for (uint32_t rr = 1; rr < nr; rr++)
-          rt_istore_pt<L> (state, acc, (size_t) S * 4, Ts,
-                           (c * nr + rr) * g.tpi + g.lane);
-    }
-}
-
-template<int L>
-__global__ void
-rt_setup_kernel (uint32_t tpi, int mode, uint32_t count,
-                 const uint32_t * __restrict__ cst, uint32_t * __restrict__ W,
-                 uint32_t K, uint32_t w, uint32_t nw, uint32_t k0,
-                 uint32_t k1, uint32_t E, uint32_t nr, uint32_t S,
-                 const uint8_t * __restrict__ dig,
-                 const uint8_t * __restrict__ sgn,
-                 uint32_t * __restrict__ state, uint32_t Ts,
-                 const uint32_t * __restrict__ Ng,
-                 const uint32_t * __restrict__ oneg, uint32_t np0)
-{
-  gm_group g;
-  g.init (tpi);
-  rt_setup_body<L> (g, tpi, mode, count, cst, W, K, w, nw, k0, k1, E, nr, S, dig, sgn, state, Ts, Ng, oneg, np0);
-}
-
-/* the same with a wide group (64 or 128 threads per instance) */
-template<int L>
-__global__ void
-rt_setup_wkernel (uint32_t tpi, int mode, uint32_t count,
-                 const uint32_t * __restrict__ cst, uint32_t * __restrict__ W,
-                 uint32_t K, uint32_t w, uint32_t nw, uint32_t k0,
-                 uint32_t k1, uint32_t E, uint32_t nr, uint32_t S,
-                 const uint8_t * __restrict__ dig,
-                 const uint8_t * __restrict__ sgn,
-                 uint32_t * __restrict__ state, uint32_t Ts,
-                 const uint32_t * __restrict__ Ng,
-                 const uint32_t * __restrict__ oneg, uint32_t np0)
-{
-  __shared__ uint32_t smem[GM_WSHARED_WORDS (GPU_TPB, L)];
-  gm_wgroup g;
-  g.init (tpi, smem, L);
-  rt_setup_body<L> (g, tpi, mode, count, cst, W, K, w, nw, k0, k1, E, nr, S, dig, sgn, state, Ts, Ng, oneg, np0);
-}
-
-/* Steps IT in [IT0, IT1) of all progressions (one instance per (curve c,
-   progression r), C nr of them; the state is interleaved over this
-   launch's threads).  Step IT emits the root of fd[0] (unless its slot is
-   outside the roots wanted now), then moves the table on.
-   F (SLOTS != NULL): step n = IT, slot SLOTS[n nr + r] (-1: none).
-   G: the roots [BASE, BASE + dF); progression r has root numbers r + n nr,
-   so its steps n in [nlo, nhi) are the ones in range, n = nlo + IT; the
-   state of an instance with no more steps is not updated. */
-template<int L, class G>
-__device__ __forceinline__ void
-rt_step_body (const G &g, uint32_t tpi, uint32_t ninst, uint32_t nr, uint32_t S,
-                uint32_t * __restrict__ state,
-                const uint32_t * __restrict__ cst,
-                const int32_t * __restrict__ slots, uint64_t base,
-                uint32_t dF, uint32_t it0, uint32_t it1,
-                uint32_t * __restrict__ num, uint32_t * __restrict__ den,
-                const uint32_t * __restrict__ Ng, uint32_t np0)
-{
-  const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-  const uint32_t T = gridDim.x * blockDim.x;
-  const uint32_t inst = t / g.tpi;
-  const uint32_t n = g.tpi * L, off = g.lane * L;
-  const bool live = inst < ninst;
-  const uint32_t i = live ? inst : ninst - 1;
-  const uint32_t c = i / nr, r = i % nr;
-  uint32_t N[L], N2[L];
-  rt_modulus<L> (g, N, N2, Ng, off);
-  const uint32_t *cc = cst + (size_t) c * RC_COUNT * n;
-
-  int64_t nlo = 0, nhi = 0;
-  if (slots == NULL)
-    {
-      int64_t lo = (int64_t) base - r, hi = (int64_t) base + dF - r;
-      nlo = lo > 0 ? (lo + nr - 1) / nr : 0;
-      nhi = hi > 0 ? (hi + nr - 1) / nr : 0;
-    }
-
-  rt_pt<L> cur, nxt;
-  for (uint32_t it = it0; it < it1; it++)
-    {
-      bool act;
-      int64_t slot;
-      if (slots != NULL)
-        {
-          act = live;
-          slot = slots[(size_t) it * nr + r];
-        }
-      else
-        {
-          int64_t nn = nlo + it;
-          act = live && nn < nhi;
-          slot = (int64_t) r + nn * nr - (int64_t) base;
-        }
-      const bool emit = act && slot >= 0 && slot < dF;
-      const size_t o = (size_t) c * dF + (emit ? slot : 0);
-
-      rt_iload_pt<L> (cur, state, 0, T, t);
-      {
-        /* numerator (3 + A) Z + (3 - A) Y < 4N, denominator 3g (Z - Y) */
-        uint32_t u[L], v[L];
-        rt_cload<L> (v, cc, RC_C1, n, off);
-        gm_mul<L, false> (g, u, cur.Z, v, N, np0);
-        rt_cload<L> (v, cc, RC_C2, n, off);
-        gm_mul<L, false> (g, v, cur.Y, v, N, np0);
-        gm_add<L, false> (g, u, u, v);
-        if (emit)
-          rt_cstore<L> (num, u, o, n, off);
-        gm_sub<L, false> (g, u, cur.Z, cur.Y, N2);
-        rt_cload<L> (v, cc, RC_C3, n, off);
-        gm_mul<L, false> (g, u, u, v, N, np0);
-        if (emit)
-          rt_cstore<L> (den, u, o, n, off);
-      }
-      for (uint32_t s = 0; s < S; s++)
-        {
-          rt_iload_pt<L> (nxt, state, (size_t) (s + 1) * 4, T, t);
-          rt_add<L> (g, cur, cur, nxt, cc, n, off, N, N2, np0);
-          if (act)
-            rt_istore_pt<L> (state, cur, (size_t) s * 4, T, t);
-          rt_copy_pt<L> (cur, nxt);
-        }
-    }
-}
-
-template<int L>
-__global__ void
-rt_step_kernel (uint32_t tpi, uint32_t ninst, uint32_t nr, uint32_t S,
-                uint32_t * __restrict__ state,
-                const uint32_t * __restrict__ cst,
-                const int32_t * __restrict__ slots, uint64_t base,
-                uint32_t dF, uint32_t it0, uint32_t it1,
-                uint32_t * __restrict__ num, uint32_t * __restrict__ den,
-                const uint32_t * __restrict__ Ng, uint32_t np0)
-{
-  gm_group g;
-  g.init (tpi);
-  rt_step_body<L> (g, tpi, ninst, nr, S, state, cst, slots, base, dF, it0, it1, num, den, Ng, np0);
-}
-
-/* the same with a wide group (64 or 128 threads per instance) */
-template<int L>
-__global__ void
-rt_step_wkernel (uint32_t tpi, uint32_t ninst, uint32_t nr, uint32_t S,
-                uint32_t * __restrict__ state,
-                const uint32_t * __restrict__ cst,
-                const int32_t * __restrict__ slots, uint64_t base,
-                uint32_t dF, uint32_t it0, uint32_t it1,
-                uint32_t * __restrict__ num, uint32_t * __restrict__ den,
-                const uint32_t * __restrict__ Ng, uint32_t np0)
-{
-  __shared__ uint32_t smem[GM_WSHARED_WORDS (GPU_TPB, L)];
-  gm_wgroup g;
-  g.init (tpi, smem, L);
-  rt_step_body<L> (g, tpi, ninst, nr, S, state, cst, slots, base, dF, it0, it1, num, den, Ng, np0);
-}
-
-/* Elementwise products over COUNT instances i (contiguous numbers):
-   RV_UP:    OUT[i] = A[2i] A[2i+1] (A[2i] if 2i+1 = NA): a tree level up;
-   RV_DOWN:  A holds the inverses of the parents of level B (NA numbers):
-             B[2i], B[2i+1] <- A[i] B[2i+1], A[i] B[2i], their inverses;
-   RV_FINAL: OUT[i] (NL limbs) = A[i] B[i] / R: numerator times inverse,
-             out of Montgomery form. */
-template<int L, class G>
-__device__ __forceinline__ void
-rt_vec_body (const G &g, uint32_t tpi, int mode, uint64_t count,
-               const uint32_t * __restrict__ a, uint64_t na,
-               uint32_t * __restrict__ b, uint32_t * __restrict__ out,
-               uint32_t nl, const uint32_t * __restrict__ Ng,
-               const uint32_t * __restrict__ oneg, uint32_t np0)
-{
-  const uint64_t inst = ((uint64_t) blockIdx.x * blockDim.x + threadIdx.x)
-                        / g.tpi;
-  const uint32_t n = g.tpi * L, off = g.lane * L;
-  const bool live = inst < count;
-  const uint64_t i = live ? inst : count - 1;
-  uint32_t N[L], N2[L];
-  rt_modulus<L> (g, N, N2, Ng, off);
-
-  uint32_t x[L], y[L];
-  if (mode == RV_UP)
-    {
-      rt_cload<L> (x, a, 2 * i, n, off);
-      if (2 * i + 1 < na)
-        rt_cload<L> (y, a, 2 * i + 1, n, off);
-      else
-        rt_cload<L> (y, oneg, 0, n, off);
-      gm_mul<L, false> (g, x, x, y, N, np0);
-      if (live)
-        rt_cstore<L> (out, x, i, n, off);
-    }
-  else if (mode == RV_DOWN)
-    {
-      uint32_t p[L];
-      rt_cload<L> (p, a, i, n, off);
-      rt_cload<L> (x, b, 2 * i, n, off);
-      if (2 * i + 1 < na)
-        rt_cload<L> (y, b, 2 * i + 1, n, off);
-      else
-        rt_cload<L> (y, oneg, 0, n, off);
-      gm_mul<L, false> (g, y, p, y, N, np0);
-      gm_mul<L, false> (g, x, p, x, N, np0);
-      if (live)
-        {
-          rt_cstore<L> (b, y, 2 * i, n, off);
-          if (2 * i + 1 < na)
-            rt_cstore<L> (b, x, 2 * i + 1, n, off);
-        }
-    }
-  else
-    {
-      rt_cload<L> (x, a, i, n, off);
-      rt_cload<L> (y, b, i, n, off);
-      gm_mul<L, false> (g, x, x, y, N, np0);
-#pragma unroll
-      for (int k = 0; k < L; k++)
-        y[k] = off + k == 0;
-      gm_mul<L, false> (g, x, x, y, N, np0);
-      if (live)
-#pragma unroll
-        for (int k = 0; k < L; k++)
-          if (off + k < nl)
-            out[i * nl + off + k] = x[k];
-    }
-}
-
-template<int L>
-__global__ void
-rt_vec_kernel (uint32_t tpi, int mode, uint64_t count,
-               const uint32_t * __restrict__ a, uint64_t na,
-               uint32_t * __restrict__ b, uint32_t * __restrict__ out,
-               uint32_t nl, const uint32_t * __restrict__ Ng,
-               const uint32_t * __restrict__ oneg, uint32_t np0)
-{
-  gm_group g;
-  g.init (tpi);
-  rt_vec_body<L> (g, tpi, mode, count, a, na, b, out, nl, Ng, oneg, np0);
-}
-
-/* the same with a wide group (64 or 128 threads per instance) */
-template<int L>
-__global__ void
-rt_vec_wkernel (uint32_t tpi, int mode, uint64_t count,
-               const uint32_t * __restrict__ a, uint64_t na,
-               uint32_t * __restrict__ b, uint32_t * __restrict__ out,
-               uint32_t nl, const uint32_t * __restrict__ Ng,
-               const uint32_t * __restrict__ oneg, uint32_t np0)
-{
-  __shared__ uint32_t smem[GM_WSHARED_WORDS (GPU_TPB, L)];
-  gm_wgroup g;
-  g.init (tpi, smem, L);
-  rt_vec_body<L> (g, tpi, mode, count, a, na, b, out, nl, Ng, oneg, np0);
-}
-
-/* number I (NL limbs, plain, below 2N) into this lane's L limbs */
-template<int L>
-GM_DEV void
-rt_nload (uint32_t (&x)[L], const uint32_t * __restrict__ buf, size_t i,
-          uint32_t nl, uint32_t off)
-{
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    x[k] = off + k < nl ? buf[i * nl + off + k] : 0;
-}
-
-/* One level of a product tree in Z/N (plain numbers of NL limbs below 2N):
-   the nodes x^d + A, x^d + B of IN (D numbers each, node pairs side by
-   side) give x^2d + C, C the 2D numbers at the same place in OUT:
-     C_k = sum_(i + j = k) a_i b_j + (a_(k-d) + b_(k-d) if k >= d).
-   One instance per output number (COUNT of them); every instance runs all
-   D products i (with b_j = 0 out of range: a warp's lanes must run the
-   same products).  The sum is of Montgomery products a_i b_j / R, so it is
-   multiplied by R^2 / R at the end (R2G: R^2 mod N). */
-template<int L, class G>
-__device__ __forceinline__ void
-rt_tree_body (const G &g, uint32_t tpi, uint64_t count, uint32_t d,
-                const uint32_t * __restrict__ in, uint32_t * __restrict__ out,
-                uint32_t nl, const uint32_t * __restrict__ Ng,
-                const uint32_t * __restrict__ R2g, uint32_t np0)
-{
-  const uint64_t inst = ((uint64_t) blockIdx.x * blockDim.x + threadIdx.x)
-                        / g.tpi;
-  const uint32_t off = g.lane * L;
-  const bool live = inst < count;
-  const uint64_t o = live ? inst : count - 1;
-  uint32_t N[L], N2[L];
-  rt_modulus<L> (g, N, N2, Ng, off);
-  const uint64_t pair = o / (2 * d);
-  const int64_t k = (int64_t) (o % (2 * d));
-  const uint32_t *A = in + pair * 2 * d * nl, *Bp = A + (size_t) d * nl;
-
-  uint32_t acc[L], x[L], y[L];
-#pragma unroll
-  for (int t = 0; t < L; t++)
-    acc[t] = 0;
-  for (uint32_t i = 0; i < d; i++)
-    {
-      const int64_t j = k - i;
-      rt_nload<L> (x, A, i, nl, off);
-      if (j >= 0 && j < d)
-        rt_nload<L> (y, Bp, (size_t) j, nl, off);
-      else
-#pragma unroll
-        for (int t = 0; t < L; t++)
-          y[t] = 0;
-      gm_mul<L, false> (g, x, x, y, N, np0);
-      gm_add<L, false> (g, acc, acc, x);
-      gm_sub<L, false> (g, acc, acc, N2, N2);     /* below 2N */
-    }
-#pragma unroll
-  for (int t = 0; t < L; t++)
-    y[t] = R2g[off + t];
-  gm_mul<L, false> (g, acc, acc, y, N, np0);
-  /* + a_(k-d) + b_(k-d) */
-  if (k >= d)
-    {
-      rt_nload<L> (x, A, (size_t) (k - d), nl, off);
-      rt_nload<L> (y, Bp, (size_t) (k - d), nl, off);
-    }
-  else
-#pragma unroll
-    for (int t = 0; t < L; t++)
-      x[t] = y[t] = 0;
-  gm_add<L, false> (g, acc, acc, x);
-  gm_sub<L, false> (g, acc, acc, N2, N2);
-  gm_add<L, false> (g, acc, acc, y);
-  gm_sub<L, false> (g, acc, acc, N2, N2);
-  if (live)
-#pragma unroll
-    for (int t = 0; t < L; t++)
-      if (off + t < nl)
-        out[o * nl + off + t] = acc[t];
-}
-
-template<int L>
-__global__ void
-rt_tree_kernel (uint32_t tpi, uint64_t count, uint32_t d,
-                const uint32_t * __restrict__ in, uint32_t * __restrict__ out,
-                uint32_t nl, const uint32_t * __restrict__ Ng,
-                const uint32_t * __restrict__ R2g, uint32_t np0)
-{
-  gm_group g;
-  g.init (tpi);
-  rt_tree_body<L> (g, tpi, count, d, in, out, nl, Ng, R2g, np0);
-}
-
-/* the same with a wide group (64 or 128 threads per instance) */
-template<int L>
-__global__ void
-rt_tree_wkernel (uint32_t tpi, uint64_t count, uint32_t d,
-                const uint32_t * __restrict__ in, uint32_t * __restrict__ out,
-                uint32_t nl, const uint32_t * __restrict__ Ng,
-                const uint32_t * __restrict__ R2g, uint32_t np0)
-{
-  __shared__ uint32_t smem[GM_WSHARED_WORDS (GPU_TPB, L)];
-  gm_wgroup g;
-  g.init (tpi, smem, L);
-  rt_tree_body<L> (g, tpi, count, d, in, out, nl, Ng, R2g, np0);
-}
-
-/* One level of the transposed evaluation in Z/N (see gpu_poly_tpeval): for
-   each node (K = 2 HALF values of TV, its children L, R of degree HALF in
-   TREE at the same place), the new values are
-     out[i]        = sum_j R_j TV[i + j] + TV[HALF + i],
-     out[HALF + i] = sum_j L_j TV[i + j] + TV[HALF + i],   i, j < HALF.
-   One instance per output number (COUNT); all run HALF products. */
-template<int L, class G>
-__device__ __forceinline__ void
-rt_mp_body (const G &g, uint32_t tpi, uint64_t count, uint32_t half,
-              const uint32_t * __restrict__ tv,
-              const uint32_t * __restrict__ tree, uint32_t * __restrict__ out,
-              uint32_t nl, const uint32_t * __restrict__ Ng,
-              const uint32_t * __restrict__ R2g, uint32_t np0)
-{
-  const uint64_t inst = ((uint64_t) blockIdx.x * blockDim.x + threadIdx.x)
-                        / g.tpi;
-  const uint32_t off = g.lane * L;
-  const bool live = inst < count;
-  const uint64_t o = live ? inst : count - 1;
-  uint32_t N[L], N2[L];
-  rt_modulus<L> (g, N, N2, Ng, off);
-  const uint64_t k = 2 * (uint64_t) half, node = o / k;
-  const uint32_t r = (uint32_t) (o % k), i = r % half;
-  const uint32_t *T = tv + node * k * nl;
-  const uint32_t *child = tree + (node * k + (r < half ? half : 0)) * nl;
-
-  uint32_t acc[L], x[L], y[L];
-#pragma unroll
-  for (int t = 0; t < L; t++)
-    acc[t] = 0;
-  for (uint32_t j = 0; j < half; j++)
-    {
-      rt_nload<L> (x, child, j, nl, off);
-      rt_nload<L> (y, T, i + j, nl, off);
-      gm_mul<L, false> (g, x, x, y, N, np0);
-      gm_add<L, false> (g, acc, acc, x);
-      gm_sub<L, false> (g, acc, acc, N2, N2);
-    }
-#pragma unroll
-  for (int t = 0; t < L; t++)
-    y[t] = R2g[off + t];
-  gm_mul<L, false> (g, acc, acc, y, N, np0);
-  rt_nload<L> (x, T, half + i, nl, off);
-  gm_add<L, false> (g, acc, acc, x);
-  gm_sub<L, false> (g, acc, acc, N2, N2);
-  if (live)
-#pragma unroll
-    for (int t = 0; t < L; t++)
-      if (off + t < nl)
-        out[o * nl + off + t] = acc[t];
-}
-
-template<int L>
-__global__ void
-rt_mp_kernel (uint32_t tpi, uint64_t count, uint32_t half,
-              const uint32_t * __restrict__ tv,
-              const uint32_t * __restrict__ tree, uint32_t * __restrict__ out,
-              uint32_t nl, const uint32_t * __restrict__ Ng,
-              const uint32_t * __restrict__ R2g, uint32_t np0)
-{
-  gm_group g;
-  g.init (tpi);
-  rt_mp_body<L> (g, tpi, count, half, tv, tree, out, nl, Ng, R2g, np0);
-}
-
-/* the same with a wide group (64 or 128 threads per instance) */
-template<int L>
-__global__ void
-rt_mp_wkernel (uint32_t tpi, uint64_t count, uint32_t half,
-              const uint32_t * __restrict__ tv,
-              const uint32_t * __restrict__ tree, uint32_t * __restrict__ out,
-              uint32_t nl, const uint32_t * __restrict__ Ng,
-              const uint32_t * __restrict__ R2g, uint32_t np0)
-{
-  __shared__ uint32_t smem[GM_WSHARED_WORDS (GPU_TPB, L)];
-  gm_wgroup g;
-  g.init (tpi, smem, L);
-  rt_mp_body<L> (g, tpi, count, half, tv, tree, out, nl, Ng, R2g, np0);
-}
+#define RT_WMAX rt_wmax ()
+#define RT_WCAP(dF, n) std::max ((size_t) 1 << 20, (size_t) 2 * (dF) * (n) * 4)
 
 /* ---- NTT backend (gpu_nmul.cuh) ----------------------------------------- */
 
@@ -1234,42 +502,6 @@ nt_chat_kernel (const NM_GRID_CONST nm_ctx c, uint32_t count,
     }
 }
 
-/* ---- kernel table ------------------------------------------------------ */
-
-typedef void (*rt_setup_fn) (uint32_t, int, uint32_t, const uint32_t *,
-                             uint32_t *, uint32_t, uint32_t, uint32_t,
-                             uint32_t, uint32_t, uint32_t, uint32_t,
-                             uint32_t, const uint8_t *, const uint8_t *,
-                             uint32_t *, uint32_t,
-                             const uint32_t *, const uint32_t *, uint32_t);
-typedef void (*rt_step_fn) (uint32_t, uint32_t, uint32_t, uint32_t,
-                            uint32_t *, const uint32_t *, const int32_t *,
-                            uint64_t, uint32_t, uint32_t, uint32_t,
-                            uint32_t *, uint32_t *, const uint32_t *,
-                            uint32_t);
-typedef void (*rt_vec_fn) (uint32_t, int, uint64_t, const uint32_t *,
-                           uint64_t, uint32_t *, uint32_t *, uint32_t,
-                           const uint32_t *, const uint32_t *, uint32_t);
-typedef void (*rt_tree_fn) (uint32_t, uint64_t, uint32_t, const uint32_t *,
-                            uint32_t *, uint32_t, const uint32_t *,
-                            const uint32_t *, uint32_t);
-typedef void (*rt_mp_fn) (uint32_t, uint64_t, uint32_t, const uint32_t *,
-                          const uint32_t *, uint32_t *, uint32_t,
-                          const uint32_t *, const uint32_t *, uint32_t);
-
-/* one shape's kernels, for groups of TPI <= 32 or for wide groups */
-struct rt_kset {
-  rt_setup_fn setup;
-  rt_step_fn step;
-  rt_vec_fn vec;
-  rt_tree_fn tree;
-  rt_mp_fn mp;
-};
-
-struct rt_kernels {
-  rt_kset n, w;       /* narrow (TPI 2 to 32), wide (TPI 64, 128) */
-};
-
 /* The limbs per thread with kernels (few, as each shape takes a while to
    compile; wide groups only for L >= 6; L = 17 so that N just past 2^16
    bits, 2049 limbs, gets 128 x 17 rather than 128 x 24).
@@ -1341,6 +573,8 @@ rt_get_kernels (uint32_t L)
 static const rt_kset *
 rt_kset_for (uint32_t tpi, uint32_t L, bool zn)
 {
+  if (tpi == 1)
+    return rt_solo_kset (L);
   const rt_kernels *k = rt_get_kernels (L);
   if (k == NULL || tpi < 2 || tpi > 128 || (tpi & (tpi - 1)) != 0)
     return NULL;
@@ -1620,13 +854,17 @@ rt_dickson (mpz_t r, const mpz_t x, unsigned S, int a)
 }
 
 /* the coefficients of a set of NR progressions with first arguments V0[r]
-   and difference DV: CO[r S + t] = Delta^t f_r (0), CO[nr S] = Delta^S */
+   and difference DV: CO[r S + t] = Delta^t f_r (0), CO[nr S] = Delta^S.
+   DESC (the solo step kernels, which update the table from the top
+   down: fd[t] += fd[t+1] for t = S-1 .. 0, each with the new fd[t+1]):
+   Delta^t f_r (-t) instead, so that fd[0] still runs through f_r (n)
+   (Delta^t f (n + 1 - t) - Delta^t f (n - t) = Delta^(t+1) f (n - t)). */
 static std::vector<rt_z> *
 rt_coeffs (uint32_t nr, int S, int a, const std::vector<rt_z> &v0,
-           const mpz_t dv)
+           const mpz_t dv, bool desc)
 {
   std::vector<rt_z> *co = new std::vector<rt_z> (nr * S + 1);
-  std::vector<rt_z> f (S + 1);
+  std::vector<rt_z> f (S + 1), g (desc ? S + 1 : 0);
   mpz_t arg;
   mpz_init (arg);
   for (uint32_t r = 0; r < nr; r++)
@@ -1634,9 +872,27 @@ rt_coeffs (uint32_t nr, int S, int a, const std::vector<rt_z> &v0,
       for (int i = 0; i <= S; i++)
         {
           mpz_set (arg, v0[r].z);
-          mpz_addmul_ui (arg, dv, i);
+          if (desc)
+            mpz_submul_ui (arg, dv, S - i);       /* f (i - S) */
+          else
+            mpz_addmul_ui (arg, dv, i);
           rt_dickson (f[i].z, arg, S, a);
         }
+      if (desc)
+        {
+          /* g[t] = Delta^t f (-t) = (Delta^t f)[S - t] of the points
+             -S .. 0 */
+          mpz_set (g[0].z, f[S].z);
+          for (int t = 1; t <= S; t++)
+            {
+              for (int i = 0; i <= S - t; i++)
+                mpz_sub (f[i].z, f[i + 1].z, f[i].z);
+              mpz_set (g[t].z, f[S - t].z);
+            }
+          for (int t = 0; t <= S; t++)
+            mpz_swap (f[t].z, g[t].z);
+        }
+      else
       for (int k = 1; k <= S; k++)
         for (int i = S; i >= k; i--)
           mpz_sub (f[i].z, f[i].z, f[i - 1].z);
@@ -1709,7 +965,7 @@ rt_nr_target (const gpu_roots *G, double roots, double kbits)
   double fill = sm * per_sm / ((double) G->tpi * G->C);
   if (G->nt != NULL)        /* one block per instance: twice the slots */
     fill = 2.0 * G->nt->slots / G->C;
-  double bal = roots / std::max (1.0, kbits / 4);
+  double bal = roots / std::max (1.0, kbits / (G->nt != NULL ? 4 : RT_WMAX));
   double nr = std::min (fill, bal);
   return nr < 1 ? 1 : (uint32_t) std::min (nr, 65536.0);
 }
@@ -1825,7 +1081,8 @@ rt_plan_F (gpu_roots *G, unsigned long d1, unsigned long d2)
     }
   mpz_set_ui (dv, d2);
   mpz_mul_ui (dv, dv, s.st);
-  s.co = rt_coeffs (s.nr, S, G->dickson_a, v0, dv);
+  s.co = rt_coeffs (s.nr, S, G->dickson_a, v0, dv,
+                    G->nt == NULL && G->tpi == 1);
   s.maxbits = rt_maxbits (*s.co);
   mpz_clear (dv);
 }
@@ -1861,7 +1118,8 @@ rt_plan_G (gpu_roots *G, unsigned long d1, unsigned long d2, const mpz_t i0)
   assert (r == s.nr);
   mpz_set_ui (dv, d1);
   mpz_mul_ui (dv, dv, s.st);
-  s.co = rt_coeffs (s.nr, S, G->dickson_a, v0, dv);
+  s.co = rt_coeffs (s.nr, S, G->dickson_a, v0, dv,
+                    G->nt == NULL && G->tpi == 1);
   s.maxbits = rt_maxbits (*s.co);
   mpz_clear (dv);
 }
@@ -2064,6 +1322,167 @@ rt_pick_ntt (gpu_roots *G, const mpz_t N, uint32_t need, bool forced)
     rt_ntt_zscr (nt);
 }
 
+/* seconds per Edwards addition of the step kernel of shape TPI x L (KS)
+   for N, at its fill (rt_nr_target: 256 threads per SM), S additions per
+   step, on zeros (the products do not depend on the data) */
+static double
+rt_time_step (const rt_kset *ks, uint32_t tpi, uint32_t L, const mpz_t N,
+              uint32_t S)
+{
+  int dev, sm = 1;
+  CUDA_CHECK (cudaGetDevice (&dev));
+  CUDA_CHECK (cudaDeviceGetAttribute (&sm, cudaDevAttrMultiProcessorCount,
+                                      dev));
+  const uint32_t n = tpi * L, per = GPU_TPB / tpi;
+  const uint32_t ninst =
+    (256 * sm / tpi + per - 1) / per * per;
+  const uint32_t steps = 2;
+  std::vector<uint32_t> h (n);
+  gpu_to_limbs (h.data (), n, N);
+  uint32_t *d_N = rt_upload (h);
+  if (tpi == 1)
+    rt_solo_modulus (h.data (), L);
+  uint32_t *cst, *state, *num;
+  const size_t sw = (size_t) (S + 1) * 4 * n * ninst;
+  const size_t nw = (size_t) ninst * steps * n;
+  CUDA_CHECK (cudaMalloc ((void **) &cst, (size_t) RC_COUNT * n * 4));
+  CUDA_CHECK (cudaMalloc ((void **) &state, sw * 4));
+  CUDA_CHECK (cudaMalloc ((void **) &num, 2 * nw * 4));
+  CUDA_CHECK (cudaMemset (cst, 0, (size_t) RC_COUNT * n * 4));
+  CUDA_CHECK (cudaMemset (state, 0, sw * 4));
+  const double t = rt_time ([&] {
+      ks->step<<<ninst * tpi / GPU_TPB, GPU_TPB, ks->step_smem>>> (
+          tpi, ninst, ninst, S, state, cst, NULL, 0, ninst * steps, 0, steps,
+          num, num + nw, d_N, 1u);
+      CUDA_CHECK (cudaGetLastError ());
+    }, (double) ninst * steps * S);
+  CUDA_CHECK (cudaFree (cst));
+  CUDA_CHECK (cudaFree (state));
+  CUDA_CHECK (cudaFree (num));
+  CUDA_CHECK (cudaFree (d_N));
+  return t;
+}
+
+/* The roots' shape by timing (once per limb count NEED): for each TPI of
+   1 (solo) .. 32 the fewest limbs TPI L >= NEED with kernels, within
+   budget (rt_shape's L <= 12 rule does not apply to solo), the fastest
+   step kernel on this GPU; *TPI, *L (rt_shape's choice) are kept if they
+   are not within a warp.  GMPECM_ROOTS_PROF prints the timings. */
+static void
+rt_pick_shape (const mpz_t N, uint32_t need, uint32_t S, uint32_t *tpi,
+               uint32_t *L)
+{
+  struct pick { uint32_t need, tpi, L; };
+  static std::vector<pick> picks;
+  for (const pick &p : picks)
+    if (p.need == need)
+      {
+        *tpi = p.tpi;
+        *L = p.L;
+        return;
+      }
+  if (*tpi <= 32)
+    {
+      double best = 0;
+      uint32_t bt = *tpi, bl = *L;
+      for (uint32_t t = 1; t <= 32; t *= 2)
+        {
+          uint32_t l = 0;
+          if (t == 1)
+            {
+              for (uint32_t c = need + (need & 1); c <= RT_SOLO_MAX_L && !l;
+                   c += 2)
+                if (rt_solo_kset (c) != NULL)
+                  l = c;
+            }
+          else
+            for (uint32_t c : rt_Ls)
+              if (!l && c * t >= need && rt_kset_for (t, c, false) != NULL)
+                l = c;
+          /* not past the next power of 2 of limbs: padding */
+          if (l == 0 || (t > 1 && l * t >= 2 * need && l > 1))
+            continue;
+          const double ts = rt_time_step (rt_kset_for (t, l, false), t, l,
+                                          N, S);
+          if (getenv ("GMPECM_ROOTS_PROF") != NULL)
+            printf ("GPU roots: step kernel %u x %u: %.3f ns per addition\n",
+                    t, l, ts * 1e9);
+          if (best == 0 || ts < best)
+            {
+              best = ts;
+              bt = t;
+              bl = l;
+            }
+        }
+      *tpi = bt;
+      *L = bl;
+    }
+  picks.push_back ({ need, *tpi, *L });
+}
+
+/* seconds per output coefficient of a Z/N tree level of degree 8 (2^18
+   outputs, zeros) with the kernels KS of TPI x L, NL-limb numbers */
+static double
+rt_time_ztree (const rt_kset *ks, uint32_t tpi, uint32_t L, const mpz_t N,
+               uint32_t nl)
+{
+  const uint32_t d = 8, n = tpi * L;
+  const uint64_t count = (uint64_t) 1 << 18;
+  std::vector<uint32_t> h (n);
+  gpu_to_limbs (h.data (), n, N);
+  uint32_t *d_N = rt_upload (h), *a, *o;
+  CUDA_CHECK (cudaMalloc ((void **) &a, count * nl * 4));
+  CUDA_CHECK (cudaMalloc ((void **) &o, count * nl * 4));
+  CUDA_CHECK (cudaMemset (a, 0, count * nl * 4));
+  const double t = rt_time ([&] {
+      const uint64_t per = GPU_TPB / tpi;
+      ks->tree<<<(unsigned) ((count + per - 1) / per), GPU_TPB>>> (
+          tpi, count, d, a, o, nl, d_N, d_N, 1u);
+      CUDA_CHECK (cudaGetLastError ());
+    }, (double) count);
+  CUDA_CHECK (cudaFree (a));
+  CUDA_CHECK (cudaFree (o));
+  CUDA_CHECK (cudaFree (d_N));
+  return t;
+}
+
+/* The Z/N levels' shape: solo (the smallest even L >= NEED) instead of
+   *TPI x *L when its tree kernel times faster (once per limb count) */
+static void
+rt_pick_zshape (const mpz_t N, uint32_t need, uint32_t nl, uint32_t *tpi,
+                uint32_t *L)
+{
+  struct pick { uint32_t need, tpi, L; };
+  static std::vector<pick> picks;
+  for (const pick &p : picks)
+    if (p.need == need)
+      {
+        *tpi = p.tpi;
+        *L = p.L;
+        return;
+      }
+  uint32_t ls = 0;
+  for (uint32_t c = need + (need & 1); c <= RT_SOLO_MAX_L && !ls; c += 2)
+    if (rt_kset_for (1, c, true) != NULL)
+      ls = c;
+  const rt_kset *kd = rt_kset_for (*tpi, *L, true);
+  if (ls != 0 && kd != NULL && *tpi != 1)
+    {
+      const double ts = rt_time_ztree (rt_kset_for (1, ls, true), 1, ls, N,
+                                       nl);
+      const double td = rt_time_ztree (kd, *tpi, *L, N, nl);
+      if (getenv ("GMPECM_ROOTS_PROF") != NULL)
+        printf ("GPU roots: Z/N tree kernel 1 x %u: %.3f ns, %u x %u: %.3f ns"
+                " per coefficient\n", ls, ts * 1e9, *tpi, *L, td * 1e9);
+      if (ts < td)
+        {
+          *tpi = 1;
+          *L = ls;
+        }
+    }
+  picks.push_back ({ need, *tpi, *L });
+}
+
 gpu_roots *
 gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
                   unsigned long d1, unsigned long d2, const mpz_t i0,
@@ -2076,6 +1495,8 @@ gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
     sscanf (getenv ("GMPECM_ROOTS_SHAPE"), "%u,%u", &tpi, &L);
   if (tpi == 0 && !rt_shape (need, &tpi, &L))
     return NULL;
+  if (!forced)
+    rt_pick_shape (N, need, std::max (1, std::abs (S)), &tpi, &L);
   const rt_kset *k = rt_kset_for (tpi, L, false);
   if (k == NULL
       || tpi * L < need || S == 0 || dF == 0 || curves == 0 || d2 == 0
@@ -2109,6 +1530,13 @@ gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
   std::vector<uint32_t> h (G->n);
   gpu_to_limbs (h.data (), G->n, N);
   G->d_N = rt_upload (h);
+  if (need <= RT_SOLO_MAX_L)
+    {
+      /* for the solo kernels (roots or Z/N levels) */
+      std::vector<uint32_t> hs (RT_SOLO_MAX_L);
+      gpu_to_limbs (hs.data (), RT_SOLO_MAX_L, N);
+      rt_solo_modulus (hs.data (), RT_SOLO_MAX_L);
+    }
   gpu_to_limbs (h.data (), G->n, G->R);
   G->d_one = rt_upload (h);
   gpu_to_limbs (h.data (), G->n, G->R2);
@@ -2118,7 +1546,12 @@ gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
     const char *zs = getenv ("GMPECM_ROOTS_ZSHAPE");   /* development */
     if (zs == NULL || sscanf (zs, "%u,%u", &zt, &zl) != 2
         || rt_kset_for (zt, zl, true) == NULL || zt * zl < need)
-      rt_shape (need, &zt, &zl, true);
+      {
+        if (rt_kset_for (zt, zl, true) == NULL || zt * zl < need)
+          rt_shape (need, &zt, &zl, true);
+        if (!forced)
+          rt_pick_zshape (N, need, nl, &zt, &zl);
+      }
     G->zk = rt_kset_for (zt, zl, true);
     G->ztpi = zt;
     G->zL = zl;
@@ -2153,17 +1586,34 @@ gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
   rt_set_alloc (G, G->F);
   rt_set_alloc (G, G->G);
 
-  /* the window: as wide as fits in a quarter of the free memory */
+  /* the window: the fewest additions (a scalar multiplication of each of
+     the E coefficients per curve, K digits, plus K (2^w - 1) to fill the
+     table), within a quarter of the free memory; up to w = 4 for the NTT
+     backend, else up to RT_WMAX with a table of at most RT_WCAP (dF,
+     n) bytes per curve (gpu_ecm_stage2_poly budgets that) */
   size_t free_mem, total_mem;
   CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
   const uint32_t bits = std::max (G->F.maxbits, G->G.maxbits);
-  for (G->w = 4; G->w > 1; G->w--)
-    {
-      size_t K = (bits + G->w - 1) / G->w;
-      size_t bytes = (size_t) curves * K * ((1u << G->w) - 1) * 4 * G->n * 4;
-      if (bytes < free_mem / 4)
-        break;
-    }
+  {
+    const double E = (double) G->F.E + G->G.E;
+    double best = 0;
+    uint32_t bw = 1;
+    for (uint32_t w = 1; w <= (G->nt != NULL ? 4u : RT_WMAX); w++)
+      {
+        size_t K = (bits + w - 1) / w;
+        size_t per = K * ((1u << w) - 1) * 4 * G->n * 4;
+        if ((double) per * curves >= free_mem / 4
+            || (w > 4 && G->nt == NULL && per > RT_WCAP (dF, G->n)))
+          continue;
+        double cost = (E + (1u << w) - 1 + w) * K;
+        if (bw == 1 || cost < best)
+          {
+            best = cost;
+            bw = w;
+          }
+      }
+    G->w = bw;
+  }
   G->nw = (1u << G->w) - 1;
   G->K = (bits + G->w - 1) / G->w;
   rt_digits (G, G->F);
@@ -2582,7 +2032,7 @@ gpu_roots_F (gpu_roots *G, uint32_t *out, mpz_t f, int *curve)
                 s.d_slots, (uint64_t) 0, (uint32_t) G->dF, i0, i1,
                 (int32_t *) G->d_num, (int32_t *) G->d_den, G->nt->d_scr);
       else
-        G->k->step<<<rt_blocks (G, ninst), GPU_TPB, 0, G->stream>>> (
+        G->k->step<<<rt_blocks (G, ninst), GPU_TPB, G->k->step_smem, G->stream>>> (
             G->tpi, (uint32_t) ninst, s.nr, G->S, s.d_state, G->d_cst,
             s.d_slots, 0, (uint32_t) G->dF, i0, i1, G->d_num, G->d_den,
             G->d_N, G->np0);
@@ -2617,7 +2067,7 @@ gpu_roots_G (gpu_roots *G, uint32_t *out, mpz_t f, int *curve)
                 (const int32_t *) NULL, base, (uint32_t) G->dF, i0, i1,
                 (int32_t *) G->d_num, (int32_t *) G->d_den, G->nt->d_scr);
       else
-        G->k->step<<<rt_blocks (G, ninst), GPU_TPB, 0, G->stream>>> (
+        G->k->step<<<rt_blocks (G, ninst), GPU_TPB, G->k->step_smem, G->stream>>> (
             G->tpi, (uint32_t) ninst, s.nr, G->S, s.d_state, G->d_cst, NULL,
             base, (uint32_t) G->dF, i0, i1, G->d_num, G->d_den, G->d_N,
             G->np0);

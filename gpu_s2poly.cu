@@ -166,9 +166,10 @@ gpu_ecm_stage2_poly_fit (const mpz_t N, unsigned long dF)
    scratch of 2 dF, its transforms of 1/F, F (3 P 2^(l+1) words) and
    Tprep (P dF); the RNS scratch reserved for the tree cache (4 P dF);
    the roots' numerators, denominators and inversion tree (3 dF numbers of
-   gpu_roots_words), constants, and the fixed-base table (window 4,
-   coefficients below 2^(64 |S|) bits).  Fixed: the progression tables (at
-   most 256 instances per SM beyond one per curve, gpu_roots.cu
+   gpu_roots_words), constants, and the fixed-base table (window 4 with
+   coefficients below 2^(64 |S|), or a wider window within gpu_roots.cu's
+   RT_WCAP: 2 dF numbers, at least 1 MB).  Fixed: the progression tables
+   (at most 256 instances per SM beyond one per curve, gpu_roots.cu
    rt_nr_target, S + 1 points each for F and G), the roots' NTT scratch
    and 64 MB for the rest (the RNS and NTT tables, the host-side copies'
    staging, kernels). */
@@ -190,7 +191,8 @@ s2p_bytes (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
                  + P * n * 4
                  + 4 * P * n * 4
                  + (3 * n + 64 + 9) * rw * 4
-                 + 16 * s * 15 * 4 * rw * 4
+                 + std::max (16 * s * 15 * 4 * rw * 4,     /* w <= 4 */
+                             std::max (1048576.0, 2 * n * rw * 4))
                  + 2 * (s + 1) * 4 * rw * 4;    /* its own instance */
   *fixed = 2 * (s + 1) * 4 * rw * 4 * (256.0 * sm + 128)
            + (double) gpu_roots_scratch_bytes (N) + 64e6;
