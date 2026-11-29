@@ -11,6 +11,9 @@
      covering solo odd and even L and distributed TPI; and a -param 2 / 1
      batch resumed from a GPU save file at B1/2 (stage 1 continued from
      B1done, sigmas from the file) against the CPU run from scratch.
+ (a'') the -gpu default (no -param, no sigma): the curves must be -param 2
+     ones (PARAM=2 in the save file, "sigma=2:" printed) whose residues equal
+     the CPU's ecm -param 2 at the save file's sigmas.
  (b) planted factors (planted.tsv, from find_planted.py): a GPU batch of 32
      curves from the window start must report p found in the given step
      by the given sigma; "bsgs" rows run with -gpubsgs.  planted_p2.tsv /
@@ -178,6 +181,31 @@ def check_residues_param(tmp, param):
             fails.append("resumed -param %d c%d\n%s" % (param, d, out[-1500:]))
 
 
+def check_residues_default(tmp):
+    """-gpu without -param or sigma: -param 2 curves (random sigma)"""
+    for d, curves in ((60, 32), (200, 32), (300, None)):
+        n_txt = open(os.path.join(BENCH, "c%d" % d)).read()
+        n = int(n_txt)
+        g = os.path.join(tmp, "g%d_def.save" % d)
+        if os.path.exists(g):
+            os.unlink(g)
+        out = ecm(["-gpu"] + (["-gpucurves", str(curves)] if curves else [])
+                  + ["-save", g, str(B1), "0"], n_txt)
+        gx = saved_x(g) if os.path.exists(g) else {}
+        ok = (len(gx) > 0 and saved_param(g) == {2}
+              and re.search(r"sigma=2:\d+-\d+", out) is not None)
+        if ok:
+            for s in (min(gx), max(gx)):
+                cx = cpu_x(tmp, d, s, 2, B1, n_txt)
+                if cx is None or (gx[s] - cx) % n != 0:
+                    ok = False
+        print("%s residues default param c%d %s curves (-param 2, sigma "
+              "%s..%s)" % ("ok  " if ok else "FAIL", d, curves or "default",
+                           min(gx) if gx else "?", max(gx) if gx else "?"))
+        if not ok:
+            fails.append("residues default param c%d\n%s" % (d, out[-1500:]))
+
+
 def saved_param(path):
     with open(path) as f:
         return set(int(m.group(1)) for m in
@@ -233,6 +261,7 @@ def main():
             check_residues(tmp)
             check_residues_param(tmp, 2)
             check_residues_param(tmp, 1)
+            check_residues_default(tmp)
         if "planted" in what:
             check_planted()
     print("check: %d failure(s), %.0f s" % (len(fails), time.monotonic() - t0))

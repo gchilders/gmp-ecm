@@ -307,6 +307,30 @@ gpu_ecm_stage1_max_bits (void)
 
 extern "C"
 int
+gpu_ecm_stage1_param_unsupported (const mpz_t N, int param,
+                                  size_t *max_bits)
+{
+  if (param == 3)
+    return 0;
+  if (max_bits != NULL)
+    *max_bits = warp_max_bits ();
+  if (mpz_sizeinbase (N, 2) > warp_max_bits ())
+    return 1;
+  /* every solo L has a generic kernel unless the build left them out */
+  const gpu_kernel_set *ks = gpu_kernels (1, 1);
+  if (ks == NULL || ks->s1_gen == NULL)
+    return 2;
+  const char *env = getenv ("GMPECM_GPU_KERNEL");
+  unsigned int force_tpi = 0;
+  if (env != NULL && (strcmp (env, "ntt") == 0
+                      || (sscanf (env, "%u", &force_tpi) == 1
+                          && force_tpi > 32)))
+    return 3;
+  return 0;
+}
+
+extern "C"
+int
 gpu_ecm_stage1_plan (const mpz_t N, unsigned int *curves, int verbose,
                      int param)
 {

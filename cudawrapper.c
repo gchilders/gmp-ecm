@@ -2,6 +2,8 @@
 
 #ifdef WITH_GPU
 
+#include <stdlib.h>
+
 #include "cudacommon.h"
 
 #include "gpu_stage1.h"
@@ -291,11 +293,31 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       return ECM_ERROR;
     }
 
-  /* The GPU takes the batch parametrizations: ECM_PARAM_BATCH_32BITS_D
-     (3, the default), ECM_PARAM_BATCH_SQUARE (1) and ECM_PARAM_BATCH_2 (2),
+  /* The GPU takes the batch parametrizations: ECM_PARAM_BATCH_2 (2, the
+     default), ECM_PARAM_BATCH_32BITS_D (3) and ECM_PARAM_BATCH_SQUARE (1),
      with 32-bit sigmas */
   if (params->param == ECM_PARAM_DEFAULT)
-      mutable_params->param = ECM_PARAM_BATCH_32BITS_D;
+    {
+      /* The default is -param 2: about 1.2 times as likely per curve to
+         find a factor as -param 3 for an 11-14 % slower step 1, so more
+         factors per hour (gpu_dev/PERF_LOG.md, entry D).  Where it has no
+         kernel, -param 3 (which main.c asks for again for the next
+         number). */
+      size_t lim = 0;
+      int why = gpu_ecm_stage1_param_unsupported (n, ECM_PARAM_BATCH_2, &lim);
+      mutable_params->param = why ? ECM_PARAM_BATCH_32BITS_D
+                                  : ECM_PARAM_BATCH_2;
+      if (why == 1)
+        outputf (OUTPUT_NORMAL, "GPU: using -param 3 (the default -param 2 "
+                 "takes inputs of at most %zu bits; this one has %zu)\n", lim,
+                 mpz_sizeinbase (n, 2));
+      else if (why == 2)
+        outputf (OUTPUT_NORMAL, "GPU: using -param 3 (this build has no "
+                 "-param 2 kernels: GPU_NO_PARAM12)\n");
+      else if (why == 3)
+        outputf (OUTPUT_NORMAL, "GPU: using -param 3 (no -param 2 kernel "
+                 "for GMPECM_GPU_KERNEL=%s)\n", getenv ("GMPECM_GPU_KERNEL"));
+    }
 
   if (params->param != ECM_PARAM_BATCH_32BITS_D
       && params->param != ECM_PARAM_BATCH_SQUARE

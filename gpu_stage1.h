@@ -32,6 +32,13 @@ extern "C" {
 /* Largest input (in bits) the GPU stage 1 kernels accept. */
 size_t gpu_ecm_stage1_max_bits (void);
 
+/* Whether stage 1 has kernels for N with -param PARAM (1, 2 or 3): 0 if
+   it has, else why not: 1 N is above the limit of -param 1/2 (*MAX_BITS
+   is set to it), 2 the build has no -param 1/2 kernels (GPU_NO_PARAM12),
+   3 GMPECM_GPU_KERNEL forces a shape that has none. */
+int gpu_ecm_stage1_param_unsupported (const mpz_t N, int param,
+                                      size_t *max_bits);
+
 /* Choose a kernel configuration for N.  If *curves is 0 it is set to the
    number of curves that fills the GPU for that configuration.  Returns a
    configuration handle (>= 0) for gpu_ecm_stage1, or ECM_ERROR. */

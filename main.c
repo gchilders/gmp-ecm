@@ -144,7 +144,8 @@ usage (void)
 #endif
 #ifdef WITH_GPU
     printf ("  -gpu         Use the GPU for stage 1 and stage 2 (stage 2: the FFT\n"
-            "               continuation, GMP-ECM's default B2).\n");
+            "               continuation, GMP-ECM's default B2).  Default\n"
+            "               -param 2 (-param 3 above 24572 bits).\n");
     printf ("  -gpubsgs     With -gpu, a baby-step giant-step stage 2 on the GPU\n"
             "               (default B2 = %d*B1).\n", GPU_STAGE2_DEFAULT_B2_FACTOR);
     printf ("  -cpustage2   With -gpu, do stage 2 on the CPU (FFT continuation).\n");
@@ -1396,6 +1397,12 @@ main (int argc, char *argv[])
           /* the GPU code replaces a curve count of 0 by what fills the GPU
              for this number, which depends on its size: ask again */
           params->gpu_number_of_curves = gpucurves;
+#ifdef WITH_GPU
+          /* and the parametrization: the GPU code writes back the one it
+             chose for the default, which depends on the size of n */
+          if (use_gpu)
+            params->param = param;
+#endif
 
             /* "blank" lines, or lines that could not be parsed correctly 
                will leave a 1 in this value */
