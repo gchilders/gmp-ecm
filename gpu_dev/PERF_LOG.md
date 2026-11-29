@@ -827,3 +827,78 @@ Tried, did not help (kept out):
   (~350 GB/s, near the 448 GB/s DRAM peak), so the "10 ms fixed cost per
   level" of the baseline profile is gone; what remains is bandwidth that
   only fusing conversions, transforms and products per level would save.
+
+### S2 final: stage-2 track (S2-A + S2-B) merged with the stage-1 track
+
+perf-loop (stage-1 track, C2_final, headline 3.4046) merged into the
+stage-2 branch; bench S2_final against C2_final (stage 1 is the same
+code, so its columns are noise; stage 2 against C2_final is A + B):
+
+```
+old: # label=C2_final git=1863b01 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.404631 elapsed_s=634 noise_med=0.0034 noise_max=0.1587
+new: # label=S2_final git=260f0b6 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
+ size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
+   60   3e+06 |      1.29      1.28  1.008 |      3.69      2.96  1.246 |   200.903   235.896  1.174
+   60 1.1e+07 |      4.68      4.65  1.007 |     12.44      8.87  1.402 |    58.405    73.962  1.266
+   60 4.3e+07 |     18.26     18.15  1.006 |     36.13     27.87  1.296 |    18.386    21.732  1.182
+   60 1.1e+08 |     46.71     46.42  1.006 |    127.25     62.22  2.045 |     5.748     9.205  1.601
+   60 2.6e+08 |    110.39    109.71  1.006 |    258.01    129.81  1.988 |     2.714     4.175  1.538
+  100   3e+06 |      2.99      2.98  1.003 |      5.60      4.80  1.165 |   116.515   128.538  1.103
+  100 1.1e+07 |     10.89     10.85  1.003 |     20.00     14.48  1.382 |    32.372    39.476  1.219
+  100 4.3e+07 |     42.50     42.37  1.003 |     57.38     45.81  1.253 |    10.012    11.341  1.133
+  100 1.1e+08 |    108.71    108.38  1.003 |    198.25    104.33  1.900 |     3.258     4.701  1.443
+  100 2.6e+08 |    256.95    256.15  1.003 |    405.01    221.51  1.828 |     1.511     2.094  1.386
+  155   3e+06 |      6.78      6.75  1.005 |      9.88      8.79  1.124 |    60.031    64.373  1.072
+  155 1.1e+07 |     24.74     24.63  1.005 |     33.57     27.64  1.214 |    17.150    19.133  1.116
+  155 4.3e+07 |     96.61     96.16  1.005 |     99.76     86.46  1.154 |     5.093     5.476  1.075
+  155 1.1e+08 |    247.12    245.97  1.005 |    343.76    221.31  1.553 |     1.692     2.140  1.265
+  155 2.6e+08 |    584.07    581.37  1.005 |    710.52    476.62  1.491 |     0.772     0.945  1.224
+  200   3e+06 |     10.44     10.37  1.007 |     13.16     11.97  1.099 |    42.376    44.765  1.056
+  200 1.1e+07 |     38.15     37.91  1.006 |     49.38     39.28  1.257 |    11.425    12.954  1.134
+  200 4.3e+07 |    148.99    148.10  1.006 |    141.63    121.00  1.170 |     3.441     3.716  1.080
+  200 1.1e+08 |    381.12    378.85  1.006 |    532.01    335.51  1.586 |     1.095     1.400  1.278
+  200 2.6e+08 |    900.79    895.44  1.006 |   1112.02    703.51  1.581 |     0.497     0.625  1.259
+  250   3e+06 |     16.96     16.87  1.005 |     17.72     16.17  1.096 |    28.836    30.267  1.050
+  250 1.1e+07 |     62.02     61.75  1.004 |     65.25     55.90  1.167 |     7.857     8.500  1.082
+  250 4.3e+07 |    242.28    241.24  1.004 |    193.13    172.61  1.119 |     2.297     2.416  1.052
+  250 1.1e+08 |    619.78    617.13  1.004 |    708.01    531.85  1.331 |     0.753     0.870  1.156
+  250 2.6e+08 |   1464.85   1458.61  1.004 |   1478.52   1056.85  1.399 |     0.340     0.398  1.170
+  270   3e+06 |     19.42     19.39  1.002 |     18.75     17.53  1.070 |    26.198    27.088  1.034
+  270 1.1e+07 |     71.07     70.96  1.002 |     68.32     59.77  1.143 |     7.174     7.649  1.066
+  270 4.3e+07 |    277.70    277.25  1.002 |    199.13    180.35  1.104 |     2.097     2.185  1.042
+  270 1.1e+08 |    710.41    709.26  1.002 |    718.01    540.35  1.329 |     0.700     0.800  1.143
+  270 2.6e+08 |   1679.06   1676.36  1.002 |   1496.52   1083.51  1.381 |     0.315     0.362  1.151
+  300   3e+06 |     23.49     23.48  1.000 |     20.00     19.62  1.019 |    22.993    23.201  1.009
+  300 1.1e+07 |     86.01     85.98  1.000 |     71.63     64.82  1.105 |     6.343     6.632  1.045
+  300 4.3e+07 |    336.13    335.98  1.000 |    212.25    197.42  1.075 |     1.824     1.875  1.028
+  300 1.1e+08 |    859.91    859.51  1.000 |    746.01    564.11  1.322 |     0.623     0.702  1.128
+  300 2.6e+08 |   2032.42   2031.49  1.000 |   1559.52   1195.27  1.305 |     0.278     0.310  1.113
+HEADLINE over 35 common cells: 3.4046 -> 3.8219 curves/s, speedup 1.1226x (+12.26%)
+```
+
+Headline 3.4046 -> 3.8219 curves/s (+12.3 % over stage-1 final; +31.6 %
+over the baseline 2.9036).  Stage 2 1.25x weighted (1.02-1.40x at
+3e6-43e6, 1.30-2.05x at 110e6-260e6).  check_suite PASS and
+check_products.sh PASS (7 cells) on the merged build.
+
+Not done / remaining ideas (estimated headline effect):
+* Step kernel of the roots for 155-300 digits (2 x 9, 2 x 12, 4 x 8; ~30 %
+  of stage 2 at c200 43e6): table traffic and 255-register occupancy
+  bound.  A solo step with the second operand streamed per product row
+  from shared memory (gm_eo_row takes b[i] as a scalar) and 7 L live
+  registers could reach 3 blocks per SM at L <= 20; or keep several table
+  points of a 4 x 6 / 8 x 3 instance in registers (process the table in
+  chunks of points over several steps, one boundary point per chunk in
+  memory).  +3-5 %.
+* Cheaper setup so that more progressions (better step occupancy, -10 to
+  -34 % step time measured) pay off: generate the progressions' starting
+  tables by finite differences across progressions (their first arguments
+  are arithmetic in the q index of F's s = u + 6 m q and G's o = o' + d2 q)
+  instead of S scalar multiplications each.  +2-4 %.
+* Fuse the RNS conversions, transforms and pointwise products of a tree
+  level (now DRAM-bandwidth bound: ~48 % of stage 2 at c200 43e6).
+  +5-8 %, large work.
+* Dedicated 10-product Edwards addition (add-2008-hwcd, no d) in the step:
+  -9 % step time, but it differs from the unified addition in exceptional
+  cases mod a prime of N, so "identical results" would need an argument
+  or a fallback.  +1-2 %.
