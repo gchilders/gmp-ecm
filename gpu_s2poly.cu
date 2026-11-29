@@ -159,19 +159,72 @@ gpu_ecm_stage2_poly_fit (const mpz_t N, unsigned long dF)
   return 0;
 }
 
-/* Curves per batch: about 2^18 coefficients (enough to fill a GPU), within
-   the free memory; GMPECM_S2POLY_BATCH overrides. */
-static uint32_t
-s2p_batch (const mpz_t N, unsigned long dF, uint32_t curves)
+/* Device bytes of a batch of B curves, from the allocations themselves:
+   *FIXED the part that does not grow with B (an upper bound), the return
+   value the bytes per curve.  Per curve: here 7 + l numbers of dF
+   coefficients (gpu_ecm_stage2_poly below); gpu_polyalg_create's PA_NTMP
+   scratch of 2 dF, its transforms of 1/F, F (3 P 2^(l+1) words) and
+   Tprep (P dF); the RNS scratch reserved for the tree cache (4 P dF);
+   the roots' numerators, denominators and inversion tree (3 dF numbers of
+   gpu_roots_words), constants, and the fixed-base table (window 4,
+   coefficients below 2^(64 |S|) bits).  Fixed: the progression tables (at
+   most 256 instances per SM beyond one per curve, gpu_roots.cu
+   rt_nr_target, S + 1 points each for F and G), the roots' NTT scratch
+   and 64 MB for the rest (the RNS and NTT tables, the host-side copies'
+   staging, kernels). */
+static double
+s2p_bytes (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
+           double *fixed)
 {
-  const char *env = getenv ("GMPECM_S2POLY_BATCH");
-  uint32_t B = env != NULL && atoi (env) > 0 ? (uint32_t) atoi (env)
-               : (uint32_t) std::max (1ul, (1ul << 18) / dF);
-  B = std::min (B, curves);
+  const double n = (double) dF, l = s2p_lg (dF);
+  const double nl = gpu_rns_limbs (R), P = gpu_rns_primes (R);
+  const double rw = (double) gpu_roots_words (N);
+  const double s = std::abs (S);
+  int dev, sm = 1;
+  CUDA_CHECK (cudaGetDevice (&dev));
+  CUDA_CHECK (cudaDeviceGetAttribute (&sm, cudaDevAttrMultiProcessorCount,
+                                      dev));
+  double curve = (7 + std::max (l, 1.0)) * n * nl * 4
+                 + 6 * 2 * n * nl * 4
+                 + (l + 1 <= gpu_rns_lg (R) ? 3 * P * 2 * n * 4 : 0)
+                 + P * n * 4
+                 + 4 * P * n * 4
+                 + (3 * n + 64 + 9) * rw * 4
+                 + 16 * s * 15 * 4 * rw * 4
+                 + 2 * (s + 1) * 4 * rw * 4;    /* its own instance */
+  *fixed = 2 * (s + 1) * 4 * rw * 4 * (256.0 * sm + 128)
+           + (double) gpu_roots_scratch_bytes (N) + 64e6;
+  return curve;
+}
+
+/* Curves per batch: as many as the free memory holds (less the margin the
+   tree cache leaves), in batches of equal size; GMPECM_S2POLY_BATCH sets
+   the largest batch (still within memory).  Larger batches fill the GPU
+   better (more curves per launch, fewer progressions per curve for the
+   roots).  The memory left after the largest batch goes to the tree
+   cache. */
+static uint32_t
+s2p_batch (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
+           uint32_t curves, double *model)
+{
   size_t free_mem, total_mem;
   CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
-  while (B > 1 && s2p_mem (N, dF, B) > 0.9 * free_mem)
-    B--;
+  double fixed, per = s2p_bytes (N, dF, S, R, &fixed);
+  const double margin = total_mem / 20 + ((size_t) 256 << 20);
+  double room = (double) free_mem - margin - fixed;
+  uint32_t bmax = room >= per ? (uint32_t) std::min (room / per, 1e6) : 1;
+  const char *env = getenv ("GMPECM_S2POLY_BATCH");
+  if (env != NULL && atoi (env) > 0)
+    bmax = std::min (bmax, (uint32_t) atoi (env));
+  bmax = std::max (1u, bmax);
+  /* equal batches: no batch padded with repeats */
+  const uint32_t nb = (curves + bmax - 1) / bmax;
+  const uint32_t B = (curves + nb - 1) / nb;
+  outputf (OUTPUT_VERBOSE, "GPU stage 2: %.1f MB per curve, %.0f MB "
+           "fixed, %.0f MB free: at most %u curves, %u batches of %u\n",
+           per / 1048576.0, fixed / 1048576.0, free_mem / 1048576.0, bmax,
+           nb, B);
+  *model = fixed + B * per;
   return B;
 }
 
@@ -189,8 +242,11 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
       return ECM_ERROR;
     }
   const int l = s2p_lg (dF);
-  const uint32_t B = s2p_batch (N, dF, curves);
+  size_t free0, total0;
+  CUDA_CHECK (cudaMemGetInfo (&free0, &total0));
   gpu_rns *R = gpu_rns_create (N, l + 1, 1);
+  double model;
+  const uint32_t B = s2p_batch (N, dF, S, R, curves, &model);
   const int nl = gpu_rns_limbs (R);
   gpu_polyalg *PA = gpu_polyalg_create (R, dF, B);
   gpu_roots *RT = gpu_roots_create (N, 0, 0, S, d1, d2, i0, dF, k, nl, B, 0);
@@ -239,8 +295,16 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
         gpu_rns_reserve (R, (size_t) 4 * B * gpu_rns_primes (R) * dF);
         size_t free_mem, total_mem;
         CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
+        outputf (OUTPUT_VERBOSE, "GPU stage 2: %.0f MB allocated (estimate"
+                 " %.0f MB)\n", (free0 - free_mem) / 1048576.0,
+                 model / 1048576.0);
         const size_t margin = total_mem / 20 + ((size_t) 256 << 20);
         gpu_polyalg_treecache (PA, free_mem > margin ? free_mem - margin : 0);
+        CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
+        outputf (OUTPUT_VERBOSE, "GPU stage 2: F's tree transforms kept "
+                 "for %d of %d levels; %.0f MB in use, %.0f MB free\n",
+                 gpu_polyalg_kept (PA), l, (free0 - free_mem) / 1048576.0,
+                 free_mem / 1048576.0);
       }
   }
 

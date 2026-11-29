@@ -273,3 +273,114 @@ Host-side items (context creation, autotuning, scalar prep, transfers) are
 
 (Each entry: what changed, why, per-cell before/after (compare.py output),
 headline delta, check_suite result.)
+
+### A. Stage-2 sub-batch sized by device memory (gpu_s2poly.cu s2p_batch)
+
+What: the polynomial stage 2 took 2^18/dF curves per sub-batch (16, 8, 4,
+2, 1 at 3e6 .. 260e6), capped by a rough memory estimate (s2p_mem, x1.25).
+Now s2p_bytes counts the allocations that grow with the batch, per curve:
+the 7 + l coefficient arrays of gpu_ecm_stage2_poly, polyalg's 6 scratch
+arrays of 2 dF, its 1/F and F transforms (3 P 2^(l+1)) and Tprep (P dF),
+the RNS scratch reserved for the tree cache (4 P dF), the roots'
+numerators/denominators/inversion tree (3 dF numbers) and fixed-base table
+(w = 4 bound); plus a fixed part bounded from above (progression tables
+for 256 instances per SM, roots NTT scratch, 64 MB).  The batch is the
+largest that fits in cudaMemGetInfo's free memory minus the tree cache's
+own margin (total/20 + 256 MB), then evened out (ceil(curves/nb) curves in
+each of nb batches, so no batch is padded with repeats).
+GMPECM_S2POLY_BATCH still sets a maximum (memory-checked).  What memory is
+left goes to F's tree-transform cache as before (which therefore keeps
+fewer levels: e.g. 4 of 17 instead of 12 of 17 at c200 110e6; larger
+batches win anyway, see below).  -v prints the model ("MB per curve, MB
+fixed, at most B curves, nb batches of B"), the bytes actually allocated
+before the cache, and the levels kept with the device memory in use.
+gpu_ecm_stage2_poly_fit (dF choice) is unchanged, so dF, k, B2, S are
+unchanged.
+
+Why: profile item 2; larger batches fill the GPU (more curves per
+launch, fewer roots progressions per curve so less setup, fewer
+launch-bound small transform levels per curve).
+
+Resulting sub-batches (curves): c60 211/103/51/24/12, c100 143/69/34/16/8,
+c155 97/47/23/10/5, c200 79/38/19/8/4, c250 63/30/15/6/3, c270
+58/28/14/6/3, c300 53/25/12/5/2 (3e6 .. 260e6).
+
+Sweep before choosing "as large as fits" (16 or 64 curves, GPU ms of
+Step 2):
+
+| cell | batch | tree levels kept | Step 2 ms |
+|---|---|---|---|
+| c200 110e6, 16 curves | 2 (old) | 12/17 | 8517 |
+| | 4 | 12/17 | 6938 |
+| | 8 (new) | 4/17 | 5953 |
+| c200 11e6, 64 curves | 8 (old) | 10/15 | 3160 |
+| | 16 | 10/15 | 2794 |
+| | 32 (new: 2 x 32) | 4/15 | 2653 |
+| c300 110e6, 16 curves | 2 (old) | 12/17 | 11863 |
+| | 4 (new) | 10/17 | 10012 |
+
+So fewer cached tree levels cost less than the batch gains; the memory
+goes to the batch first.  Model check: c200 110e6 B = 8: 5474 MB
+allocated before the cache, model 6345 MB (fixed part overestimated);
+c200 11e6 B = 32: 5230 vs 5859; c300 110e6 B = 4: 4146 vs 4994.
+
+Benchmark method change (gpu_dev/bench/bench.py): stage 2 is timed for
+C and 2C curves with C = two full sub-batches.  The binary now prints the
+largest sub-batch ("at most B curves"), so bench.py sets C = 2B when 2B
+exceeds its default C (32/16/8/4/2); without that, C curves would be one
+batch of C and the slope would miss the per-batch fixed cost.  Old
+binaries print no such line and are measured exactly as before.  The full
+bench takes 26 min instead of 10.
+
+Result (bench itemA vs baseline; stage-1 columns are unchanged code, so
+their 0.6-1.5 % is this run's clock/thermal state):
+
+```
+old: # label=baseline git=15188ce+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=2.903588 elapsed_s=621 noise_med=0.0038 noise_max=0.0124
+new: # label=itemA git=741976a+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.135392 elapsed_s=1583 noise_med=0.0021 noise_max=0.0080
+ size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
+   60   3e+06 |      1.53      1.51  1.015 |      3.69      3.31  1.114 |   191.568   207.431  1.083
+   60 1.1e+07 |      5.58      5.50  1.015 |     12.75     10.37  1.230 |    54.538    63.001  1.155
+   60 4.3e+07 |     21.80     21.48  1.015 |     37.50     32.17  1.166 |    16.863    18.641  1.105
+   60 1.1e+08 |     55.76     54.94  1.015 |    126.00     77.15  1.633 |     5.502     7.571  1.376
+   60 2.6e+08 |    131.79    129.84  1.015 |    270.00    162.76  1.659 |     2.489     3.418  1.373
+  100   3e+06 |      3.92      3.90  1.007 |      5.60      5.39  1.037 |   105.049   107.647  1.025
+  100 1.1e+07 |     14.32     14.22  1.007 |     19.56     16.50  1.186 |    29.509    32.559  1.103
+  100 4.3e+07 |     55.92     55.51  1.007 |     57.13     50.50  1.131 |     8.845     9.433  1.066
+  100 1.1e+08 |    143.06    142.00  1.007 |    201.51    128.94  1.563 |     2.902     3.691  1.272
+  100 2.6e+08 |    338.12    335.62  1.007 |    408.51    271.26  1.506 |     1.339     1.648  1.230
+  155   3e+06 |      8.75      8.68  1.008 |      9.44      9.00  1.049 |    54.975    56.556  1.029
+  155 1.1e+07 |     32.00     31.75  1.008 |     33.82     28.24  1.197 |    15.194    16.670  1.097
+  155 4.3e+07 |    125.01    124.03  1.008 |     99.38     88.31  1.125 |     4.456     4.710  1.057
+  155 1.1e+08 |    319.80    317.29  1.008 |    343.76    242.11  1.420 |     1.507     1.788  1.186
+  155 2.6e+08 |    755.87    749.92  1.008 |    714.02    507.42  1.407 |     0.680     0.795  1.169
+  200   3e+06 |     13.16     13.06  1.008 |     13.19     12.42  1.062 |    37.948    39.247  1.034
+  200 1.1e+07 |     48.17     47.79  1.008 |     49.38     41.24  1.197 |    10.252    11.232  1.096
+  200 4.3e+07 |    188.19    186.73  1.008 |    141.38    125.53  1.126 |     3.034     3.202  1.055
+  200 1.1e+08 |    481.43    477.69  1.008 |    534.76    375.07  1.426 |     0.984     1.173  1.192
+  200 2.6e+08 |   1137.88   1129.05  1.008 |   1116.52    795.76  1.403 |     0.444     0.520  1.171
+  250   3e+06 |     21.00     20.83  1.008 |     17.72     18.16  0.976 |    25.829    25.643  0.993
+  250 1.1e+07 |     76.89     76.29  1.008 |     64.88     58.19  1.115 |     7.054     7.436  1.054
+  250 4.3e+07 |    300.47    298.13  1.008 |    193.25    180.03  1.073 |     2.025     2.091  1.033
+  250 1.1e+08 |    768.67    762.69  1.008 |    707.26    565.68  1.250 |     0.678     0.753  1.111
+  250 2.6e+08 |   1816.77   1802.64  1.008 |   1478.02   1161.01  1.273 |     0.304     0.337  1.112
+  270   3e+06 |     30.69     30.48  1.007 |     18.69     18.25  1.024 |    20.252    20.521  1.013
+  270 1.1e+07 |    112.36    111.61  1.007 |     68.13     61.90  1.101 |     5.541     5.763  1.040
+  270 4.3e+07 |    439.05    436.13  1.007 |    200.01    187.69  1.066 |     1.565     1.603  1.024
+  270 1.1e+08 |   1123.20   1115.73  1.007 |    720.02    588.76  1.223 |     0.543     0.587  1.081
+  270 2.6e+08 |   2654.72   2637.07  1.007 |   1496.04   1193.69  1.253 |     0.241     0.261  1.084
+  300   3e+06 |     34.12     33.91  1.006 |     20.01     19.84  1.008 |    18.476    18.605  1.007
+  300 1.1e+07 |    124.95    124.17  1.006 |     71.82     66.45  1.081 |     5.082     5.246  1.032
+  300 4.3e+07 |    488.28    485.22  1.006 |    211.39    198.76  1.064 |     1.429     1.462  1.023
+  300 1.1e+08 |   1249.16   1241.32  1.006 |    744.52    605.02  1.231 |     0.502     0.542  1.080
+  300 2.6e+08 |   2952.43   2933.90  1.006 |   1561.54   1323.54  1.180 |     0.222     0.235  1.060
+HEADLINE over 35 common cells: 2.9036 -> 3.1354 curves/s, speedup 1.0798x (+7.98%)
+```
+
+Headline 2.9036 -> 3.1354 curves/s (+7.98 %); stage 2 alone 1.176x
+(weighted geometric mean over the cells), 1.06-1.23x at 3e6-43e6 and
+1.18-1.66x at 110e6-260e6.  Only c250 3e6 is slower (s2 -2.4 %).
+
+Correctness: check_suite PASS (residues, planted stage-1/poly/BSGS
+factors, test.gpuecm); the change only regroups curves, every curve's
+stage 2 is the same computation.

@@ -154,6 +154,7 @@ RE_DF = re.compile(r"polynomial continuation, dF=(\d+), k=(\d+), (\d+) NTT "
                    r"primes, (\d+) curves at a time")
 RE_B2 = re.compile(r"Using B1=\S+, B2=(\d+)")
 RE_PEAK = re.compile(r"Peak memory usage: (\d+)MB")
+RE_BMAX = re.compile(r"GPU stage 2: .* at most (\d+) curves")
 C_DEFAULT = {3e6: 32, 11e6: 16, 43e6: 8, 110e6: 4, 260e6: 2}
 
 
@@ -195,6 +196,9 @@ def s2_run(d, b1, c):
     mb = RE_B2.search(out)
     if mb:
         info["B2"] = mb.group(1)
+    mx = RE_BMAX.search(out)
+    if mx:
+        info["bmax"] = int(mx.group(1))
     mp = RE_PEAK.search(out)
     if mp:
         info["peak_mb"] = int(mp.group(1))
@@ -216,7 +220,12 @@ def measure_s2(d, b1, batch_curves):
         g, cp, w, info = s2_run(d, b1, c)
         if i == 0 and info.get("dF"):
             nat = max(1, (1 << 18) // info["dF"])
-            if c < 2 * nat:   # dF lowered: make C two natural sub-batches
+            if info.get("bmax", 0) * 2 > c:
+                # sub-batches sized by memory (bmax = the largest):
+                # C = two full sub-batches
+                c = 2 * info["bmax"]
+                g, cp, w, info = s2_run(d, b1, c)
+            elif c < 2 * nat:   # dF lowered: make C two natural sub-batches
                 c = 2 * nat
                 g, cp, w, info = s2_run(d, b1, c)
         t1.append(g); cpu1.append(cp); w1.append(w)
