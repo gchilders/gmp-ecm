@@ -84,6 +84,7 @@
 #include "gpu_nmul.cuh"
 
 #include "gpu_roots_sb.cuh"
+#include "gpu_roots_team.cuh"
 
 /* the widest window of the fixed-base tables (digits are bytes), and the
    most bytes of table per curve for a window above 4: as many as two dF
@@ -529,6 +530,7 @@ rt_put (rt_kernels *t)
           t[L].n.setup = rt_setup_kernel<L>;
           t[L].n.step = rt_step_kernel<L>;
           t[L].n.vec = rt_vec_kernel<L>;
+          t[L].n.tstep = rt_team_step (L);
         }
       if constexpr (L >= 6)
         {
@@ -686,6 +688,7 @@ struct rt_set {
 struct gpu_roots {
   mpz_t N, R, R2;         /* R = 2^(32 n) mod N, R2 = R^2 mod N */
   uint32_t tpi, L, n, np0, C, nl;
+  bool team;              /* the team step (gpu_roots_team.cuh) */
   size_t dF;
   unsigned long blocks;
   int S, dickson_a, verbose;
@@ -943,6 +946,34 @@ rt_blocks (const gpu_roots *G, uint64_t count)
   return (uint32_t) (rt_padded (G, count) * G->tpi / GPU_TPB);
 }
 
+/* the most steps any of NR progressions of G has among the roots [BASE,
+   BASE + DF) (progression r has root numbers r + n NR) */
+static uint32_t
+rt_gsteps (uint32_t nr, uint64_t base, size_t dF)
+{
+  uint32_t its = 0;
+  for (uint32_t r = 0; r < nr; r++)
+    {
+      int64_t lo = (int64_t) base - r, hi = (int64_t) (base + dF) - r;
+      int64_t nlo = lo > 0 ? (lo + nr - 1) / nr : 0;
+      int64_t nhi = hi > 0 ? (hi + nr - 1) / nr : 0;
+      its = std::max (its, (uint32_t) (nhi - nlo));
+    }
+  return its;
+}
+
+/* threads per SM of the team step kernel of KS (all that are resident:
+   with the tables in registers more threads cost no table traffic, only
+   setup) */
+static uint32_t
+rt_team_per_sm (const rt_kset *ks)
+{
+  int b = 0;
+  CUDA_CHECK (cudaOccupancyMaxActiveBlocksPerMultiprocessor (&b, ks->tstep,
+                                                             GPU_TPB, 0));
+  return (uint32_t) std::max (1, b) * GPU_TPB;
+}
+
 /* Progressions per curve wanted for ROOTS roots.  The steps run at the
    arithmetic ceiling of the shape only with enough threads (fewer and they
    are latency-bound; more cost setup: about 256 per SM was best on an A10
@@ -950,24 +981,149 @@ rt_blocks (const gpu_roots *G, uint64_t count)
    instances for that, but at most ROOTS / K, so that the setup (S K
    additions per progression, K digits) stays below the steps (S per
    root).  GMPECM_ROOTS_NR sets it, GMPECM_ROOTS_FILL the threads per SM. */
-static uint32_t
-rt_nr_target (const gpu_roots *G, double roots, double kbits)
+/* what the number of progressions depends on: the step kernel (KS, TPI
+   threads per group, TEAM or not, or the NTT backend NT), S, C curves */
+struct rt_fillp {
+  const rt_kset *k;
+  uint32_t tpi;
+  bool team;
+  const struct rt_ntt *nt;
+  int S;
+  uint32_t C;
+};
+
+/* instances (all curves) the step kernel runs at once (its fill) */
+static double
+rt_fill (const rt_fillp &f)
 {
-  const char *env = getenv ("GMPECM_ROOTS_NR");
-  if (env != NULL && atoi (env) > 0)
-    return (uint32_t) atoi (env);
   int dev, sm = 1;
   CUDA_CHECK (cudaGetDevice (&dev));
   CUDA_CHECK (cudaDeviceGetAttribute (&sm, cudaDevAttrMultiProcessorCount,
                                       dev));
-  env = getenv ("GMPECM_ROOTS_FILL");
+  const char *env = getenv ("GMPECM_ROOTS_FILL");
   const double per_sm = env != NULL && atoi (env) > 0 ? atoi (env) : 256;
-  double fill = sm * per_sm / ((double) G->tpi * G->C);
-  if (G->nt != NULL)        /* one block per instance: twice the slots */
-    fill = 2.0 * G->nt->slots / G->C;
-  double bal = roots / std::max (1.0, kbits / (G->nt != NULL ? 4 : RT_WMAX));
+  if (f.team)               /* rt_team_tpw instances per warp */
+    return sm * (env != NULL && atoi (env) > 0 ? per_sm
+                 : rt_team_per_sm (f.k)) / 32.0
+           * rt_team_tpw (std::abs (f.S), f.tpi);
+  return sm * per_sm / f.tpi;
+}
+
+static uint32_t
+rt_nr_target (const rt_fillp &f, double roots, double kbits)
+{
+  const char *env = getenv ("GMPECM_ROOTS_NR");
+  if (env != NULL && atoi (env) > 0)
+    return (uint32_t) atoi (env);
+  double fill = rt_fill (f) / f.C;
+  if (f.nt != NULL)         /* one block per instance: twice the slots */
+    fill = 2.0 * f.nt->slots / f.C;
+  double bal = roots / std::max (1.0, kbits / (f.nt != NULL ? 4 : RT_WMAX));
   double nr = std::min (fill, bal);
   return nr < 1 ? 1 : (uint32_t) std::min (nr, 65536.0);
+}
+
+static rt_fillp
+rt_fillp_of (const gpu_roots *G)
+{
+  return { G->k, G->tpi, G->team, G->nt, G->S, G->C };
+}
+
+/* The progressions of F (rt_plan_F): the first dF j = 1 (mod 6) prime to
+   d1 (the last JMAX), st = 6 m kf with m a product of primes >= 5 of d1,
+   phi (m) kf progressions within the target; the j of a progression not
+   prime to d1 are skipped, so a step costs the same whatever it yields:
+   m and kf with the fewest steps, i.e. the largest m kf. */
+struct rt_fprog {
+  uint64_t jmax, st;
+  unsigned long m;
+  uint32_t kf, nr, steps;
+};
+
+static rt_fprog
+rt_fprog_make (const rt_fillp &f, size_t dF, unsigned long d1,
+               unsigned long d2)
+{
+  rt_fprog r;
+  uint64_t j = 1;
+  for (size_t cnt = 0; cnt < dF; j += 6)
+    cnt += rt_gcd (j, d1) == 1;
+  r.jmax = j - 6;
+  const int S = std::abs (f.S);
+  const double kbits = S * (log2 ((double) d2 * r.jmax) + 1);
+  const uint32_t target = rt_nr_target (f, (double) dF, kbits);
+  std::vector<unsigned long> ps;
+  unsigned long rest = d1;
+  for (unsigned long p = 2; rest > 1; p++)
+    {
+      if (p * p > rest)
+        p = rest;
+      if (rest % p != 0)
+        continue;
+      while (rest % p == 0)
+        rest /= p;
+      if (p >= 5)
+        ps.push_back (p);
+    }
+  double best = 0;
+  r.m = 1;
+  r.kf = 1;
+  for (uint32_t sub = 0; sub < (1u << std::min ((size_t) 16, ps.size ()));
+       sub++)
+    {
+      unsigned long m = 1, ph = 1;
+      for (size_t b = 0; b < ps.size () && b < 16; b++)
+        if (sub >> b & 1)
+          {
+            m *= ps[b];
+            ph *= ps[b] - 1;
+          }
+      if (ph > target && sub != 0)
+        continue;
+      const uint32_t kf = std::max ((uint32_t) 1, (uint32_t) (target / ph));
+      const double v = (double) m * kf;
+      if (v > best)
+        {
+          best = v;
+          r.m = m;
+          r.kf = kf;
+        }
+    }
+  unsigned long ph = 1;
+  for (unsigned long p : ps)
+    if (r.m % p == 0)
+      ph *= p - 1;
+  r.nr = (uint32_t) ph * r.kf;
+  r.st = 6 * (uint64_t) r.m * r.kf;
+  r.steps = (uint32_t) ((r.jmax - 1) / r.st + 1);
+  return r;
+}
+
+/* The progressions of G (rt_plan_G): st = d2 kg, phi kg of them (phi the
+   residues o mod d2 with gcd (i0 + o, d2) = 1), kg as large as the target
+   allows; *STEPS: the steps of all BLOCKS blocks (rt_launch_step's) */
+static uint32_t
+rt_gprog_make (const rt_fillp &f, size_t dF, unsigned long blocks,
+               unsigned long d1, unsigned long d2, const mpz_t i0,
+               uint32_t *kg, uint64_t *steps)
+{
+  const int S = std::abs (f.S);
+  const unsigned long i0m = mpz_fdiv_ui (i0, d2);
+  unsigned long ph = 0;
+  for (unsigned long o = 0; o < d2; o++)
+    ph += rt_gcd ((i0m + o) % d2, d2) == 1;
+  double last = mpz_get_d (i0) + (double) dF * blocks * d2 / ph;
+  double kbits = S * (log2 ((double) d1 * (last + 1)) + 1);
+  uint32_t target = rt_nr_target (f, (double) dF * blocks, kbits);
+  *kg = std::max ((uint32_t) 1, (uint32_t) (target / ph));
+  const uint32_t nr = (uint32_t) ph * *kg;
+  if (steps != NULL)
+    {
+      *steps = 0;
+      for (unsigned long b = 0; b < blocks; b++)
+        *steps += rt_gsteps (nr, (uint64_t) b * dF, dF);
+    }
+  return nr;
 }
 
 size_t
@@ -1032,35 +1188,20 @@ rt_plan_F (gpu_roots *G, unsigned long d1, unsigned long d2)
     rank.push_back (rt_gcd (j, d1) == 1 ? (int32_t) cnt++ : -1);
   const uint64_t jmax = j - 6;
 
-  /* m: primes >= 5 of d1 while phi (m) stays within the target */
   const int S = std::abs (G->S);
-  double kbits = S * (log2 ((double) d2 * jmax) + 1);
-  uint32_t target = rt_nr_target (G, (double) G->dF, kbits);
-  unsigned long m = 1, ph = 1, rest = d1;
-  for (unsigned long p = 2; rest > 1; p++)
-    {
-      if (p * p > rest)
-        p = rest;
-      if (rest % p != 0)
-        continue;
-      while (rest % p == 0)
-        rest /= p;
-      if (p >= 5 && ph * (p - 1) <= target)
-        {
-          m *= p;
-          ph *= p - 1;
-        }
-    }
-  const uint32_t kf = std::max ((uint32_t) 1, (uint32_t) (target / ph));
-  s.nr = (uint32_t) ph * kf;
-  s.st = 6 * (uint64_t) m * kf;
+  const rt_fprog fp = rt_fprog_make (rt_fillp_of (G), G->dF, d1, d2);
+  assert (fp.jmax == jmax);
+  const unsigned long m = fp.m;
+  const uint32_t kf = fp.kf;
+  s.nr = fp.nr;
+  s.st = fp.st;
   std::vector<uint64_t> start;
   for (uint32_t q = 0; q < kf; q++)
     for (uint64_t u = 1; u < 6 * m; u += 6)
       if (rt_gcd (u, m) == 1)
         start.push_back (u + 6 * m * q);
   assert (start.size () == s.nr);
-  s.steps = (uint32_t) ((jmax - 1) / s.st + 1);
+  s.steps = fp.steps;
 
   std::vector<int32_t> slots ((size_t) s.steps * s.nr);
   for (uint32_t nn = 0; nn < s.steps; nn++)
@@ -1082,7 +1223,7 @@ rt_plan_F (gpu_roots *G, unsigned long d1, unsigned long d2)
   mpz_set_ui (dv, d2);
   mpz_mul_ui (dv, dv, s.st);
   s.co = rt_coeffs (s.nr, S, G->dickson_a, v0, dv,
-                    G->nt == NULL && G->tpi == 1);
+                    G->nt == NULL && G->tpi == 1 && !G->team);
   s.maxbits = rt_maxbits (*s.co);
   mpz_clear (dv);
 }
@@ -1094,14 +1235,9 @@ rt_plan_G (gpu_roots *G, unsigned long d1, unsigned long d2, const mpz_t i0)
   rt_set &s = G->G;
   const int S = std::abs (G->S);
   const unsigned long i0m = mpz_fdiv_ui (i0, d2);
-  unsigned long ph = 0;
-  for (unsigned long o = 0; o < d2; o++)
-    ph += rt_gcd ((i0m + o) % d2, d2) == 1;
-  double last = mpz_get_d (i0) + (double) G->dF * G->blocks * d2 / ph;
-  double kbits = S * (log2 ((double) d1 * (last + 1)) + 1);
-  uint32_t target = rt_nr_target (G, (double) G->dF * G->blocks, kbits);
-  const uint32_t kg = std::max ((uint32_t) 1, (uint32_t) (target / ph));
-  s.nr = (uint32_t) ph * kg;
+  uint32_t kg;
+  s.nr = rt_gprog_make (rt_fillp_of (G), G->dF, G->blocks, d1, d2, i0, &kg,
+                        NULL);
   s.st = (uint64_t) d2 * kg;
 
   std::vector<rt_z> v0 (s.nr);
@@ -1119,7 +1255,7 @@ rt_plan_G (gpu_roots *G, unsigned long d1, unsigned long d2, const mpz_t i0)
   mpz_set_ui (dv, d1);
   mpz_mul_ui (dv, dv, s.st);
   s.co = rt_coeffs (s.nr, S, G->dickson_a, v0, dv,
-                    G->nt == NULL && G->tpi == 1);
+                    G->nt == NULL && G->tpi == 1 && !G->team);
   s.maxbits = rt_maxbits (*s.co);
   mpz_clear (dv);
 }
@@ -1321,21 +1457,26 @@ rt_pick_ntt (gpu_roots *G, const mpz_t N, uint32_t need, bool forced)
     rt_ntt_zscr (nt);
 }
 
-/* seconds per Edwards addition of the step kernel of shape TPI x L (KS)
-   for N, at its fill (rt_nr_target: 256 threads per SM), S additions per
-   step, on zeros (the products do not depend on the data) */
+/* seconds per Edwards addition of the step kernel of shape TPI x L (KS;
+   TEAM: its team step) for N, at its fill (rt_nr_target: 256 threads per
+   SM), S additions per step, on zeros (the products do not depend on the
+   data) */
 static double
 rt_time_step (const rt_kset *ks, uint32_t tpi, uint32_t L, const mpz_t N,
-              uint32_t S)
+              uint32_t S, bool team = false)
 {
   int dev, sm = 1;
   CUDA_CHECK (cudaGetDevice (&dev));
   CUDA_CHECK (cudaDeviceGetAttribute (&sm, cudaDevAttrMultiProcessorCount,
                                       dev));
   const uint32_t n = tpi * L, per = GPU_TPB / tpi;
-  const uint32_t ninst =
-    (256 * sm / tpi + per - 1) / per * per;
-  const uint32_t steps = 2;
+  const uint32_t tpw = rt_team_tpw (S, tpi);
+  const uint32_t tsm = team ? rt_team_per_sm (ks) : 256;
+  const uint32_t ninst = team ? tsm * sm / 32 * tpw
+                         : (256 * sm / tpi + per - 1) / per * per;
+  /* enough steps that the launch's table loads do not count (about 96
+     additions per instance) */
+  const uint32_t steps = std::max (4u, 96 / S);
   std::vector<uint32_t> h (n);
   gpu_to_limbs (h.data (), n, N);
   uint32_t *d_N = rt_upload (h);
@@ -1350,9 +1491,14 @@ rt_time_step (const rt_kset *ks, uint32_t tpi, uint32_t L, const mpz_t N,
   CUDA_CHECK (cudaMemset (cst, 0, (size_t) RC_COUNT * n * 4));
   CUDA_CHECK (cudaMemset (state, 0, sw * 4));
   const double t = rt_time ([&] {
-      ks->step<<<ninst * tpi / GPU_TPB, GPU_TPB, ks->step_smem>>> (
-          tpi, ninst, ninst, S, state, cst, NULL, 0, ninst * steps, 0, steps,
-          num, num + nw, d_N, 1u);
+      if (team)
+        ks->tstep<<<tsm * sm / GPU_TPB, GPU_TPB>>> (
+            tpi, ninst, ninst, S, state, cst, NULL, 0, ninst * steps, 0,
+            steps, num, num + nw, d_N, 1u);
+      else
+        ks->step<<<ninst * tpi / GPU_TPB, GPU_TPB, ks->step_smem>>> (
+            tpi, ninst, ninst, S, state, cst, NULL, 0, ninst * steps, 0,
+            steps, num, num + nw, d_N, 1u);
       CUDA_CHECK (cudaGetLastError ());
     }, (double) ninst * steps * S);
   CUDA_CHECK (cudaFree (cst));
@@ -1362,61 +1508,71 @@ rt_time_step (const rt_kset *ks, uint32_t tpi, uint32_t L, const mpz_t N,
   return t;
 }
 
-/* The roots' shape by timing (once per limb count NEED): for each TPI of
-   1 (solo) .. 32 the fewest limbs TPI L >= NEED with kernels, within
-   budget (rt_shape's L <= 12 rule does not apply to solo), the fastest
-   step kernel on this GPU; *TPI, *L (rt_shape's choice) are kept if they
-   are not within a warp.  GMPECM_ROOTS_PROF prints the timings. */
-static void
-rt_pick_shape (const mpz_t N, uint32_t need, uint32_t S, uint32_t *tpi,
-               uint32_t *L)
+/* the team step for S additions with the kernels KS of TPI threads, if
+   there is one and GMPECM_ROOTS_TEAM is not 0 */
+static bool
+rt_team_ok (const rt_kset *ks, uint32_t tpi, uint32_t S)
 {
-  struct pick { uint32_t need, tpi, L; };
+  const char *env = getenv ("GMPECM_ROOTS_TEAM");
+  return ks != NULL && ks->tstep != NULL && rt_team_tpw (S, tpi) > 0
+         && (env == NULL || atoi (env) != 0);
+}
+
+/* The roots' candidate shapes, timed (once per limb count NEED and S): for
+   each TPI of 1 (solo) .. 32 the fewest limbs TPI L >= NEED with kernels,
+   within budget (rt_shape's L <= 12 rule does not apply to solo), the step
+   kernel and the team step, seconds per addition at their fill.
+   GMPECM_ROOTS_PROF prints the timings; GMPECM_ROOTS_TEAM=1 takes the
+   team step whenever there is one, =0 never. */
+struct rt_cand {
+  uint32_t tpi, L;
+  bool team;
+  double t;
+};
+
+static std::vector<rt_cand>
+rt_shape_cands (const mpz_t N, uint32_t need, uint32_t S)
+{
+  struct pick { uint32_t need, S; std::vector<rt_cand> c; };
   static std::vector<pick> picks;
   for (const pick &p : picks)
-    if (p.need == need)
-      {
-        *tpi = p.tpi;
-        *L = p.L;
-        return;
-      }
-  if (*tpi <= 32)
+    if (p.need == need && p.S == S)
+      return p.c;
+  const char *env = getenv ("GMPECM_ROOTS_TEAM");
+  const bool always = env != NULL && atoi (env) == 1;
+  std::vector<rt_cand> cands;
+  for (uint32_t t = 1; t <= 32; t *= 2)
     {
-      double best = 0;
-      uint32_t bt = *tpi, bl = *L;
-      for (uint32_t t = 1; t <= 32; t *= 2)
+      uint32_t l = 0;
+      if (t == 1)
         {
-          uint32_t l = 0;
-          if (t == 1)
-            {
-              for (uint32_t c = need + (need & 1); c <= RT_SOLO_MAX_L && !l;
-                   c += 2)
-                if (rt_solo_kset (c) != NULL)
-                  l = c;
-            }
-          else
-            for (uint32_t c : rt_Ls)
-              if (!l && c * t >= need && rt_kset_for (t, c, false) != NULL)
-                l = c;
-          /* not past the next power of 2 of limbs: padding */
-          if (l == 0 || (t > 1 && l * t >= 2 * need && l > 1))
-            continue;
-          const double ts = rt_time_step (rt_kset_for (t, l, false), t, l,
-                                          N, S);
-          if (getenv ("GMPECM_ROOTS_PROF") != NULL)
-            printf ("GPU roots: step kernel %u x %u: %.3f ns per addition\n",
-                    t, l, ts * 1e9);
-          if (best == 0 || ts < best)
-            {
-              best = ts;
-              bt = t;
-              bl = l;
-            }
+          for (uint32_t c = need + (need & 1); c <= RT_SOLO_MAX_L && !l;
+               c += 2)
+            if (rt_solo_kset (c) != NULL)
+              l = c;
         }
-      *tpi = bt;
-      *L = bl;
+      else
+        for (uint32_t c : rt_Ls)
+          if (!l && c * t >= need && rt_kset_for (t, c, false) != NULL)
+            l = c;
+      /* not past the next power of 2 of limbs: padding */
+      if (l == 0 || (t > 1 && l * t >= 2 * need && l > 1))
+        continue;
+      const rt_kset *ks = rt_kset_for (t, l, false);
+      for (int tm = 0; tm < 2; tm++)
+        {
+          if ((tm == 1 && !rt_team_ok (ks, t, S))
+              || (tm == 0 && always && rt_team_ok (ks, t, S)))
+            continue;
+          const double ts = rt_time_step (ks, t, l, N, S, tm == 1);
+          if (getenv ("GMPECM_ROOTS_PROF") != NULL)
+            printf ("GPU roots: %sstep kernel %u x %u: %.3f ns per "
+                    "addition\n", tm ? "team " : "", t, l, ts * 1e9);
+          cands.push_back ({ t, l, tm == 1, ts });
+        }
     }
-  picks.push_back ({ need, *tpi, *L });
+  picks.push_back ({ need, S, cands });
+  return cands;
 }
 
 /* seconds per output coefficient of a Z/N tree level of degree 8 (2^18
@@ -1492,9 +1648,41 @@ gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
     sscanf (getenv ("GMPECM_ROOTS_SHAPE"), "%u,%u", &tpi, &L);
   if (tpi == 0 && !rt_shape (need, &tpi, &L))
     return NULL;
-  if (!forced)
-    rt_pick_shape (N, need, std::max (1, std::abs (S)), &tpi, &L);
+  bool team = false;
+  if (!forced && tpi <= 32)
+    {
+      /* the candidate with the least step time for these roots: seconds
+         per addition at its fill, times the fill, times the additions of
+         the steps that its plan of progressions (rt_fprog_make,
+         rt_gprog_make) has, whether they yield roots or not */
+      const uint32_t Sa = std::max (1, std::abs (S));
+      double best = 0;
+      for (const rt_cand &c : rt_shape_cands (N, need, Sa))
+        {
+          const rt_fillp f = { rt_kset_for (c.tpi, c.L, false), c.tpi,
+                               c.team, NULL, (int) Sa, curves };
+          const rt_fprog fp = rt_fprog_make (f, dF, d1, d2);
+          uint32_t kg;
+          uint64_t gst;
+          rt_gprog_make (f, dF, std::max (blocks, 1ul), d1, d2, i0, &kg,
+                         &gst);
+          const double T = c.t * Sa * rt_fill (f) * (fp.steps + gst);
+          if (getenv ("GMPECM_ROOTS_PROF") != NULL)
+            printf ("GPU roots: %s%u x %u: %u + %lu steps, %.1f ms\n",
+                    c.team ? "team " : "", c.tpi, c.L, fp.steps,
+                    (unsigned long) gst, T * 1e3);
+          if (best == 0 || T < best)
+            {
+              best = T;
+              tpi = c.tpi;
+              L = c.L;
+              team = c.team;
+            }
+        }
+    }
   const rt_kset *k = rt_kset_for (tpi, L, false);
+  if (forced)             /* a forced shape: the team step if there is one */
+    team = rt_team_ok (k, tpi, std::max (1, std::abs (S)));
   if (k == NULL
       || tpi * L < need || S == 0 || dF == 0 || curves == 0 || d2 == 0
       || rt_gcd (d1, d2) != 1)
@@ -1503,6 +1691,7 @@ gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
   G->k = k;
   G->tpi = tpi;
   G->L = L;
+  G->team = team;
   G->n = tpi * L;
   assert (mpz_sizeinbase (N, 2) + GPU_SPARE_BITS <= 32 * (size_t) G->n);
   assert ((size_t) nl * 32 > mpz_sizeinbase (N, 2) && (uint32_t) nl <= G->n);
@@ -1571,6 +1760,7 @@ gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
   rt_pick_ntt (G, N, need, forced);
   if (G->nt != NULL)
     {
+      G->team = false;
       G->n = G->nt->D;
       mpz_set (G->R, G->nt->h.R);
       mpz_set (G->R2, G->nt->h.R2);
@@ -1633,9 +1823,10 @@ gpu_roots_create (const mpz_t N, uint32_t tpi, uint32_t L, int S,
               G->zt ? " the Z/N levels" : "");
     }
   if (verbose)
-    printf ("GPU roots: %u curves, S = %d%s, F: %u progressions (stride "
-            "%lu, %u steps), G: %u progressions (stride %lu), %u-bit "
-            "coefficients, window %u\n", curves, G->S,
+    printf ("GPU roots: %u curves, %u x %u%s, S = %d%s, F: %u progressions "
+            "(stride %lu, %u steps), G: %u progressions (stride %lu), %u-bit "
+            "coefficients, window %u\n", curves, G->tpi, G->L,
+            G->team ? " (team step)" : "", G->S,
             G->dickson_a ? " (Dickson)" : "", G->F.nr,
             (unsigned long) G->F.st, G->F.steps, G->G.nr,
             (unsigned long) G->G.st, bits, G->w);
@@ -1699,7 +1890,9 @@ static void
 rt_start_set (gpu_roots *G, rt_set &s)
 {
   const uint64_t count = (uint64_t) G->C * s.E;
-  const uint32_t Ts = G->nt != NULL ? 0 : s.pinst * G->tpi;
+  const uint32_t Ts = G->nt != NULL ? 0
+                      : G->team ? G->C * s.nr * G->S * G->tpi
+                      : s.pinst * G->tpi;
   for (uint32_t k0 = 0; k0 < G->K; k0 += RT_SLICE)
     {
       uint32_t k1 = std::min (G->K, k0 + RT_SLICE);
@@ -1712,10 +1905,9 @@ rt_start_set (gpu_roots *G, rt_set &s)
                 G->nt->d_scr);
       else
         G->k->setup<<<rt_blocks (G, count), GPU_TPB, 0, G->stream>>> (
-            G->tpi, RS_SCALAR, (uint32_t) count, G->d_cst, G->d_W, G->K, G->w,
-            G->nw, k0, k1, s.E, s.nr, G->S, s.d_dig, s.d_sgn, s.d_state, Ts,
-            G->d_N,
-            G->d_one, G->np0);
+            G->tpi, G->team ? RS_TSCALAR : RS_SCALAR, (uint32_t) count,
+            G->d_cst, G->d_W, G->K, G->w, G->nw, k0, k1, s.E, s.nr, G->S,
+            s.d_dig, s.d_sgn, s.d_state, Ts, G->d_N, G->d_one, G->np0);
       CUDA_CHECK (cudaGetLastError ());
       rtp_end (G->stream, RP_SCALAR);
     }
@@ -2022,6 +2214,29 @@ gpu_roots_zn_max (const gpu_roots *G)
   return G->zL <= 22 ? 64 : 32;
 }
 
+/* steps [I0, I1) of the NINST progressions of set S (schoolbook) */
+static void
+rt_launch_step (gpu_roots *G, uint64_t ninst, rt_set &s,
+                const int32_t *slots, uint64_t base, uint32_t i0, uint32_t i1)
+{
+  if (G->team)
+    {
+      const uint64_t warps = (ninst + rt_team_tpw (G->S, G->tpi) - 1)
+                             / rt_team_tpw (G->S, G->tpi);
+      G->k->tstep<<<(uint32_t) ((warps * 32 + GPU_TPB - 1) / GPU_TPB),
+                    GPU_TPB, 0, G->stream>>> (
+          G->tpi, (uint32_t) ninst, s.nr, G->S, s.d_state, G->d_cst, slots,
+          base, (uint32_t) G->dF, i0, i1, G->d_num, G->d_den, G->d_N,
+          G->np0);
+    }
+  else
+    G->k->step<<<rt_blocks (G, ninst), GPU_TPB, G->k->step_smem,
+                 G->stream>>> (
+        G->tpi, (uint32_t) ninst, s.nr, G->S, s.d_state, G->d_cst, slots,
+        base, (uint32_t) G->dF, i0, i1, G->d_num, G->d_den, G->d_N,
+        G->np0);
+}
+
 int
 gpu_roots_F (gpu_roots *G, uint32_t *out, mpz_t f, int *curve)
 {
@@ -2037,10 +2252,7 @@ gpu_roots_F (gpu_roots *G, uint32_t *out, mpz_t f, int *curve)
                 s.d_slots, (uint64_t) 0, (uint32_t) G->dF, i0, i1,
                 (int32_t *) G->d_num, (int32_t *) G->d_den, G->nt->d_scr);
       else
-        G->k->step<<<rt_blocks (G, ninst), GPU_TPB, G->k->step_smem, G->stream>>> (
-            G->tpi, (uint32_t) ninst, s.nr, G->S, s.d_state, G->d_cst,
-            s.d_slots, 0, (uint32_t) G->dF, i0, i1, G->d_num, G->d_den,
-            G->d_N, G->np0);
+        rt_launch_step (G, ninst, s, s.d_slots, 0, i0, i1);
       CUDA_CHECK (cudaGetLastError ());
       rtp_end (G->stream, RP_STEP);
     }
@@ -2053,15 +2265,7 @@ gpu_roots_G (gpu_roots *G, uint32_t *out, mpz_t f, int *curve)
   rt_set &s = G->G;
   const uint64_t ninst = (uint64_t) G->C * s.nr;
   const uint64_t base = G->gblock++ * G->dF;
-  /* the most steps any progression has in [base, base + dF) */
-  uint32_t its = 0;
-  for (uint32_t r = 0; r < s.nr; r++)
-    {
-      int64_t lo = (int64_t) base - r, hi = (int64_t) (base + G->dF) - r;
-      int64_t nlo = lo > 0 ? (lo + s.nr - 1) / s.nr : 0;
-      int64_t nhi = hi > 0 ? (hi + s.nr - 1) / s.nr : 0;
-      its = std::max (its, (uint32_t) (nhi - nlo));
-    }
+  const uint32_t its = rt_gsteps (s.nr, base, G->dF);
   for (uint32_t i0 = 0; i0 < its; i0 += RT_SLICE)
     {
       uint32_t i1 = std::min (its, i0 + RT_SLICE);
@@ -2072,10 +2276,7 @@ gpu_roots_G (gpu_roots *G, uint32_t *out, mpz_t f, int *curve)
                 (const int32_t *) NULL, base, (uint32_t) G->dF, i0, i1,
                 (int32_t *) G->d_num, (int32_t *) G->d_den, G->nt->d_scr);
       else
-        G->k->step<<<rt_blocks (G, ninst), GPU_TPB, G->k->step_smem, G->stream>>> (
-            G->tpi, (uint32_t) ninst, s.nr, G->S, s.d_state, G->d_cst, NULL,
-            base, (uint32_t) G->dF, i0, i1, G->d_num, G->d_den, G->d_N,
-            G->np0);
+        rt_launch_step (G, ninst, s, NULL, base, i0, i1);
       CUDA_CHECK (cudaGetLastError ());
       rtp_end (G->stream, RP_STEP);
     }

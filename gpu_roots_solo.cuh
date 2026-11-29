@@ -28,6 +28,7 @@
 #include <cuda.h>
 #include "cudacommon.h"
 #include "gpu_roots_sb.cuh"
+#include "gpu_roots_team.cuh"
 
 template<int L>
 __global__ void __launch_bounds__ (GPU_TPB)
@@ -447,6 +448,7 @@ rt_solo_put (rt_kset *t)
   t[L].mp = rt_mp_skernel<L>;
   t[L].ltree = rt_tree_lkernel<L>;
   t[L].lmp = rt_mp_lkernel<L>;
+  t[L].tstep = rt_tstep_skernel<L>;
   t[L].step_smem = RT_STAGE_BYTES (L);
   /* two blocks per SM (the registers allow two) need their buffers */
   CUDA_CHECK (cudaFuncSetAttribute (rt_step_skernel<L>,

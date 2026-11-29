@@ -413,7 +413,7 @@ rt_add_lean (const G &g, rt_pt<L> &p, const Q &q,
 }
 
 /* modes of rt_setup_kernel */
-enum { RS_CHAIN, RS_FILL, RS_SCALAR };
+enum { RS_CHAIN, RS_FILL, RS_SCALAR, RS_TSCALAR };
 
 /* The fixed-base tables and the starting tables of the progressions, in one
    kernel with a single addition (each inlined addition costs much compile
@@ -430,7 +430,12 @@ enum { RS_CHAIN, RS_FILL, RS_SCALAR };
      the shared Delta^S (copied to every progression after the last
      digit).  Table point t of progression r of curve c is the interleaved
      point t (numbers 4t .. 4t+3) of thread column (c nr + r) TPI + lane, of
-     TS columns. */
+     TS columns.
+   RS_TSCALAR: as RS_SCALAR, the tables in the layout of the team step
+     (gpu_roots_team.cuh): point t of progression r of curve c is the
+     interleaved point 0 of column ((c nr + r) S + t) TPI + lane, of TS =
+     C nr S TPI columns (interleaved, also for solo), and Delta^S of curve
+     c the contiguous numbers 4c .. 4c+3 from word 4 L TS on. */
 template<int L, class G>
 __device__ __forceinline__ void
 rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
@@ -448,6 +453,7 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
   const bool live = inst < count;
   const uint32_t i = live ? inst : count - 1;
   const uint32_t c = mode == RS_CHAIN ? i : mode == RS_FILL ? i / K : i / E;
+  const bool team = mode == RS_TSCALAR;
   const rt_mod<L, RT_SOLO> M_ (g, Ng, off);
   const uint32_t (&N)[L] = M_.n ();
   const uint32_t (&N2)[L] = M_.n2 ();
@@ -485,11 +491,17 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
       shared = e == nr * S;
       const uint32_t r = shared ? 0 : e / S;
       pt = shared ? S : e % S;
-      col = (c * nr + r) * g.tpi + g.lane;
+      col = team ? ((c * nr + r) * S + pt) * g.tpi + g.lane
+                 : (c * nr + r) * g.tpi + g.lane;
       if (k0 == 0)
         rt_identity<L> (acc, oneg, off);
-      else
+      else if (!team)
         rt_iload_pt<L, RT_SOLO> (acc, state, (size_t) pt * 4, TS, col);
+      else if (shared)
+        rt_cload_pt<L> (acc, state + (size_t) 4 * L * Ts, (size_t) c * 4, n,
+                        off);
+      else
+        rt_iload_pt<L> (acc, state, 0, Ts, col);
       iters = k1 - k0;
     }
 
@@ -551,7 +563,7 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
         rt_cstore_pt<L> (W, acc, ((size_t) i * nw + it + 1) * 4, n, off);
     }
 
-  if (mode == RS_SCALAR && k1 == K)
+  if (mode >= RS_SCALAR && k1 == K)
     {
       /* -(X : Y : Z : T) = (-X : Y : Z : -T) */
       uint32_t zero[L];
@@ -567,6 +579,14 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
             acc.X[k] = q.X[k];
             acc.T[k] = q.T[k];
           }
+    }
+  if (live && team)
+    {
+      if (shared)
+        rt_cstore_pt<L> (state + (size_t) 4 * L * Ts, acc, (size_t) c * 4, n,
+                         off);
+      else
+        rt_istore_pt<L> (state, acc, 0, Ts, col);
     }
   if (live && mode == RS_SCALAR)
     {
@@ -1107,6 +1127,8 @@ struct rt_kset {
      per two outputs) and half >= RT_LMP_MIN */
   rt_tree_fn ltree;
   rt_mp_fn lmp;
+  /* the team step (gpu_roots_team.cuh), or NULL */
+  rt_step_fn tstep;
 };
 
 /* terms of a lazy sum reduced at once (gpu_roots_solo.cuh) */
@@ -1158,5 +1180,9 @@ struct rt_kernels {
    NULL; and N (L limbs) into their constant memory */
 const rt_kset *rt_solo_kset (uint32_t L);
 void rt_solo_modulus (const uint32_t *N, uint32_t L);
+
+/* gpu_roots_team.cu: the team step kernel for groups of TPI = 2 .. 32
+   threads of L limbs, or NULL */
+rt_step_fn rt_team_step (uint32_t L);
 
 #endif /* _GPU_ROOTS_SB_CUH */
