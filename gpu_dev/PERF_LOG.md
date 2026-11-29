@@ -520,3 +520,33 @@ Stage 1 x1.17 (c60), x1.22 (c100), x1.12 (c155), x1.11 (c200), x1.09
 Correctness: check_suite PASS (full build; the default shapes are now
 1x7, 1x11, 1x17, 1x21, 1x27, 1x29, 1x32; c155 BSGS planted runs on the
 solo L 17 stage-2 kernels).
+
+### C2. Register cap (min blocks per SM) and constant-N table, solo L <= 16
+
+What: gpu_s1_minb (gpu_stage1_kernel.cuh) gives the stage-1 kernel
+`__launch_bounds__ (128, k)`: k = 4 for solo L 12..15, 6 for L 7/8, else
+1 (ptxas's own choice).  The constant-N table (item A) re-measured with
+the odd even/odd forms: N from registers only for L 14 and 16 now.
+s1_bench, 20000 bits, ns per curve-bit (c/g = N from constants /
+registers, mK = min K blocks with the table's N):
+
+| L | 3 | 5 | 7 | 8 | 9 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 21 | 27 | 29 | 31 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| c | .0718 | .166 | .304 | - | .477 | .696 | - | 1.052 | - | 1.393 | - | 1.573 | 2.418 | 3.928 | 4.501 | 5.162 |
+| g | .0729 | .174 | .315 | - | .498 | .783 | - | .984 | - | 1.297 | - | 1.672 | 2.504 | 4.220 | 5.006 | 5.524 |
+| m1 | | | | .390 | | | .900 | | 1.143 | | 1.456 | | | | | |
+| m4 | .0713 | .174 | .305 | .389 | .482 | .697 | .815 | .973 | 1.097 | 1.281 | 1.462 | | | | | |
+| m6 | .0713 | .174 | .300 | .382 | .486 | .719 | .853 | 1.030 | 1.230 | 1.436 | 2.120 | | | | | |
+
+(m4 at L 12..16 with c / g: 12 .813/.848, 13 .978/1.037, 14 1.103/1.097,
+15 1.287/1.288, 16 1.469/1.469.)  Gains: L 12 -9 %, L 13 -7 %, L 14 -4 %,
+L 15 -8 %, L 8 -2 %, L 7 -1 %, L 5 -4 % (constant N).  In the real
+program 2^401-1 (L 13) times 0.949 ns per curve-bit (was 1.05).
+
+None of the bench sizes uses L 12..16 (c60 is L 7: ~1 %), so the headline
+effect is below 1 % (not re-benchmarked; c60 is 3 % of the weight).
+Kept as a separate commit because it is a 4-9 % stage-1 gain for
+380-510 bit inputs (115-150 digits), outside the bench; drop the commit if
+only the headline counts.
+
+Correctness: check_suite PASS (full build).

@@ -37,7 +37,7 @@ struct gpu_s1_kc {
 #ifdef GPU_S1_CONST_MIN_L
   static constexpr bool value = L >= GPU_S1_CONST_MIN_L;
 #else
-  static constexpr bool value = !(L == 5 || L == 14 || L == 16);
+  static constexpr bool value = !(L == 14 || L == 16);
 #endif
 };
 
@@ -171,13 +171,18 @@ gpu_stage1_body (const G &g, const uint32_t * __restrict__ s_bits,
     }
 }
 
-/* minimum resident blocks per SM asked of ptxas (register cap) */
+/* Minimum resident blocks per SM asked of ptxas, i.e. a register cap of
+   65536 / (128 x value).  Solo L 12..15 run 4-9 % faster with 4 blocks
+   (128 registers, a few spills at most) than with ptxas's own choice of 2
+   or 3, L 7/8 ~1-2 % with 6; elsewhere no cap helps (gpu_dev/s1_bench.cu,
+   sm_86).  -DGPU_S1_MINB=k (benchmarks) sets k for every kernel. */
 template<int L, bool SOLO>
 struct gpu_s1_minb {
 #ifdef GPU_S1_MINB
   static constexpr int value = GPU_S1_MINB;
 #else
-  static constexpr int value = 1;
+  static constexpr int value = !SOLO ? 1 : (L == 7 || L == 8) ? 6
+                               : (L >= 12 && L <= 15) ? 4 : 1;
 #endif
 };
 
