@@ -1028,7 +1028,33 @@ struct ntt_fuse {
   const uint2 *sc;
   int nmul;
   int K;
+  /* the first pass of a forward transform: entries NZ .. of each row are
+     taken as 0 (not read), but entry ONE_AT as 1, if ZON */
+  int zon;
+  size_t nz, one_at;
+  /* the first pass of an inverse: entry e of a row read from SRC (if not
+     NULL, else the row itself), times entry e of row (b / MSHARE) P + i of
+     MULB (Montgomery, if MULB != NULL; rows as long as the transform's) */
+  const uint32_t *src, *mulb;
+  int mshare, P;
 };
+
+/* the input of a first pass: entry IDX of row ROW (at V), see ntt_fuse */
+static __device__ __forceinline__ uint32_t
+ntt_in (const uint32_t *v, size_t idx, size_t off, int row, int i,
+        size_t rowlen, uint32_t p, uint32_t pv, const ntt_fuse &f)
+{
+  if (f.zon && idx >= f.nz)
+    return idx == f.one_at;
+  if (f.src == NULL && f.mulb == NULL)
+    return v[off];
+  const size_t o = (size_t) row * rowlen + off;
+  const uint32_t x = f.src != NULL ? f.src[o] : v[off];
+  if (f.mulb == NULL)
+    return x;
+  return rns_mont (x, f.mulb[((size_t) (row / f.P / f.mshare) * f.P + i)
+                             * rowlen + off], p, pv);
+}
 
 /* entry (t1, n2) of a four-step row (t1 the column transform's index) times
    w^(+-bitrev (t1) n2) */
@@ -1087,8 +1113,12 @@ k_ntt_small (uint32_t *res, size_t rowlen, int rows, int P, int mlg,
       uint32_t *v = res + row * rowlen + sub * qstep;
       if (ok)
         {
-          uint32_t y0 = v[(size_t) j * stride];
-          uint32_t y1 = v[(size_t) (j + half) * stride];
+          const size_t o0 = sub * qstep + (size_t) j * stride;
+          const size_t o1 = sub * qstep + (size_t) (j + half) * stride;
+          uint32_t y0 = ntt_in (v - sub * qstep, o0, o0, (int) row, i, rowlen,
+                                p, pv, f);
+          uint32_t y1 = ntt_in (v - sub * qstep, o1, o1, (int) row, i, rowlen,
+                                p, pv, f);
           if (f.tlo != NULL && inv)
             {
               y0 = ntt_tw (y0, j, (uint32_t) sub, f, base, i, p);
@@ -1246,9 +1276,16 @@ k_ntt_rad (uint32_t *res, size_t rowlen, int rows, int P, int mlg,
       const uint32_t zc[4] = { 0, w[5], w[6], w[7] };
       uint32_t *v = res + (size_t) (ok ? row : 0) * rowlen
                     + (size_t) blockIdx.x * qstep;
-      if (ok)
+      const size_t q0 = (size_t) blockIdx.x * qstep;
+      if (ok && !f.zon && f.src == NULL && f.mulb == NULL)
         for (int e = threadIdx.x; e < m; e += blockDim.x)
           x[NTT_PADI (e)] = v[(size_t) e * stride];
+      else if (ok)
+        for (int e = threadIdx.x; e < m; e += blockDim.x)
+          {
+            const size_t o = q0 + (size_t) e * stride;
+            x[NTT_PADI (e)] = ntt_in (v - q0, o, o, row, i, rowlen, p, pv, f);
+          }
       __syncthreads ();
       if (!inv)
         for (int s = mlg - 1; s >= 0; s -= 3)
@@ -1516,9 +1553,17 @@ k_ntt_cols (uint32_t *res, size_t rowlen, int rows, int P, int base, int sl,
       const uint32_t *w = wtab + ((size_t) i << base);
       uint32_t *v = res + row * rowlen + n2;
       uint32_t y[T], tw[T];
+      if (!f.zon)
 #pragma unroll
-      for (int t = 0; t < T; t++)
-        y[t] = v[(size_t) t << sl];
+        for (int t = 0; t < T; t++)
+          y[t] = v[(size_t) t << sl];
+      else
+#pragma unroll
+        for (int t = 0; t < T; t++)
+          {
+            const size_t o = ((size_t) t << sl) + n2;
+            y[t] = o >= f.nz ? o == f.one_at : v[(size_t) t << sl];
+          }
       /* tw[k] = a^k, k >= 1 */
       tw[1] = __ldg (&tc[(((size_t) i * ncol + C - 1) << sl) + n2]);
 #pragma unroll
@@ -2306,11 +2351,36 @@ gx (size_t len)
   return (unsigned) std::max ((size_t) 1, std::min ((size_t) 1024, len / 256));
 }
 
-void
-gpu_rns_ntt (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
-             int inv, int nmul)
+/* the work folded into the first pass (FIRST's zon, nz, one_at for a
+   forward transform, src, mulb, mshare for an inverse), or none (NULL);
+   ntt_first_ok () says whether it can be */
+static bool
+ntt_first_ok ()
+{
+  static int ok = -1;
+  if (ok < 0)
+    ok = getenv ("GMPECM_RNS_RADIX2") == NULL
+         && getenv ("GMPECM_RNS_NOFIRST") == NULL;
+  return ok;
+}
+
+static void
+ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
+        int inv, int nmul, const ntt_fuse *first)
 {
   assert (lg <= R->K && rows % R->P == 0);
+  assert (first == NULL || ntt_first_ok ());
+  ntt_fuse fx = ntt_fuse ();
+  if (first != NULL)
+    {
+      fx.zon = first->zon;
+      fx.nz = first->nz;
+      fx.one_at = first->one_at;
+      fx.src = first->src;
+      fx.mulb = first->mulb;
+      fx.mshare = first->mshare;
+      fx.P = R->P;
+    }
   rns_prof.lg = lg;
   rp_begin ();
   const int base = R->base;
@@ -2325,7 +2395,17 @@ gpu_rns_ntt (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
   if (inv && fuse && lg >= 1)
     fs.sc = R->d_sc;
   if (lg <= base)
-    ntt_sub (R, res, rowlen, rows, lg, 1, 0, 1, inv, fs);
+    {
+      ntt_fuse f1 = fs;
+      f1.zon = fx.zon;
+      f1.nz = fx.nz;
+      f1.one_at = fx.one_at;
+      f1.src = fx.src;
+      f1.mulb = fx.mulb;
+      f1.mshare = fx.mshare;
+      f1.P = fx.P;
+      ntt_sub (R, res, rowlen, rows, lg, 1, 0, 1, inv, f1);
+    }
   else
     {
       /* rows of 2^13 (2^14 rows, one block per SM, are slower) and the
@@ -2345,7 +2425,11 @@ gpu_rns_ntt (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
         }
       if (!inv)
         {
-          ntt_cols (R, res, rowlen, rows, r1lg, R2, 0, ft);       /* columns */
+          ntt_fuse fc = ft;
+          fc.zon = fx.zon;
+          fc.nz = fx.nz;
+          fc.one_at = fx.one_at;
+          ntt_cols (R, res, rowlen, rows, r1lg, R2, 0, fc);       /* columns */
           if (!ftw)
             {
               k_twiddle<<<dim3 (gx (len), gy (rows)), 256>>> (
@@ -2357,7 +2441,7 @@ gpu_rns_ntt (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
         }
       else
         {
-          ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 1);
+          ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 1, fx);
           if (!ftw)
             {
               k_twiddle<<<dim3 (gx (len), gy (rows)), 256>>> (
@@ -2375,6 +2459,13 @@ gpu_rns_ntt (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
       CUDA_CHECK (cudaGetLastError ());
     }
   rp_end (RP_NTT);
+}
+
+void
+gpu_rns_ntt (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
+             int inv, int nmul)
+{
+  ntt_ex (R, res, rowlen, rows, lg, inv, nmul, NULL);
 }
 
 static void
@@ -2452,6 +2543,52 @@ conv_fused (gpu_rns *R, int mode, int lg, int rows, cf_args g)
   rp_end (RP_NTT);
 }
 
+/* from_z of NA coefficients into rows of length 2^LG and their forward
+   transforms, the zero entries not written but known to the transform's
+   first pass (ONE_AT: a 1 there) */
+static void
+from_z_fwd (gpu_rns *R, uint32_t *X, const uint32_t *a, size_t sa,
+            size_t na, int batch, int lg, size_t one_at)
+{
+  const size_t len = (size_t) 1 << lg;
+  if (ntt_first_ok () && lg >= 1)   /* length 1: no pass to fold into */
+    {
+      from_z (R, X, len, a, sa, na, batch, ~(size_t) 0, false);
+      ntt_fuse f = ntt_fuse ();
+      f.zon = 1;
+      f.nz = na;
+      f.one_at = one_at;
+      ntt_ex (R, X, len, batch * R->P, lg, 0, 0, &f);
+    }
+  else
+    {
+      from_z (R, X, len, a, sa, na, batch, one_at);
+      gpu_rns_ntt (R, X, len, batch * R->P, lg, 0, 0);
+    }
+}
+
+/* RES <- the inverse transform of SRC (or RES, if NULL) times MULB
+   (polynomial j of SRC times j / SHARE of MULB), NMUL = 1 */
+static void
+mul_inv (gpu_rns *R, uint32_t *res, const uint32_t *src, const uint32_t *mulb,
+         int share, int rows, int lg)
+{
+  const size_t len = (size_t) 1 << lg;
+  if (ntt_first_ok () && lg >= 1)   /* length 1: no pass to fold into */
+    {
+      ntt_fuse f = ntt_fuse ();
+      f.src = src;
+      f.mulb = mulb;
+      f.mshare = share;
+      ntt_ex (R, res, len, rows, lg, 1, 1, &f);
+    }
+  else
+    {
+      rns_mul (R, res, src != NULL ? src : res, mulb, len, rows, len, share);
+      gpu_rns_ntt (R, res, len, rows, lg, 1, 1);
+    }
+}
+
 void
 gpu_rns_prep (gpu_rns *R, uint32_t *out, const uint32_t *b, size_t sb,
               size_t nb, int lg, int batch)
@@ -2468,8 +2605,7 @@ gpu_rns_prep (gpu_rns *R, uint32_t *out, const uint32_t *b, size_t sb,
       conv_fused (R, CF_PREP, lg, batch * R->P, g);
       return;
     }
-  gpu_rns_from_z (R, out, len, b, sb, nb, batch);
-  gpu_rns_ntt (R, out, len, batch * R->P, lg, 0, 0);
+  from_z_fwd (R, out, b, sb, nb, batch, lg, ~(size_t) 0);
 }
 
 void
@@ -2496,10 +2632,8 @@ gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
       return;
     }
-  gpu_rns_from_z (R, X, len, a, sa, na, batch);
-  gpu_rns_ntt (R, X, len, rows, lg, 0, 0);
-  rns_mul (R, X, X, bprep, len, rows, len, share);
-  gpu_rns_ntt (R, X, len, rows, lg, 1, 1);
+  from_z_fwd (R, X, a, sa, na, batch, lg, ~(size_t) 0);
+  mul_inv (R, X, NULL, bprep, share, rows, lg);
   gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
 }
 
@@ -2548,12 +2682,9 @@ gpu_rns_conv (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
       return;
     }
-  gpu_rns_from_z (R, X, len, a, sa, na, batch);
-  gpu_rns_ntt (R, X, len, rows, lg, 0, 0);
-  gpu_rns_from_z (R, Y, len, b, sb, nb, brows / R->P);
-  gpu_rns_ntt (R, Y, len, brows, lg, 0, 0);
-  rns_mul (R, X, X, Y, len, rows, len, brows != rows ? batch : 1);
-  gpu_rns_ntt (R, X, len, rows, lg, 1, 1);
+  from_z_fwd (R, X, a, sa, na, batch, lg, ~(size_t) 0);
+  from_z_fwd (R, Y, b, sb, nb, brows / R->P, lg, ~(size_t) 0);
+  mul_inv (R, X, NULL, Y, brows != rows ? batch : 1, rows, lg);
   gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
 }
 
@@ -2592,12 +2723,9 @@ gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc, const uint32_t *a,
   uint32_t *X = keepx ? keepx : Z, *Y = keepx ? keepy : Z + (size_t) rows * len;
   /* x^d + A and x^d + B: their cyclic product of length 2d has the x^2d
      term at x^0 */
-  from_z (R, X, len, a, sa, d, batch, d);
-  from_z (R, Y, len, b, sb, d, batch, d);
-  gpu_rns_ntt (R, X, len, rows, lg, 0, 0);
-  gpu_rns_ntt (R, Y, len, rows, lg, 0, 0);
-  rns_mul (R, Z, X, Y, len, rows, len, 1);
-  gpu_rns_ntt (R, Z, len, rows, lg, 1, 1);
+  from_z_fwd (R, X, a, sa, d, batch, lg, d);
+  from_z_fwd (R, Y, b, sb, d, batch, lg, d);
+  mul_inv (R, Z, Z == X ? NULL : X, Y, 1, rows, lg);
   to_z (R, c, sc, Z, len, len, batch, 1);
 }
 
