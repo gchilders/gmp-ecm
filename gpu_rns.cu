@@ -73,7 +73,8 @@
  *
  * Development switches (environment): GMPECM_RNS_RADIX2 (the radix-2
  * transforms, unfused), GMPECM_RNS_OLDCOLS (the four-step columns by
- * k_ntt_small), GMPECM_RNS_OLDFROMZ, GMPECM_RNS_OLDTOZ (the per-thread
+ * k_ntt_small), GMPECM_RNS_OLDFROMZMM (k_from_z_mm instead of k_from_z_p),
+ * GMPECM_RNS_OLDFROMZ, GMPECM_RNS_OLDTOZ (the per-thread
  * conversions), GMPECM_RNS_PROF (time the kernels). */
 
 #include "gpu_rns.h"
@@ -421,6 +422,129 @@ k_from_z_mm (uint32_t *res, size_t rowlen, const uint32_t *a, size_t sa,
                                            >> 32);
           row[roff[m]] = rns_red (y, p);
         }
+    }
+}
+
+/* one word global -> shared without registers (cp.async on sm_80 and up) */
+static __device__ __forceinline__ void
+cv_cp4 (uint32_t *dst, const uint32_t *src)
+{
+#if __CUDA_ARCH__ >= 800
+  const unsigned sa = (unsigned) __cvta_generic_to_shared (dst);
+  asm volatile ("cp.async.ca.shared.global [%0], [%1], 4;"
+                :: "r" (sa), "l" (src) : "memory");
+#else
+  *dst = *src;
+#endif
+}
+
+static __device__ __forceinline__ void
+cv_commit ()
+{
+#if __CUDA_ARCH__ >= 800
+  asm volatile ("cp.async.commit_group;" ::: "memory");
+#endif
+}
+
+static __device__ __forceinline__ void
+cv_wait1 ()
+{
+#if __CUDA_ARCH__ >= 800
+  asm volatile ("cp.async.wait_group 1;" ::: "memory");
+#endif
+}
+
+/* Z/N -> RNS for NL <= CV_TK and P <= 8 RN (one tile of primes, one of
+   limbs): persistent blocks, each loops over tiles of CV_TM coefficients
+   (tile t, t + gridDim.x, ...).  The constants 2^(32 j + 64) mod p stay in
+   shared memory for the whole block; a coefficient tile is copied into a
+   second buffer (cp.async, as one contiguous run of NV NL words when its
+   coefficients are those of one polynomial) while the products of the
+   previous one are summed (cv_mac), and the residues are reduced and
+   stored as in k_from_z_mm. */
+template<int RN>
+__global__ void __launch_bounds__ (256, 2)
+k_from_z_p (uint32_t *res, size_t rowlen, const uint32_t *a, size_t sa,
+            uint32_t C, uint32_t total, int nl, int P, const uint32_t *pr,
+            const uint32_t *pinv, const uint32_t *pw)
+{
+  constexpr int TN = 8 * RN;
+  __shared__ uint32_t As[2][CV_TK][CV_TM + 1];
+  __shared__ __align__ (16) uint32_t Ws[CV_TK][8][CV_RNP (RN)];
+  const int tid = threadIdx.x, tx = tid & 31, ty = tid >> 5;
+  const uint32_t ntiles = (total + CV_TM - 1) / CV_TM;
+  const float rcp = 1.0f / nl;
+  for (int e = tid; e < CV_TK * TN; e += 256)
+    {
+      const int k = e / TN, n = e % TN;
+      Ws[k][n % 8][n / 8] = k < nl && n < P ? pw[(size_t) k * P + n] : 0;
+    }
+  /* start the copy of tile T into buffer BUF */
+  auto issue = [&] (uint32_t t, int buf)
+    {
+      if (t < ntiles)
+        {
+          const uint32_t x0 = t * CV_TM;
+          const int nv = (int) min ((uint32_t) CV_TM, total - x0);
+          const uint32_t b0 = x0 / C, c0 = x0 - b0 * C;
+          const bool flat = (x0 + nv - 1) / C == b0;
+          const uint32_t *src = a + ((size_t) b0 * sa + c0) * nl;
+          for (int f = tid; f < nv * nl; f += 256)
+            {
+              const int m = (int) ((f + 0.5f) * rcp), k = f - m * nl;
+              const uint32_t *s = src + f;
+              if (!flat)
+                {
+                  const uint32_t x = x0 + m, b = x / C, c = x - b * C;
+                  s = a + ((size_t) b * sa + c) * nl + k;
+                }
+              cv_cp4 (&As[buf][k][m], s);
+            }
+        }
+      cv_commit ();
+    };
+  int buf = 0;
+  issue (blockIdx.x, 0);
+  for (uint32_t t = blockIdx.x; t < ntiles; t += gridDim.x, buf ^= 1)
+    {
+      issue (t + gridDim.x, buf ^ 1);
+      cv_wait1 ();
+      __syncthreads ();
+      uint64_t lo[CV_QM][RN], hi[CV_QM][RN];
+#pragma unroll
+      for (int q = 0; q < CV_QM; q++)
+#pragma unroll
+        for (int r = 0; r < RN; r++)
+          lo[q][r] = hi[q][r] = 0;
+      cv_mac<RN> (As[buf], Ws, nl, tx, ty, lo, hi);
+      const uint32_t x0 = t * CV_TM;
+      const int nv = (int) min ((uint32_t) CV_TM, total - x0);
+#pragma unroll
+      for (int q = 0; q < CV_QM; q++)
+        {
+          const int m = tx + 32 * q;
+          if (m >= nv)
+            continue;
+          const uint32_t x = x0 + m, b = x / C, c = x - b * C;
+          uint32_t *row = res + (size_t) b * P * rowlen + c;
+#pragma unroll
+          for (int r = 0; r < RN; r++)
+            {
+              const int n = ty + 8 * r;
+              if (n >= P)
+                continue;
+              const uint32_t p = pr[n], pv = pinv[n];
+              const uint32_t l = (uint32_t) lo[q][r];
+              const uint64_t u = hi[q][r]
+                                 + (((uint64_t) (l * pv) * p + l) >> 32);
+              const uint32_t ul = (uint32_t) u;
+              const uint32_t y = (uint32_t) (u >> 32)
+                                 + (uint32_t) (((uint64_t) (ul * pv) * p + ul)
+                                               >> 32);
+              row[(size_t) n * rowlen] = rns_red (y, p);
+            }
+        }
+      __syncthreads ();
     }
 }
 
@@ -1726,6 +1850,37 @@ from_z (gpu_rns *R, uint32_t *res, size_t rowlen, const uint32_t *a,
       assert (total < ((size_t) 1 << 32));
       if (total > 0)
         {
+          const int rnp = std::max (3, (R->P + 7) / 8);
+          if (R->nl <= CV_TK && rnp <= 9
+              && getenv ("GMPECM_RNS_OLDFROMZMM") == NULL)
+            {
+              /* persistent blocks, a few per SM (as many as would be
+                 resident were measured to be no faster than 4) */
+              static int sms = 0;
+              if (sms == 0)
+                {
+                  int dev;
+                  CUDA_CHECK (cudaGetDevice (&dev));
+                  CUDA_CHECK (cudaDeviceGetAttribute (
+                      &sms, cudaDevAttrMultiProcessorCount, dev));
+                }
+              const unsigned nb = (unsigned) std::min (
+                  (total + CV_TM - 1) / CV_TM, (size_t) sms * 4);
+#define FROM_Z_P(RN) \
+  case RN:                                                                   \
+    k_from_z_p<RN><<<nb, 256>>> (res, rowlen, a, sa, (uint32_t) C,           \
+                                 (uint32_t) total, R->nl, R->P, R->d_p,      \
+                                 R->d_pinv, R->d_pow64);                     \
+    break
+              switch (rnp)
+                {
+                FROM_Z_P (3); FROM_Z_P (4); FROM_Z_P (5); FROM_Z_P (6);
+                FROM_Z_P (7); FROM_Z_P (8); FROM_Z_P (9);
+                }
+#undef FROM_Z_P
+            }
+          else
+            {
           const int rn = cv_rn (R->P, 9);
           dim3 g2 ((unsigned) ((total + CV_TM - 1) / CV_TM),
                    (unsigned) ((R->P + 8 * rn - 1) / (8 * rn)));
@@ -1742,6 +1897,7 @@ from_z (gpu_rns *R, uint32_t *res, size_t rowlen, const uint32_t *a,
           else
             FROM_Z_MM (9);
 #undef FROM_Z_MM
+            }
         }
       if (rowlen > C)
         k_from_z_pad<<<flat_blocks ((size_t) B * R->P * (rowlen - C)), 256>>> (
