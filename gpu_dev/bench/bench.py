@@ -36,7 +36,9 @@ Usage: bench.py LABEL  (environment: ECM, QUICK, SIZES, LEVELS, REPS,
          (default: ecm's own default B2)
 The default (none of the three set) is the primary benchmark.  The
 per-cell parameters that set the success probability (param, B2, dF, k,
-Brent-Suyama S) are recorded in the .tsv for gpu_dev/bench/tlevel.py.
+the flags; S only for the BSGS path, tlevel.py derives the polynomial
+path's as ecm does) and the GPU run's own -v "expected number of curves"
+at the cell's level are recorded in the .tsv for gpu_dev/bench/tlevel.py.
 """
 import contextlib, fcntl, json, math, os, re, statistics, subprocess, sys
 import time
@@ -192,8 +194,10 @@ RE_DF = re.compile(r"polynomial continuation, dF=(\d+), k=(\d+), (\d+) NTT "
                    r"primes, (\d+) curves at a time")
 RE_B2 = re.compile(r"Using B1=\S+, B2=(\d+)")
 RE_PEAK = re.compile(r"Peak memory usage: (\d+)MB")
-RE_POLY = re.compile(r"Using B1=\S+, B2=\d+, polynomial (x\^(\d+)|Dickson\((\d+)\))")
 RE_PARAM = re.compile(r"sigma=(\d):")
+RE_EXP = re.compile(r"Expected number of curves to find a factor of n digits "
+                    r"\(assuming one exists\):\n(.*)\n(.*)\n")
+DIGITS = {3e6: 40, 11e6: 45, 43e6: 50, 110e6: 55, 260e6: 60}
 C_DEFAULT = {3e6: 32, 11e6: 16, 43e6: 8, 110e6: 4, 260e6: 2}
 
 
@@ -240,16 +244,16 @@ def s2_run(d, b1, c):
     mp = RE_PEAK.search(out)
     if mp:
         info["peak_mb"] = int(mp.group(1))
-    mq = RE_POLY.search(out)
-    if mq:
-        info["S"] = int(mq.group(2)) if mq.group(2) else -int(mq.group(3))
+    mq = RE_EXP.search(out)
+    if mq and b1 in DIGITS:
+        # the GPU run's own -v table (tlevel.py checks its model with it)
+        tab = dict(zip(mq.group(1).split(), mq.group(2).split()))
+        info["exp_curves_gpu"] = tab.get(str(DIGITS[b1]), "")
     mq = RE_PARAM.search(out)
     if mq:
         info["param"] = int(mq.group(1))
-    if md is None:
-        mb2 = re.search(r"GPU stage 2: D=(\d+)", out)
-        if mb2:
-            info["S"] = 1   # BSGS: no Brent-Suyama extension
+    if md is None and re.search(r"GPU stage 2: D=(\d+)", out):
+        info["S"] = 1   # BSGS: no Brent-Suyama extension
     info["path"] = ("poly" if md else
                     "bsgs" if "baby-step" in out else
                     "cpu" if "Step 2 on CPU" in out else "?")
@@ -342,6 +346,7 @@ def main():
                         s2_share=s2c / tot, dF=r.get("dF"), k=r.get("k"),
                         sub=r.get("sub"), peak_mb=r.get("peak_mb"),
                         S=r.get("S"), param=r.get("param", PARAM),
+                        exp_curves_gpu=r.get("exp_curves_gpu"),
                         flags=" ".join(EXTRA + (["B2=" + B2EXPR]
                                                 if B2EXPR else [])),
                         s2_path=r["path"], s2_note=r.get("note", ""),
@@ -365,7 +370,7 @@ def main():
     cols = ["size", "b1", "B2", "curves", "shape", "s1_ms", "s2_ms",
             "total_ms", "curves_per_s", "s1_share", "s2_share",
             "s1_kernel_ms", "s1_host_ms", "s2_path", "dF", "k", "sub",
-            "peak_mb", "s2_note", "S", "param", "flags"]
+            "peak_mb", "s2_note", "S", "param", "flags", "exp_curves_gpu"]
     with open(tsv, "w") as f:
         f.write("# label=%s git=%s%s quick=%d reps=%d s2reps=%d "
                 "headline_curves_per_s=%.6f elapsed_s=%.0f noise_med=%.4f "

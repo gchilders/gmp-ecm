@@ -34,8 +34,11 @@ Usage:
                                    number of curves" table that a CPU
                                    "ecm -v" run prints (killed after it)
 
-Old .tsv files without the S/param columns get param 3 and the S of the
-default GPU run at each B1 (Dickson 6, 12, 12, 30, 30), with a warning.
+S: the .tsv's S column if set (BSGS: 1), else from the recorded flags
+(-power n: n, -dickson n: -n), else GMP-ECM's default choose_S (B2 - B1)
+(ecm.c), which is what the GPU's polynomial stage 2 uses.  Old .tsv files
+without a param column are param 3.  Where the .tsv has the GPU run's own
+printed expected curves (exp_curves_gpu), the model is checked against it.
 """
 import math, os, re, subprocess, sys
 
@@ -49,7 +52,24 @@ SIZE_W = {60: 0.03, 100: 0.07, 155: 0.15, 200: 0.20, 250: 0.20, 270: 0.15,
           300: 0.20}
 LEVEL_W = {3e6: 0.1, 11e6: 0.25, 43e6: 0.3, 110e6: 0.25, 260e6: 0.1}
 DIGITS = {3e6: 40, 11e6: 45, 43e6: 50, 110e6: 55, 260e6: 60}
-OLD_S = {3e6: -6, 11e6: -12, 43e6: -12, 110e6: -30, 260e6: -30}
+
+
+def choose_S(b2len):
+    """ecm.c choose_S"""
+    for lim, s in ((1e7, 1), (1e8, 2), (1e9, -3), (1e10, -6), (3e11, -12)):
+        if b2len < lim:
+            return s
+    return -30
+
+
+def flag_S(flags):
+    a = flags.split()
+    for i, x in enumerate(a[:-1]):
+        if x == "-power":
+            return int(a[i + 1])
+        if x == "-dickson":
+            return -int(a[i + 1])
+    return None
 
 
 def helper():
@@ -82,20 +102,20 @@ def load(path):
         cols = f.readline().rstrip("\n").split("\t")
         rows = [dict(zip(cols, l.rstrip("\n").split("\t"))) for l in f
                 if l.strip()]
-    cells, warned = {}, False
+    cells = {}
     for r in rows:
         b1 = float(r["b1"])
         S = r.get("S", "")
         if S in ("", None):
-            if not warned:
-                print("warning: %s has no S/param columns: assuming param 3 "
-                      "and the default S per B1" % path, file=sys.stderr)
-                warned = True
-            S = OLD_S[b1] if r.get("s2_path", "poly") == "poly" else 1
+            S = flag_S(r.get("flags", ""))
+            if S is None:
+                S = (choose_S(float(r["B2"]) - b1)
+                     if r.get("s2_path", "poly") == "poly" else 1)
         cells[(int(r["size"]), b1)] = dict(
             size=int(r["size"]), b1=b1, B2=float(r["B2"]), dF=float(r["dF"]),
             k=float(r["k"]), S=int(S), param=int(r.get("param") or 3),
             flags=r.get("flags", ""), total_ms=float(r["total_ms"]),
+            printed=r.get("exp_curves_gpu", ""),
             curves_per_s=float(r["curves_per_s"]))
     m = re.search(r"label=(\S+)", head)
     return (m.group(1) if m else os.path.basename(path)), cells
@@ -110,6 +130,14 @@ def evaluate(cells):
         c = cells[k]
         t = c["total_ms"] / 1000.0
         c.update(p=p, exp_curves=1 / p, exp_s=t / p, fph=3600.0 * p / t)
+        try:
+            v = float(c["printed"])
+        except ValueError:
+            continue
+        if abs(1 / p - v) > (0.5 if v < 1e7 else 0.05 * v):
+            print("warning: c%d B1=%g: model %.1f expected curves, the GPU "
+                  "run printed %s" % (k[0], k[1], 1 / p, c["printed"]),
+                  file=sys.stderr)
     return keys
 
 
