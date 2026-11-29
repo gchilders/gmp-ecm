@@ -230,6 +230,36 @@ gpu_curve_from_param (mpz_t A, mpz_t a24, mpz_t f, int param, uint32_t sigma,
 }
 
 
+/* The Brent-Suyama degree S of the polynomial GPU stage 2 when the user
+   gave none (-power / -dickson), for the stage-2 range [B2MIN, B2]: as
+   GMP-ECM's choose_S below 1e9 (x^1, x^2, Dickson(3)), then Dickson(3) up
+   to 5e11 and Dickson(6) above, where choose_S takes Dickson(6), (12) and
+   (30).  On the GPU the roots of F and G (which cost S Edwards additions
+   each) are a larger part of stage 2 than on the CPU, so the factors per
+   hour (GMP-ECM's probability model over the measured time per curve) are
+   best at a lower degree: measured at -param 2 for 60-300 digits, B1 =
+   3e6 .. 260e6, Dickson(3) gains 1-9 % per B1 level over choose_S, and
+   Dickson(6) another 0.8-0.9 % where B2 - B2min is 7.8e11 and 3.2e12
+   (B1 = 110e6, 260e6), but not at 2.4e11 (43e6, a tie) or below
+   (gpu_dev/PERF_LOG.md, entry E); the ranking followed B2 the same way at
+   every input size. */
+static int
+gpu_choose_S (const mpz_t B2, const mpz_t B2min)
+{
+  mpz_t t;
+  int S;
+  mpz_init (t);
+  mpz_sub (t, B2, B2min);
+  if (mpz_cmp_d (t, 1e9) < 0)
+    S = choose_S (t);     /* 1, 2 or -3 */
+  else if (mpz_cmp_d (t, 5e11) < 0)
+    S = -3;
+  else
+    S = -6;
+  mpz_clear (t);
+  return S;
+}
+
 int
 gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, double B1)
 {
@@ -538,6 +568,12 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
     }
   mpz_clear (B2_parm);
 
+  /* the polynomial GPU stage 2 has its own default Brent-Suyama degree
+     (-power / -dickson override it; for Fermat numbers it stays 1) */
+  if (gpu_poly && params->S == ECM_DEFAULT_S && Fermat == 0
+      && mpz_cmp (B2, B2min) >= 0)
+    root_params.S = gpu_choose_S (B2, B2min);
+
   if (gpu_stage2 && !gpu_poly && !gpu_ecm_stage2_supported (gpu_config))
     {
       outputf (OUTPUT_NORMAL, "GPU: stage 2 on the CPU (no GPU stage 2 "
@@ -590,8 +626,13 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   firstsigma_ui = mpz_get_ui (params->sigma);
 #define CURVE_SIGMA(i) (sigmas != NULL ? sigmas[i] : (i) + firstsigma_ui)
 
+  /* the Brent-Suyama polynomial actually used by a polynomial stage 2
+     (GPU or CPU), as ecm () prints it; the GPU's baby-step giant-step one
+     has none */
   print_B1_B2_poly (OUTPUT_NORMAL, ECM_ECM, B1, params->B1done,  params->B2min, B2min,
-                    B2, params->S, params->sigma, params->sigma_is_A, ECM_EC_TYPE_MONTGOMERY,
+                    B2, (gpu_poly || !gpu_stage2) && mpz_cmp (B2, B2min) >= 0
+                        ? root_params.S : params->S,
+                    params->sigma, params->sigma_is_A, ECM_EC_TYPE_MONTGOMERY,
                     params->go, params->param, nb_curves);
   outputf (OUTPUT_VERBOSE, "dF=%lu, k=%lu, d=%lu, d2=%lu, i0=%Zd\n",
            dF, k, root_params.d1, root_params.d2, root_params.i0);

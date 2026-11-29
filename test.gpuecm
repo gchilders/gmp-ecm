@@ -209,17 +209,43 @@ checkfactorcount test.gpuecm.out 0 3 1
 rm -f test.gpuecm.out
 
 # and computes GMP-ECM's numbers: the same "Product of G(f_i)" for every
-# curve as the CPU's stage 2 (a 300-bit semiprime p q)
+# curve as the CPU's stage 2 (a 300-bit semiprime p q), with the GPU's
+# default Brent-Suyama polynomial (given to the CPU run as it was printed)
+# and with the CPU's (given to the GPU run), for -param 2 and 3
 N300=1173661076830816293051206570571444274752685904788085517064150791038394170421547544691602351
-echo $N300 | $ECM -gpupoly -sigma 3:1000 -v -v -v 20000 | grep "Product of G" > test.gpuecm.p1
-echo $N300 | $ECM -cpustage2 -sigma 3:1000 -v -v -v -v 20000 | grep "Product of G" > test.gpuecm.p2
-if [ $(grep -c . test.gpuecm.p1) != 32 ] || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
-then
-  echo "############### ERROR ###############"
-  echo "GPU polynomial stage 2 values differ from the CPU's"
-  exit 1
-fi
-rm -f test.gpuecm.p1 test.gpuecm.p2
+sflag () {
+  sed -n -e 's/.*Using B1=.*polynomial x^\([0-9]*\).*/-power \1/p' \
+         -e 's/.*Using B1=.*polynomial Dickson(\([0-9]*\)).*/-dickson \1/p' $1
+}
+for B1 in 20000 1500000
+do
+  for param in 2 3
+  do
+    echo $N300 | $ECM -gpupoly -sigma $param:1000 -v -v -v $B1 > test.gpuecm.o1
+    S=$(sflag test.gpuecm.o1)
+    echo $N300 | $ECM -cpustage2 -sigma $param:1000 $S -v -v -v -v $B1 > test.gpuecm.o2
+    S2=$(sflag test.gpuecm.o2)
+    echo $N300 | $ECM -cpustage2 -sigma $param:1000 -v -v -v -v $B1 > test.gpuecm.o3
+    S3=$(sflag test.gpuecm.o3)
+    echo $N300 | $ECM -gpupoly -sigma $param:1000 $S3 -v -v -v $B1 > test.gpuecm.o4
+    for p in 1 2 3 4
+    do
+      grep "Product of G" test.gpuecm.o$p > test.gpuecm.p$p
+    done
+    if [ -z "$S" ] || [ "$S" != "$S2" ] || [ -z "$S3" ] \
+       || [ $(grep -c . test.gpuecm.p1) != 32 ] \
+       || ! cmp -s test.gpuecm.p1 test.gpuecm.p2 \
+       || [ $(grep -c . test.gpuecm.p3) != 32 ] \
+       || ! cmp -s test.gpuecm.p3 test.gpuecm.p4
+    then
+      echo "############### ERROR ###############"
+      echo "GPU polynomial stage 2 values differ from the CPU's (B1=$B1, -param $param, GPU's S '$S', CPU's S '$S3')"
+      exit 1
+    fi
+  done
+done
+rm -f test.gpuecm.o1 test.gpuecm.o2 test.gpuecm.o3 test.gpuecm.o4 \
+      test.gpuecm.p1 test.gpuecm.p2 test.gpuecm.p3 test.gpuecm.p4
 
 # test -v option
 $ECM -v 1e3 < ${GMPECM_DATADIR}/c155

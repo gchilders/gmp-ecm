@@ -25,18 +25,23 @@ Usage:
                                    several, ratios to the first over the
                                    common cells
   tlevel.py --measure LABEL [--param P] [--extra "FLAGS"] [--b2 EXPR]
-                                   run bench.py (results/LABEL.tsv) with
-                                   these overrides (PARAM, EXTRA, B2 of
-                                   bench.py; QUICK, SIZES, LEVELS, REPS,
-                                   GPU_LOCK pass through), then evaluate it
+            [--smode cpu|gpu]      run bench.py (results/LABEL.tsv) with
+                                   these overrides (PARAM, EXTRA, B2, SMODE
+                                   of bench.py; QUICK, SIZES, LEVELS, REPS,
+                                   S2REPS, GPU_LOCK pass through), then
+                                   evaluate it.  The GPU's own defaults
+                                   (-param 2 and its S):
+                                   --measure L --param 2 --smode gpu
   tlevel.py --validate [SIZE:B1:PARAM ...]
                                    check the model against the "Expected
                                    number of curves" table that a CPU
                                    "ecm -v" run prints (killed after it)
 
-S: the .tsv's S column if set (BSGS: 1), else from the recorded flags
+S: the .tsv's S column if set (BSGS: 1; the polynomial stage 2's S as the
+run printed it, for binaries that print it), else from the recorded flags
 (-power n: n, -dickson n: -n), else GMP-ECM's default choose_S (B2 - B1)
-(ecm.c), which is what the GPU's polynomial stage 2 uses.  Old .tsv files
+(ecm.c), which is what the GPU's polynomial stage 2 used by default before
+it got its own default S.  Old .tsv files
 without a param column are param 3.  Where the .tsv has the GPU run's own
 printed expected curves (exp_curves_gpu), the model is checked against it.
 """
@@ -285,7 +290,8 @@ def main():
         i = 2
         while i < len(a):
             opt, val = a[i], a[i + 1]
-            key = {"--param": "PARAM", "--extra": "EXTRA", "--b2": "B2"}[opt]
+            key = {"--param": "PARAM", "--extra": "EXTRA", "--b2": "B2",
+                   "--smode": "SMODE"}[opt]
             env[key] = val
             i += 2
         subprocess.check_call([sys.executable, os.path.join(HERE, "bench.py"),

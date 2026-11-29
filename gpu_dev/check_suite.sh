@@ -1,5 +1,5 @@
 #!/bin/bash
-# gpu_dev/check_suite.sh [residues] [planted] [gpuecm]
+# gpu_dev/check_suite.sh [residues] [planted] [products] [gpuecm]
 #   -- correctness gate for GPU-ECM work; exits non-zero on any failure.
 #
 #  residues  stage-1 residues of -gpu (fixed sigma, B1 = 2e4, several sizes
@@ -10,9 +10,13 @@
 #            in stage 2 (polynomial) and in stage 2 (-gpubsgs), as
 #            recorded in gpu_dev/check/planted.tsv, and for -param 2 / 1
 #            in planted_p2.tsv / planted_p1.tsv                   (~1.5 min)
+#  products  check_products.sh on a few cells, in both of its modes: the
+#            -gpu defaults (-param 2, the GPU's own Brent-Suyama degree)
+#            and the old ones (-param 3, the CPU's choice of S): GPU
+#            stage-2 values equal to the CPU's                    (~3 min)
 #  gpuecm    the repository's test.gpuecm                     (~25 s)
 #
-# Default: all three (~4 min).  ECM=path overrides the binary (./ecm).
+# Default: all four (~7 min).  ECM=path overrides the binary (./ecm).
 # GPU_LOCK=FILE: every GPU run holds flock FILE (a GPU shared with other
 # jobs), test.gpuecm as a whole.
 set -e
@@ -20,19 +24,31 @@ cd "$(dirname "$0")/.."
 ECM=${ECM:-./ecm}
 export ECM
 what="$*"
-[ -z "$what" ] && what="residues planted gpuecm"
+[ -z "$what" ] && what="residues planted products gpuecm"
 rc=0
 py=""
 for w in $what; do
   case $w in
     residues|planted) py="$py $w" ;;
-    gpuecm) ;;
+    gpuecm|products) ;;
     *) echo "unknown part $w" >&2; exit 2 ;;
   esac
 done
 if [ -n "$py" ]; then
   python3 gpu_dev/check/check.py $py || rc=1
 fi
+case " $what " in
+  *" products "*)
+    t0=$(date +%s)
+    if LOCK=$GPU_LOCK MODES="new old" gpu_dev/check_products.sh \
+         60:3e6:4 155:3e6:2 300:11e6:2 > gpu_dev/bench/work/products.log 2>&1
+    then
+      echo "ok   check_products new + old defaults, 3 cells ($(( $(date +%s) - t0 )) s)"
+    else
+      echo "FAIL check_products (log: gpu_dev/bench/work/products.log)"
+      rc=1
+    fi ;;
+esac
 case " $what " in
   *" gpuecm "*)
     t0=$(date +%s)

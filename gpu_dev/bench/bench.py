@@ -34,7 +34,13 @@ Usage: bench.py LABEL  (environment: ECM, QUICK, SIZES, LEVELS, REPS,
   EXTRA  extra ecm flags for every run, e.g. "-k 4 -dickson 6"
   B2     stage-2 bound as a Python expression of b1, e.g. "100*b1"
          (default: ecm's own default B2)
-The default (none of the three set) is the primary benchmark.  The
+  SMODE  Brent-Suyama degree S of the polynomial stage 2 when EXTRA gives
+         none: "cpu" (default) passes GMP-ECM's CPU choice choose_S
+         (B2 - B1) explicitly (-dickson 6/12/30 at the bench levels), which
+         is what -gpu used before it got its own default, so the primary
+         bench measures the same computation as before; "gpu" leaves S to
+         the binary (its default; tlevel.py --measure ... --smode gpu)
+The default (none of the three set, SMODE cpu) is the primary benchmark.  The
 per-cell parameters that set the success probability (param, B2, dF, k,
 the flags; S only for the BSGS path, tlevel.py derives the polynomial
 path's as ecm does) and the GPU run's own -v "expected number of curves"
@@ -57,6 +63,10 @@ PARAM = int(os.environ.get("PARAM", "3"))
 SIGMA = "%d:1000" % PARAM
 EXTRA = os.environ.get("EXTRA", "").split()
 B2EXPR = os.environ.get("B2", "")
+SMODE = os.environ.get("SMODE", "cpu")
+if SMODE not in ("cpu", "gpu"):
+    raise SystemExit("SMODE must be cpu or gpu")
+EXTRA_HAS_S = "-power" in EXTRA or "-dickson" in EXTRA
 # save files of other parametrizations or flags get their own names
 TAG = "" if PARAM == 3 else ".p%d" % PARAM
 
@@ -229,10 +239,56 @@ def s2_file(d, b1, c):
     return f
 
 
+def choose_S(b2len):
+    """ecm.c choose_S (as tlevel.py)"""
+    for lim, s in ((1e7, 1), (1e8, 2), (1e9, -3), (1e10, -6), (3e11, -12)):
+        if b2len < lim:
+            return s
+    return -30
+
+
+RE_POLY = re.compile(r"Using B1=\S+, B2=(\d+)(?:, polynomial (?:x\^(\d+)|"
+                     r"Dickson\((\d+)\)))?")
+S_FLAGS = {}
+
+
+def s_flags(d, b1):
+    """SMODE cpu: the CPU's choose_S as an explicit flag.  B2 does not
+    depend on S, so it is read from a probe (the stage-2 run of the cell,
+    killed once it prints its "Using B1=..., B2=..." line)."""
+    if SMODE != "cpu" or EXTRA_HAS_S:
+        return []
+    if (d, b1) not in S_FLAGS:
+        b2 = ([str(int(round(eval(B2EXPR, {"b1": b1}))))] if B2EXPR else [])
+        cmd = (["stdbuf", "-oL", ECM, "-gpu", "-v"] + EXTRA
+               + ["-resume", s2_file(d, b1, C_DEFAULT.get(b1, 4)), b1_str(b1)]
+               + b2)
+        B2 = None
+        with gpu_lock():
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True)
+            for line in p.stdout:
+                m = RE_POLY.search(line)
+                if m:
+                    B2 = int(m.group(1))
+                    break
+            p.kill()
+            p.wait()
+        if B2 is None:
+            raise RuntimeError("no B2 from the probe of c%d B1=%g" % (d, b1))
+        S = choose_S(B2 - b1)
+        S_FLAGS[(d, b1)] = (["-power", str(S)] if S > 0
+                            else ["-dickson", str(-S)])
+        log("c%d B1=%g: B2=%d, CPU choice of S: %s"
+            % (d, b1, B2, " ".join(S_FLAGS[(d, b1)])))
+    return S_FLAGS[(d, b1)]
+
+
 def s2_run(d, b1, c):
     b2 = ([str(int(round(eval(B2EXPR, {"b1": b1}))))] if B2EXPR else [])
-    out, w = run(["-gpu", "-v"] + EXTRA + ["-resume", s2_file(d, b1, c),
-                                           b1_str(b1)] + b2)
+    out, w = run(["-gpu", "-v"] + EXTRA + s_flags(d, b1)
+                 + ["-resume", s2_file(d, b1, c), b1_str(b1)] + b2)
     m = RE_S2.search(out)
     info = {}
     md = RE_DF.search(out)
@@ -256,6 +312,11 @@ def s2_run(d, b1, c):
     mq = RE_PARAM.search(out)
     if mq:
         info["param"] = int(mq.group(1))
+    mq = RE_POLY.search(out)
+    if md and mq and (mq.group(2) or mq.group(3)):
+        # the S the run printed (binaries that print the polynomial stage
+        # 2's own S; older ones print only an explicit -power / -dickson)
+        info["S"] = int(mq.group(2)) if mq.group(2) else -int(mq.group(3))
     if md is None and re.search(r"GPU stage 2: D=(\d+)", out):
         info["S"] = 1   # BSGS: no Brent-Suyama extension
     info["path"] = ("poly" if md else
@@ -356,8 +417,9 @@ def main():
                         sub=r.get("sub"), peak_mb=r.get("peak_mb"),
                         S=r.get("S"), param=r.get("param", PARAM),
                         exp_curves_gpu=r.get("exp_curves_gpu"),
-                        flags=" ".join(EXTRA + (["B2=" + B2EXPR]
-                                                if B2EXPR else [])),
+                        flags=" ".join(EXTRA + s_flags(d, b1)
+                                       + (["B2=" + B2EXPR]
+                                          if B2EXPR else [])),
                         s2_path=r["path"], s2_note=r.get("note", ""),
                         s1_kernel_ms=a["ms_per_bit"] * bits / a["curves"],
                         s1_host_ms=(a["host_ms"] + prep_ms) / a["curves"])
