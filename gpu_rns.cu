@@ -1353,9 +1353,13 @@ struct cf_args {
   const uint32_t *map;            /* CF_CORR: negmap */
   const uint2 *sc;
   int K;
+  /* rows of SEGS segments of m (the rows pass of a four-step transform of
+     length SEGS m, whose column pass is done apart: NOSCALE), OUT, KX, KY
+     (and CF_CORR's X, Y, BP) rows of ORL words */
+  int segs, noscale;
+  size_t orl;
 };
 
-#define CF_MAXV 8
 
 /* k_ntt_rad's passes, not inlined (k_conv_fused keeps other values live
    across them) */
@@ -1393,8 +1397,8 @@ cf_inv (uint32_t *x, int m, int mlg, uint32_t p, uint32_t pv,
     }
 }
 
-template<int MODE>
-__global__ void __launch_bounds__ (1024)
+template<int MODE, int NV>
+__global__ void __launch_bounds__ (NV == 16 ? 512 : 1024, NV == 16 ? 2 : 1)
 k_conv_fused (int rows, int P, int mlg, int base, const uint32_t *pr,
               const uint32_t *pinv, const uint32_t *wf, const uint32_t *wi,
               cf_args g)
@@ -1405,22 +1409,23 @@ k_conv_fused (int rows, int P, int mlg, int base, const uint32_t *pr,
   for (int r0 = blockIdx.y * blockDim.y; r0 < rows;
        r0 += gridDim.y * blockDim.y)
     {
-      const int row = r0 + threadIdx.y;
-      const bool ok = row < rows;
-      const int rw = ok ? row : 0;
+      const int vrow = r0 + threadIdx.y;
+      const bool ok = vrow < rows;
+      const int rw = (ok ? vrow : 0) / g.segs;
+      const size_t so = (size_t) ((ok ? vrow : 0) % g.segs) * m;
       const int i = rw % P;
       const uint32_t p = pr[i], pv = pinv[i], p2 = 2 * p;
       const uint32_t *w = wf + ((size_t) i << base);
       const uint32_t *wv = wi + ((size_t) i << base);
       const uint32_t zcf[4] = { 0, w[5], w[6], w[7] };
       const uint32_t zci[4] = { 0, wv[5], wv[6], wv[7] };
-      uint32_t xr[CF_MAXV];
+      uint32_t xr[NV];
       if (MODE != CF_CORR)
         {
-          const uint32_t *xs = g.x + (size_t) rw * g.xrl;
+          const uint32_t *xs = g.x + (size_t) rw * g.xrl + so;
           if (ok)
 #pragma unroll
-            for (int j = 0; j < CF_MAXV; j++)
+            for (int j = 0; j < NV; j++)
               if (j < nv)
                 {
                   const int e = threadIdx.x + th * j;
@@ -1429,15 +1434,15 @@ k_conv_fused (int rows, int P, int mlg, int base, const uint32_t *pr,
                 }
           __syncthreads ();
           cf_fwd (x, m, mlg, p, pv, w, zcf);
-          uint32_t *kx = MODE == CF_PREP ? g.out : g.kx;
+          uint32_t *kx = MODE == CF_PREP ? g.out : g.kx;   /* rows of ORL */
 #pragma unroll
-          for (int j = 0; j < CF_MAXV; j++)
+          for (int j = 0; j < NV; j++)
             if (j < nv)
               {
                 const int e = threadIdx.x + th * j;
                 xr[j] = x[NTT_PADI (e)];
                 if (ok && kx != NULL)
-                  kx[(size_t) rw * m + e] = xr[j];
+                  kx[(size_t) rw * g.orl + so + e] = xr[j];
               }
         }
       if (MODE == CF_PREP)
@@ -1447,11 +1452,11 @@ k_conv_fused (int rows, int P, int mlg, int base, const uint32_t *pr,
         }
       if (MODE == CF_TWO)
         {
-          const uint32_t *ys = g.y + (size_t) rw * g.yrl;
+          const uint32_t *ys = g.y + (size_t) rw * g.yrl + so;
           __syncthreads ();
           if (ok)
 #pragma unroll
-            for (int j = 0; j < CF_MAXV; j++)
+            for (int j = 0; j < NV; j++)
               if (j < nv)
                 {
                   const int e = threadIdx.x + th * j;
@@ -1461,22 +1466,22 @@ k_conv_fused (int rows, int P, int mlg, int base, const uint32_t *pr,
           __syncthreads ();
           cf_fwd (x, m, mlg, p, pv, w, zcf);
 #pragma unroll
-          for (int j = 0; j < CF_MAXV; j++)
+          for (int j = 0; j < NV; j++)
             if (j < nv)
               {
                 const int e = threadIdx.x + th * j;
                 const uint32_t yv = x[NTT_PADI (e)];
                 if (ok && g.ky != NULL)
-                  g.ky[(size_t) rw * m + e] = yv;
+                  g.ky[(size_t) rw * g.orl + so + e] = yv;
                 x[NTT_PADI (e)] = rns_mont (xr[j], yv, p, pv);
               }
         }
       else if (MODE == CF_PRE)
         {
           const uint32_t *ys
-            = g.y + ((size_t) (rw / P / g.share) * P + i) * m;
+            = g.y + ((size_t) (rw / P / g.share) * P + i) * g.yrl + so;
 #pragma unroll
-          for (int j = 0; j < CF_MAXV; j++)
+          for (int j = 0; j < NV; j++)
             if (j < nv)
               {
                 const int e = threadIdx.x + th * j;
@@ -1487,15 +1492,15 @@ k_conv_fused (int rows, int P, int mlg, int base, const uint32_t *pr,
         {
           /* item rw / P: node item / 2, its right child (even) or left */
           const size_t item = rw / P, src = (item >> 1) * P + i;
-          const uint32_t *k = ((item & 1) ? g.x : g.y) + src * m;
-          const uint32_t *bp = g.kx + src * m;   /* B's transforms */
+          const uint32_t *k = ((item & 1) ? g.x : g.y) + src * g.orl;
+          const uint32_t *bp = g.kx + src * g.orl + so;   /* B's transforms */
           if (ok)
 #pragma unroll
-            for (int j = 0; j < CF_MAXV; j++)
+            for (int j = 0; j < NV; j++)
               if (j < nv)
                 {
                   const int e = threadIdx.x + th * j;
-                  const uint32_t mp = g.map[e];
+                  const uint32_t mp = g.map[so + e];
                   uint32_t c = k[mp & 0x7fffffffu] + p2
                                - ((mp >> 31) ? p - 1 : 1);
                   c = rns_red (c, p2);
@@ -1507,13 +1512,15 @@ k_conv_fused (int rows, int P, int mlg, int base, const uint32_t *pr,
       if (ok)
         {
           const uint2 c = g.sc[((size_t) i * (g.K + 1) + mlg) * 2 + 1];
-          uint32_t *o = g.out + (size_t) rw * m;
+          uint32_t *o = g.out + (size_t) rw * g.orl + so;
 #pragma unroll
-          for (int j = 0; j < CF_MAXV; j++)
+          for (int j = 0; j < NV; j++)
             if (j < nv)
               {
                 const int e = threadIdx.x + th * j;
-                o[e] = rns_red (rns_shoup (x[NTT_PADI (e)], c.x, c.y, p), p);
+                const uint32_t v = x[NTT_PADI (e)];
+                o[e] = g.noscale ? v
+                       : rns_red (rns_shoup (v, c.x, c.y, p), p);
               }
         }
       __syncthreads ();
@@ -2371,7 +2378,7 @@ ntt_first_ok ()
 
 static void
 ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
-        int inv, int nmul, const ntt_fuse *first)
+        int inv, int nmul, const ntt_fuse *first, bool cols_only = false)
 {
   assert (lg <= R->K && rows % R->P == 0);
   assert (first == NULL || ntt_first_ok ());
@@ -2435,19 +2442,21 @@ ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
           fc.nz = fx.nz;
           fc.one_at = fx.one_at;
           ntt_cols (R, res, rowlen, rows, r1lg, R2, 0, fc);       /* columns */
-          if (!ftw)
+          if (!cols_only && !ftw)
             {
               k_twiddle<<<dim3 (gx (len), gy (rows)), 256>>> (
                   res, rowlen, rows, R->P, lg, r1lg, base, R->K, R->d_p,
                   R->d_tlo, R->d_thi);
               CUDA_CHECK (cudaGetLastError ());
             }
-          ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 0);      /* rows */
+          if (!cols_only)
+            ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 0);    /* rows */
         }
       else
         {
-          ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 1, fx);
-          if (!ftw)
+          if (!cols_only)
+            ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 1, fx);
+          if (!cols_only && !ftw)
             {
               k_twiddle<<<dim3 (gx (len), gy (rows)), 256>>> (
                   res, rowlen, rows, R->P, lg, r1lg, base, R->K, R->d_p,
@@ -2525,18 +2534,34 @@ static void
 conv_fused (gpu_rns *R, int mode, int lg, int rows, cf_args g)
 {
   const int m = 1 << lg;
-  const int th = m / 8;
+  static int nv16 = -1;
+  if (nv16 < 0)
+    nv16 = getenv ("GMPECM_RNS_CF8") == NULL;
+  const int nv = lg >= 13 && nv16 ? 16 : 8;
+  const int th = m / nv;
   const int rpb = th >= 128 ? 1 : 128 / th;
-  dim3 grid (1, gy ((rows + rpb - 1) / rpb));
   const size_t smem = (size_t) m * 4 * rpb;
-  assert (m / th <= CF_MAXV && smem <= 48 * 1024);
+  assert (smem <= 48 * 1024);
   g.sc = R->d_sc;
   g.K = R->K;
+  if (g.segs == 0)
+    {
+      g.segs = 1;
+      g.orl = m;
+    }
+  if (g.yrl == 0)
+    g.yrl = g.orl;
+  rows *= g.segs;
+  dim3 grid (1, gy ((rows + rpb - 1) / rpb));
   rns_prof.lg = lg;
   rp_begin ();
 #define CF(MODE) \
   case MODE:                                                                 \
-    k_conv_fused<MODE><<<grid, dim3 (th, rpb), smem>>> (                     \
+    if (nv == 16)                                                            \
+      k_conv_fused<MODE, 16><<<grid, dim3 (th, rpb), smem>>> (               \
+        rows, R->P, lg, R->base, R->d_p, R->d_pinv, R->d_ws, R->d_wsi, g);   \
+    else                                                                     \
+      k_conv_fused<MODE, 8><<<grid, dim3 (th, rpb), smem>>> (                \
         rows, R->P, lg, R->base, R->d_p, R->d_pinv, R->d_ws, R->d_wsi, g);   \
     break
   switch (mode)
@@ -2594,6 +2619,51 @@ mul_inv (gpu_rns *R, uint32_t *res, const uint32_t *src, const uint32_t *mulb,
     }
 }
 
+/* four-step lengths whose rows pass (2^13) k_conv_fused does: the
+   forward column passes apart (seg_fwd), then the rows passes, product and
+   inverse rows passes fused, then the inverse column pass (seg_conv).
+   Opt-in (GMPECM_RNS_SEG): on an RTX 3070 it saves the traffic of two row
+   passes but is no faster (c200, B1 = 110e6: 2164 vs 2158 ms), the fused
+   kernel at 2^13 holding fewer threads per SM than k_ntt_rad. */
+static bool
+seg_ok (const gpu_rns *R, int lg)
+{
+  static int on = -1;
+  if (on < 0)
+    on = getenv ("GMPECM_RNS_SEG") != NULL;
+  return on && cf_ok (R, 13) && ntt_first_ok () && R->base >= 13
+         && lg > R->base && lg - 13 <= 7;
+}
+
+static void
+seg_fwd (gpu_rns *R, uint32_t *X, const uint32_t *a, size_t sa, size_t na,
+         int batch, int lg, size_t one_at)
+{
+  const size_t len = (size_t) 1 << lg;
+  from_z (R, X, len, a, sa, na, batch, ~(size_t) 0, false);
+  ntt_fuse f = ntt_fuse ();
+  f.zon = 1;
+  f.nz = na;
+  f.one_at = one_at;
+  ntt_ex (R, X, len, batch * R->P, lg, 0, 0, &f, true);
+}
+
+static void
+seg_conv (gpu_rns *R, int mode, int lg, int rows, cf_args g)
+{
+  const size_t len = (size_t) 1 << lg;
+  g.segs = (int) (len >> 13);
+  g.orl = len;
+  g.noscale = 1;
+  g.nx = g.ny = 1 << 13;
+  if (g.xrl == 0)
+    g.xrl = len;
+  if (g.yrl == 0)
+    g.yrl = len;
+  conv_fused (R, mode, 13, rows, g);
+  ntt_ex (R, g.out, len, rows, lg, 1, 1, NULL, true);
+}
+
 void
 gpu_rns_prep (gpu_rns *R, uint32_t *out, const uint32_t *b, size_t sb,
               size_t nb, int lg, int batch)
@@ -2634,6 +2704,18 @@ gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       g.y = bprep;
       g.share = share;
       conv_fused (R, CF_PRE, lg, rows, g);
+      gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
+      return;
+    }
+  if (seg_ok (R, lg))
+    {
+      seg_fwd (R, X, a, sa, na, batch, lg, ~(size_t) 0);
+      cf_args g = cf_args ();
+      g.out = X;
+      g.x = X;
+      g.y = bprep;
+      g.share = share;
+      seg_conv (R, CF_PRE, lg, rows, g);
       gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
       return;
     }
@@ -2687,6 +2769,18 @@ gpu_rns_conv (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
       return;
     }
+  if (seg_ok (R, lg) && brows == rows)
+    {
+      seg_fwd (R, X, a, sa, na, batch, lg, ~(size_t) 0);
+      seg_fwd (R, Y, b, sb, nb, batch, lg, ~(size_t) 0);
+      cf_args g = cf_args ();
+      g.out = X;
+      g.x = X;
+      g.y = Y;
+      seg_conv (R, CF_TWO, lg, rows, g);
+      gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
+      return;
+    }
   from_z_fwd (R, X, a, sa, na, batch, lg, ~(size_t) 0);
   from_z_fwd (R, Y, b, sb, nb, brows / R->P, lg, ~(size_t) 0);
   mul_inv (R, X, NULL, Y, brows != rows ? batch : 1, rows, lg);
@@ -2728,6 +2822,20 @@ gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc, const uint32_t *a,
   uint32_t *X = keepx ? keepx : Z, *Y = keepx ? keepy : Z + (size_t) rows * len;
   /* x^d + A and x^d + B: their cyclic product of length 2d has the x^2d
      term at x^0 */
+  if (seg_ok (R, lg))
+    {
+      seg_fwd (R, X, a, sa, d, batch, lg, d);
+      seg_fwd (R, Y, b, sb, d, batch, lg, d);
+      cf_args g = cf_args ();
+      g.out = Z;
+      g.x = X;
+      g.y = Y;
+      g.kx = keepx;
+      g.ky = keepy;
+      seg_conv (R, CF_TWO, lg, rows, g);
+      to_z (R, c, sc, Z, len, len, batch, 1);
+      return;
+    }
   from_z_fwd (R, X, a, sa, d, batch, lg, d);
   from_z_fwd (R, Y, b, sb, d, batch, lg, d);
   mul_inv (R, Z, Z == X ? NULL : X, Y, 1, rows, lg);
@@ -2897,6 +3005,18 @@ gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
       g.kx = (uint32_t *) bprep;
       g.map = map;
       conv_fused (R, CF_CORR, lg, rows, g);
+      gpu_rns_to_z (R, c, sc, X, len, oc, 2 * nodes);
+      return;
+    }
+  if (seg_ok (R, lg))
+    {
+      cf_args g = cf_args ();
+      g.out = X;
+      g.x = keepx;
+      g.y = keepy;
+      g.kx = (uint32_t *) bprep;
+      g.map = map;
+      seg_conv (R, CF_CORR, lg, rows, g);
       gpu_rns_to_z (R, c, sc, X, len, oc, 2 * nodes);
       return;
     }
