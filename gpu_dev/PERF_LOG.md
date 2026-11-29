@@ -550,3 +550,25 @@ Kept as a separate commit because it is a 4-9 % stage-1 gain for
 only the headline counts.
 
 Correctness: check_suite PASS (full build).
+
+Bench `C2_final` (git 1863b01, all of A, B, C1, C2) vs `C1_oddeo`: 3.4129
+-> 3.4046 (-0.24 %, noise: every size's stage 1 moved 0.1-1.3 % the same
+way, including L that C2 did not touch; c60 +0.4 %).  vs `baseline`:
+**2.9036 -> 3.4046 curves/s (+17.3 %)**.  Stage 1 per size vs baseline
+(same ratio at every B1): c60 x1.19, c100 x1.31, c155 x1.29, c200 x1.26,
+c250 x1.24, c270 x1.58, c300 x1.45.  Stage 2 unchanged.
+
+Tried, not kept:
+
+* odd-L one-row gm_mul_ui in the even/odd layout (gm_mul_ui_eox) instead of
+  gm_row + gm_fold: L 7 / 11 / 17 / 21 / 27 / 29 at 20000 bits
+  0.293 / 0.682 / 1.546 / 2.389 / 3.876 / 4.457 ns (old) vs
+  0.295 / 0.682 / 1.546 / 2.368 / 3.874 / 4.522 ns: noise, reverted.
+* spills of solo L 27-32 (24-184 B): no measurable cost (each L within
+  ~1 % of the L^2 scaling of its spill-free neighbours), so no ladder
+  reordering or explicit stores were tried.
+* the stage-1 kernel at L 21 issues 6953 IMAD.WIDE and ~2700 other
+  instructions per ladder step and runs at ~92 % of the IMAD.WIDE peak
+  (32 per SM per clock): issue slots are not the limit, so removing the
+  conditional subtractions / adds of the ladder would not help.  Host-side
+  items (per-launch sync, pacing) stay < 0.5 % (profile above).
