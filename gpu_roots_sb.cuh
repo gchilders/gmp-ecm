@@ -1097,7 +1097,53 @@ struct rt_kset {
   rt_tree_fn tree;
   rt_mp_fn mp;
   size_t step_smem;     /* dynamic shared memory of a step block */
+  /* solo only (else NULL): the Z/N levels with lazy sums of products
+     (gpu_roots_solo.cuh), for RT_LTREE_MIN <= d <= RT_ZCHUNK (one thread
+     per two outputs) and half >= RT_LMP_MIN */
+  rt_tree_fn ltree;
+  rt_mp_fn lmp;
 };
+
+/* terms of a lazy sum reduced at once (gpu_roots_solo.cuh) */
+#define RT_ZCHUNK 64
+/* below these the lazy kernels lose to rt_tree_body / rt_mp_body (their
+   one or two Montgomery products per output against a REDC and a
+   product by R^2; the levels of degree 1 and 2 are also near the DRAM
+   bound): solo L = 22 in stage 2, d = 2: 1.10 against 0.97 ms */
+#define RT_LTREE_MIN 4
+#define RT_LMP_MIN 4
+
+/* the launch of a Z/N tree level (COUNT outputs, nodes of degree D) or
+   evaluation level (children of degree HALF) with the kernels KS of TPI
+   threads per instance */
+static inline void
+rt_launch_tree (const rt_kset *ks, uint32_t tpi, uint64_t count, uint32_t d,
+                const uint32_t *in, uint32_t *out, uint32_t nl,
+                const uint32_t *Ng, const uint32_t *R2g, uint32_t np0)
+{
+  const uint64_t per = GPU_TPB / tpi;
+  if (ks->ltree != NULL && d >= RT_LTREE_MIN && d <= RT_ZCHUNK)
+    {
+      const uint64_t inst = count / 2;
+      ks->ltree<<<(unsigned) ((inst + per - 1) / per), GPU_TPB>>> (
+          tpi, count, d, in, out, nl, Ng, R2g, np0);
+    }
+  else
+    ks->tree<<<(unsigned) ((count + per - 1) / per), GPU_TPB>>> (
+        tpi, count, d, in, out, nl, Ng, R2g, np0);
+}
+
+static inline void
+rt_launch_mp (const rt_kset *ks, uint32_t tpi, uint64_t count, uint32_t half,
+              const uint32_t *tv, const uint32_t *tree, uint32_t *out,
+              uint32_t nl, const uint32_t *Ng, const uint32_t *R2g,
+              uint32_t np0)
+{
+  const uint64_t per = GPU_TPB / tpi;
+  (ks->lmp != NULL && half >= RT_LMP_MIN ? ks->lmp : ks->mp)
+      <<<(unsigned) ((count + per - 1) / per), GPU_TPB>>> (
+          tpi, count, half, tv, tree, out, nl, Ng, R2g, np0);
+}
 
 struct rt_kernels {
   rt_kset n, w;       /* narrow (TPI 2 to 32), wide (TPI 64, 128) */

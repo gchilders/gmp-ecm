@@ -902,3 +902,95 @@ Not done / remaining ideas (estimated headline effect):
   -9 % step time, but it differs from the unified addition in exceptional
   cases mod a prime of N, so "identical results" would need an argument
   or a fallback.  +1-2 %.
+
+### S3-1. Z/N tree and evaluation levels: lazy sums, one REDC per output; crossover 64/32
+
+Starting point (nsys, c200 11e6 -dickson 3, 74 curves): the solo Z/N tree
+kernel (rt_tree_skernel<22>) 139.5 ms, the Z/N evaluation levels
+(rt_mp_skernel<22>) 34.5 ms, of 2140 ms of stage-2 kernels (6.5 + 1.6 %;
+the audit's 9.2 + 1.9 % was measured with the distributed 2 x 12 Z/N
+kernels).  Per tree (d = 1, 2, 4, 8, 16): 0.66, 0.97, 1.64, 2.79, 5.18 ms.
+rt_tree_body ran one Montgomery product per term and, for solo, the
+products with a zero factor were skipped per lane, but the warp still ran
+d trips (lanes of one pair have trip counts 1..d).
+
+What (gpu_roots_solo.cuh, solo L only; the distributed / wide / NTT Z/N
+kernels are unchanged):
+* rt_zacc: T += a b exactly, T of 2L words, the even/odd layout of
+  gm_mul_eo without its reduction: after row r the low word of the
+  window is final and is retired into T[r] (its carry taken into the next
+  row's first addition), so a product costs L^2 IMAD.WIDE pairs + 3L adds;
+  b is read from memory row by row (registers: T, the window, a).
+* rt_zfold: X = REDC (T) = T_hi + REDC (T_lo) (reduction-only rows, L^2),
+  then T mod N = X R^2 / R (one gm_mul_eo); a lazy sum of up to 64 terms
+  < (2N)^2 stays below R^2 (16 N < R), X < 17 N + 1 (a carry word, then
+  conditional subtractions of 2N).  Per output: terms + 3 product units
+  instead of 2 (terms + 1).
+* rt_tree_lkernel: one thread for the outputs k and k + d of a pair
+  (exactly d products: k + 1 for C_k, d - 1 - k for C_(k+d)).  All
+  threads run the same d products a_t b_((k - t) mod d); C_k is the sum
+  S when t reaches k (a snapshot of T), C_(k+d) = T - S, so there is no
+  divergence and lanes keep rt_tree_body's access pattern (one a_t per
+  pair, consecutive b's).  A first version mapped warps to one k across
+  32 pairs (also divergence-free) and was slower than the old kernel:
+  every load touched 32 cache lines (L1-bound, 3.96 vs 3.51 ns per
+  coefficient at d = 8).
+* rt_mp_lkernel: the same lazy sum for the evaluation levels (half
+  products per output).
+* Used for d (half) from 4 (RT_LTREE_MIN, RT_LMP_MIN) to 64 (RT_ZCHUNK),
+  through rt_launch_tree / rt_launch_mp (gpu_roots_sb.cuh; new rt_kset
+  entries ltree, lmp, NULL except for solo).  Below 4 the old kernels
+  stay: in stage 2 the d = 1, 2 levels are near the DRAM bound (1.2 M
+  coefficients of 84 bytes read and written: 0.66 / 0.97 ms), and the fold
+  costs more than one or two products (lazy d = 2: 1.10 ms).  Having the
+  old path inside the new kernel cost occupancy (d = 1: 1.06 ms instead of
+  0.66): separate kernels.
+
+gpu_dev/zn_lazy_bench.cu (new): GMP check of both kernels (L 4..32, nl = L
+and L - 1, R/N down to 16, inputs 2N - 1, d up to 64, partial warps) and
+ns per coefficient, old vs new, 2^18 outputs:
+
+| d | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| tree L 22 old / new | 0.92 / 1.31 | 1.38 / 1.34 | 2.26 / 1.52 | 3.71 / 1.91 | 6.85 / 2.87 | 12.97 / 4.83 | 19.56 / 8.99 |
+| mp L 22 old / new | 0.91 / 0.99 | 1.31 / 1.22 | 2.20 / 1.67 | 3.67 / 2.50 | 6.84 / 4.18 | 13.21 / 7.68 | 25.23 / 13.51 |
+| tree L 32 old / new | 3.17 / 2.31 | 4.10 / 3.52 | 5.69 / 3.91 | 8.92 / 4.90 | 15.89 / 7.08 | 28.39 / 10.81 | 54.35 / 19.20 |
+| mp L 32 old / new | 2.26 / 3.37 | 2.78 / 3.72 | 4.72 / 4.56 | 8.07 / 6.24 | 14.54 / 10.00 | 26.33 / 17.52 | 51.45 / 32.24 |
+
+Registers: lkernel 168 (L 22), 248 (L 28), 255 + 20 B spill (L 32).  In
+stage 2 (c200 11e6 d3) a tree's levels now take 0.66, 0.96, 1.15, 1.40,
+2.09 ms (was 11.2 ms in all, now 6.3), the evaluation levels 3.27 / 1.92 /
+1.27 ms at half 16 / 8 / 4 (were 5.26 / 2.80 / 1.66).
+
+Crossover (c): the Z/N levels now win to higher degree.  gpu_roots_zn_max
+(new, gpu_roots.cu) gives the default LOWMAX = MPMAX: 64 for solo L <= 22,
+32 for L 24..32, 16 otherwise (distributed or NTT Z/N kernels, unchanged);
+the environment still overrides.  Stage 2 ms/curve (marginal, -dickson 3,
+11e6) at LOWMAX = MPMAX = 16 / 32 / 64: c100 12.38 / 11.84 / 11.60, c155
+21.57 / 20.81 / 20.71, c200 28.86 / 28.18 / 27.78, c250 37.41 / 36.78 /
+37.38, c300 45.64 / 45.52 / 46.48; c200 110e6 166.3 / 162.5 / 163.2;
+split values (32/16, 16/32) were in between.  Karatsuba was not tried: at
+these degrees the lazy sums leave 3 product units of fixed cost per
+output, and the levels below d = 4 are bandwidth-bound.
+
+Stage 2, ms per curve (scratch harness: T(2C) / 2C with C = two
+sub-batches, and the marginal (T(2C) - T(C)) / C; medians of 2):
+
+| cell | before (2C / marg.) | after (2C / marg.) | x (2C) |
+|---|---|---|---|
+| c200 11e6 d3 | 30.12 / 29.84 | 28.35 / 28.07 | 1.062 |
+| c200 110e6 d3 | 173.78 / 171.08 | 163.17 / 158.36 | 1.065 |
+| c300 11e6 d3 | 47.65 / 47.23 | 45.83 / 45.46 | 1.040 |
+| c300 110e6 d3 | 275.42 / 271.92 | 265.02 / 261.29 | 1.039 |
+| c200 11e6 default S | 39.39 / 39.16 | 37.84 / 37.58 | 1.041 |
+| c200 110e6 default S | 336.73 / 333.75 | 323.88 / 319.38 | 1.040 |
+| c300 11e6 default S | 64.65 / 64.76 | 62.26 / 61.88 | 1.038 |
+| c300 110e6 default S | 558.83 / 548.95 | 545.48 / 539.85 | 1.024 |
+
+Bench (QUICK, Q_item1 against S2_final, default S): stage 2 x1.03-1.07,
+headline over the 15 QUICK cells 3.7145 -> 3.8018 (+2.35 %).
+
+Correctness: zn_lazy_bench ALL OK; check_suite: residues and planted all
+ok, test.gpuecm fails only at its 24571-bit case (dev kset build, known);
+check_products PASS (17 cells, default S) and PASS at -dickson 3 (7
+cells: c100/c200/c300 11e6, c155/c250 3e6, c200/c300 110e6).

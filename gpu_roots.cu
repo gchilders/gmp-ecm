@@ -1224,9 +1224,8 @@ rt_time_tree (gpu_roots *G, rt_ntt *nt)
                  nt->d_zscr);
       else
         {
-          const uint64_t per = GPU_TPB / G->ztpi;
-          G->zk->tree<<<(unsigned) ((count + per - 1) / per), GPU_TPB>>> (
-              G->ztpi, count, d, a, o, G->nl, G->d_zN, G->d_zR2, G->np0);
+          rt_launch_tree (G->zk, G->ztpi, count, d, a, o, G->nl, G->d_zN,
+                          G->d_zR2, G->np0);
           CUDA_CHECK (cudaGetLastError ());
         }
     }, (double) count);
@@ -1435,9 +1434,7 @@ rt_time_ztree (const rt_kset *ks, uint32_t tpi, uint32_t L, const mpz_t N,
   CUDA_CHECK (cudaMalloc ((void **) &o, count * nl * 4));
   CUDA_CHECK (cudaMemset (a, 0, count * nl * 4));
   const double t = rt_time ([&] {
-      const uint64_t per = GPU_TPB / tpi;
-      ks->tree<<<(unsigned) ((count + per - 1) / per), GPU_TPB>>> (
-          tpi, count, d, a, o, nl, d_N, d_N, 1u);
+      rt_launch_tree (ks, tpi, count, d, a, o, nl, d_N, d_N, 1u);
       CUDA_CHECK (cudaGetLastError ());
     }, (double) count);
   CUDA_CHECK (cudaFree (a));
@@ -1990,10 +1987,8 @@ gpu_roots_tree (void *ctx, uint32_t *out, const uint32_t *in, size_t count,
                (uint32_t) G->nl, G->zt->d_zscr);
       return;
     }
-  const uint64_t per = GPU_TPB / G->ztpi;
-  G->zk->tree<<<(unsigned) ((count + per - 1) / per), GPU_TPB>>> (
-      G->ztpi, count, (uint32_t) d, in, out, G->nl, G->d_zN, G->d_zR2,
-      G->np0);
+  rt_launch_tree (G->zk, G->ztpi, count, (uint32_t) d, in, out, G->nl,
+                  G->d_zN, G->d_zR2, G->np0);
   CUDA_CHECK (cudaGetLastError ());
 }
 
@@ -2010,11 +2005,21 @@ gpu_roots_mp (void *ctx, uint32_t *out, const uint32_t *tv,
                out, (uint32_t) G->nl, G->zt->d_zscr);
       return;
     }
-  const uint64_t per = GPU_TPB / G->ztpi;
-  G->zk->mp<<<(unsigned) ((count + per - 1) / per), GPU_TPB>>> (
-      G->ztpi, count, (uint32_t) half, tv, tree, out, G->nl, G->d_zN,
-      G->d_zR2, G->np0);
+  rt_launch_mp (G->zk, G->ztpi, count, (uint32_t) half, tv, tree, out, G->nl,
+                G->d_zN, G->d_zR2, G->np0);
   CUDA_CHECK (cudaGetLastError ());
+}
+
+size_t
+gpu_roots_zn_max (const gpu_roots *G)
+{
+  /* stage 2 at -dickson 3, 11e6 (ms per curve, LOWMAX = MPMAX = 16 / 32 /
+     64): c100 12.38 / 11.84 / 11.60, c155 21.57 / 20.81 / 20.71, c200
+     28.86 / 28.18 / 27.78, c250 37.41 / 36.78 / 37.38, c300 45.64 / 45.52
+     / 46.48 */
+  if (G->zt != NULL || G->zk->ltree == NULL)
+    return 16;
+  return G->zL <= 22 ? 64 : 32;
 }
 
 int

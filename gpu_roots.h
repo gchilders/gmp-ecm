@@ -99,4 +99,10 @@ void gpu_roots_tree (void *ctx, uint32_t *out, const uint32_t *in,
 void gpu_roots_mp (void *ctx, uint32_t *out, const uint32_t *tv,
                    const uint32_t *tree, size_t count, size_t half);
 
+/* The largest degree (tree: node degree D, evaluation: HALF) whose levels
+   are faster in Z/N with G's kernels than through RNS (measured on an RTX
+   3070 at 100-300 digits, dF 2^14 .. 2^16): 64 or 32 with the lazy solo
+   kernels, else 16. */
+size_t gpu_roots_zn_max (const gpu_roots *G);
+
 #endif /* _GPU_ROOTS_H */

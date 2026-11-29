@@ -261,16 +261,17 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
       return ECM_ERROR;
     }
 
-  /* the low levels of the product trees in Z/N: each costs D + 1 products
-     per coefficient, against two conversions and transforms through RNS
-     (GMPECM_S2POLY_LOWMAX overrides) */
+  /* the low levels of the product trees in Z/N, up to the degree where
+     the transforms through RNS take over (gpu_roots_zn_max;
+     GMPECM_S2POLY_LOWMAX and GMPECM_S2POLY_MPMAX override) */
   {
+    const size_t zmax = gpu_roots_zn_max (RT);
     const char *env = getenv ("GMPECM_S2POLY_LOWMAX");
     gpu_polyalg_lowmul (PA, gpu_roots_tree, RT,
-                        env != NULL ? (size_t) atoi (env) : 16);
+                        env != NULL ? (size_t) atoi (env) : zmax);
     env = getenv ("GMPECM_S2POLY_MPMAX");
     gpu_polyalg_lowmp (PA, gpu_roots_mp, RT,
-                       env != NULL ? (size_t) atoi (env) : 16);
+                       env != NULL ? (size_t) atoi (env) : zmax);
   }
 
   const size_t bytes = (size_t) B * dF * nl * 4;
