@@ -1717,3 +1717,138 @@ is run-to-run drift between the two sessions), -1.2..-2.2 % at default S.
 Correctness: rns_test 16 / 18, polyalg_test ALL OK; check_suite residues
 and planted ok (test.gpuecm: only the dev-kset 24571-bit case);
 check_products PASS (17 cells) and PASS with -dickson 3 (17 cells).
+
+#### S4-4. In-block 2^14 rows: radix-16 passes (reverted, below 1 %)
+
+The 2^14 rows (one 64 KB block of 1024 threads per SM) are 3.3-4.3 % of the
+stage-2 kernels at 173-179 GB/s.  Per byte they cost 1.3x the 2^13 rows
+passes, which are themselves not bandwidth bound (226-232 GB/s at three
+blocks per SM) but instruction / latency bound: a timing model (2^13 at
+~13 us per row per SM, compute-throughput) gives the 2^14 row ~28 us of
+compute plus ~13 us of unoverlapped DRAM time for 35 us measured.  A
+split through the column kernel (2 x 2^13, four-step) costs one more DRAM
+pass and is slower by the same model (0.89 vs 0.74 us per row of 128 KB
+moved), as noted in S3.
+
+Tried: ntt_rad_pass with R = 4 (16 values per thread; the 2^r twiddles of
+a stage from the 16th roots of unity, stage 3's entries 8..15 of the
+table) and k_ntt_rad<RMAX> with RMAX = 4 for 2^14 (passes 4+4+4+2 instead
+of 3+3+3+3+2), RMAX = 3 (unchanged code) for the rest:
+rns_ntt_bench 664 bits 2^14 x 2880 rows 2.115 -> 1.938 ms (-8 %); in stage
+2 (nsys, -dickson 3) the 2^14 rows -8..-9 % (c200 11e6 69.8 -> 64.3 ms,
+c300 110e6 77.9 -> 71.6 ms), k_ntt_rad -9 / -11 ms in all: -0.4 % of the
+stage-2 kernels.  Reverted (patch kept in gpu_dev/bench/work, not
+committed).  Not kept either:
+* radix 16 for every in-block length, also in k_conv_fused (shared pass
+  helper, 8-entry root table): k_conv_fused +50 % (spills at its 64
+  registers), k_ntt_rad 2^13 rows +8 %: so the number of passes (barriers,
+  shared-memory round trips) is not what limits these kernels;
+* __launch_bounds__ (1024) on the RMAX = 3 kernel: 2^13 rows +10 %.
+
+#### S4-5. Other engine costs looked at (no change)
+
+* to_z at c200 (RN 3, 21 limbs, 8.8-10.3 % of the kernels): with S4-1 it
+  takes the t_i directly but runs no faster in stage 2 (175.6 ms at 3
+  blocks per SM; 4 blocks 177.4 ms with 44 B of spills, 5 blocks 263 ms).
+  Its products are at the IMAD.WIDE rate; a faster to_z needs fewer
+  products (the explicit CRT costs P NL per coefficient; tensor-core u8
+  products, 16 per 32 x 32 bit product at ~8e13 MAC/s, would be ~2.5x on
+  the products but are a project of their own).
+* G - F inside from_z: the residues of G - F + 2N are linear in G and F,
+  but the value is below 4N, and the contexts are made for inputs below 2N
+  (M > 2^(K+1) (2N)^2): the conversion back would lose the CRT bound.  The
+  reduction's low + high - QF likewise (the CRT cannot produce -QF).  These
+  zn_lin passes stay (k_zn_lin_t 37.6 ms = 1.6 % at c300 11e6).
+* k_ntt_cols: the column passes move 470-940 MB per call at 290-570 GB/s
+  (the zero entries of a first pass are not read): at the DRAM bound.
+
+#### S4-6. k_to_z_mm RN 1 and 2 (60-100 digits)
+
+The full bench below (binary of 031b6b2) showed c60 stage 2 2.4-3.8 % slower
+than verify_s3: at 7 limbs (NL4 8) S4-1's kernel ran RN 3 (24 columns, 16 of
+them zero products) at 3 blocks per SM, where the old one ran 5.  tz_rn now
+takes the narrowest single column block up to 56 limbs: RN 1 (8 limbs, c60)
+and RN 2 (16, c100) are new instantiations (64 registers, 4 blocks per SM,
+15 KB of shared memory); 155-300 digits keep RN 3 / 4 as before.  Stage 2
+(param 3, marginal / at 2C), base (e4b5c96) -> S4-3 -> S4-6: c60 3e6
+2.03 / 2.06 -> 2.13 / 2.15 -> 2.00 / 2.03; c60 11e6 6.41 / 6.48 -> 6.63 /
+6.69 -> 6.30 / 6.37; c100 11e6 10.68 / 10.77 -> 10.73 / 10.87 -> 10.56 /
+10.65; c60 11e6 -dickson 3 5.49 / 5.58 -> 5.71 / 5.79 -> 5.38 / 5.46.
+Correctness: rns_test 16 / 18 ALL OK; check_suite, check_products: see S4
+final (all PASS).
+
+### S4 final
+
+Full bench `S4_final` (full kernel-set build of 031b6b2 = S4-1 + S4-3,
+before S4-6; default param 3 and S as every bench; GPU_LOCK per run on the
+shared GPU) against `verify_s3` (gpu_dev/bench/results of the main tree):
+
+```
+old: # label=verify_s3 git=0c164ac quick=0 reps=3 s2reps=3 headline_curves_per_s=4.141623 elapsed_s=1334 noise_med=0.0013 noise_max=0.0088
+new: # label=S4_final git=031b6b2+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=4.165957 elapsed_s=1881 noise_med=0.0020 noise_max=0.0763
+ size      B1 |    s2 old    s2 new      x |   c/s old   c/s new      x
+   60   3e+06 |      2.04      2.12  0.962 |   302.092   293.742  0.972
+   60 1.1e+07 |      6.42      6.61  0.971 |    90.619    88.746  0.979
+   60 4.3e+07 |     19.95     20.45  0.976 |    26.360    25.901  0.983
+   60 1.1e+08 |     47.48     48.85  0.972 |    10.697    10.494  0.981
+   60 2.6e+08 |    101.23    105.00  0.964 |     4.763     4.656  0.978
+  100   3e+06 |      3.40      3.42  0.993 |   157.314   156.487  0.995
+  100 1.1e+07 |     10.81     10.83  0.997 |    46.312    46.180  0.997
+  100 4.3e+07 |     33.57     33.65  0.998 |    13.213    13.178  0.997
+  100 1.1e+08 |     81.78     82.22  0.995 |     5.277     5.256  0.996
+  100 2.6e+08 |    177.57    177.65  1.000 |     2.314     2.309  0.998
+  155   3e+06 |      6.75      6.71  1.006 |    74.291    74.325  1.000
+  155 1.1e+07 |     22.38     22.11  1.012 |    21.340    21.411  1.003
+  155 4.3e+07 |     67.28     66.61  1.010 |     6.139     6.148  1.001
+  155 1.1e+08 |    196.27    192.96  1.017 |     2.268     2.280  1.005
+  155 2.6e+08 |    399.60    395.30  1.011 |     1.023     1.025  1.002
+  200   3e+06 |      9.39      9.29  1.011 |    50.781    50.967  1.004
+  200 1.1e+07 |     31.49     31.22  1.009 |    14.460    14.493  1.002
+  200 4.3e+07 |     95.66     94.92  1.008 |     4.119     4.124  1.001
+  200 1.1e+08 |    282.83    281.22  1.006 |     1.517     1.518  1.001
+  200 2.6e+08 |    609.50    593.01  1.028 |     0.667     0.673  1.009
+  250   3e+06 |     14.56     14.08  1.034 |    31.960    32.405  1.014
+  250 1.1e+07 |     50.36     48.65  1.035 |     8.961     9.086  1.014
+  250 4.3e+07 |    147.03    143.63  1.024 |     2.589     2.607  1.007
+  250 1.1e+08 |    467.93    457.37  1.023 |     0.926     0.934  1.008
+  250 2.6e+08 |    963.83    944.83  1.020 |     0.415     0.417  1.006
+  270   3e+06 |     14.55     14.00  1.039 |    29.580    30.063  1.016
+  270 1.1e+07 |     52.17     50.30  1.037 |     8.154     8.279  1.015
+  270 4.3e+07 |    156.22    151.50  1.031 |     2.317     2.342  1.011
+  270 1.1e+08 |    497.59    488.75  1.018 |     0.832     0.838  1.007
+  270 2.6e+08 |    991.83    973.83  1.018 |     0.376     0.379  1.007
+  300   3e+06 |     16.46     15.76  1.044 |    25.149    25.599  1.018
+  300 1.1e+07 |     58.06     56.02  1.036 |     6.973     7.074  1.014
+  300 4.3e+07 |    171.35    164.89  1.039 |     1.981     2.007  1.013
+  300 1.1e+08 |    522.09    515.17  1.013 |     0.727     0.731  1.005
+  300 2.6e+08 |   1041.50   1026.00  1.015 |     0.327     0.329  1.005
+HEADLINE over 35 common cells: 4.1416 -> 4.1660 curves/s, speedup 1.0059x (+0.59%)
+```
+
+(stage-1 columns 0.990-1.000: unchanged code.)  Stage 2 at default S
+x1.01-1.04 for 155-300 digits; the c60 loss is fixed by S4-6 (not in this
+run; S4-6's own measurements above put c60 1-2 % ahead of the base).
+
+At the target configuration (-param 2 -dickson 3, ms per curve at 2C),
+base -> S4-3 (S4-6 does not change 155-300 digits):
+c200 11e6 22.27 -> 21.95 (-1.4 %), c200 110e6 124.28 -> 122.50 (-1.4 %),
+c300 11e6 38.52 -> 36.69 (-4.8 %), c300 110e6 212.75 -> 204.58 (-3.8 %);
+default S: 30.97 -> 30.92, 278.53 -> 277.22, 57.44 -> 55.38 (-3.6 %),
+519.21 -> 509.71 (-1.8 %).
+
+Correctness: full kernel-set build check_suite PASS (residues, planted,
+test.gpuecm incl. 24571 bits) at 031b6b2 and again with S4-6; S4-6 on the
+dev build: check_products default S and -dickson 3 PASS (17 cells each).
+
+Remaining ideas (estimates, stage 2 at -dickson 3):
+* tensor-core (u8 mma.sync) matrix products for to_z and from_z: the
+  conversions are 16-23 % of the kernels and their products run at the
+  IMAD.WIDE rate; 16 u8 products per 32 x 32 bit product at ~8e13 MAC/s
+  is ~2.5x on the products: -5..-8 %, a large piece of work.
+* a 2^14 fused convolution (k_conv_fused at 1024 threads, 16 entries per
+  thread; keeping xr in registers needs more than 64): ~-1 %.
+* the reduction's two zn_lin passes as one A - B + C kernel in
+  gpu_polyalg.cu (they cannot go into the CRT): ~-0.5..-1 % at c300.
+* Shoup butterflies with twiddle pairs for all stages (the in-block passes
+  look instruction bound, not pass bound, S4-4): unknown; S3 item 6 found
+  twiddle loads as costly as the products they save.

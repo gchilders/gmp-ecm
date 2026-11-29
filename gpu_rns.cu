@@ -810,7 +810,7 @@ k_to_z_t (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
    coefficient for the whole column block, the conversion in the kernel
    and columns up to NL + 2 (RN 5 at 32 limbs): 1.47 -> 1.00 ms at 997
    bits, 1.42 -> 1.14 ms at 664 bits (2^19 / 2^20 coefficients). */
-#define TZ_MINB(RN) ((RN) <= 5 ? 3 : 2)
+#define TZ_MINB(RN) ((RN) <= 2 ? 4 : (RN) <= 5 ? 3 : 2)
 /* Y != NULL: to_z adds Y (numbers below 2N, item b's coefficient c at Y +
    ((b >> SHIFT) SY + c) NL) and reduces below 2N (gpu_rns.h) */
 template<int RN>
@@ -2335,11 +2335,16 @@ gpu_rns_from_z (gpu_rns *R, uint32_t *res, size_t rowlen, const uint32_t *a,
   from_z (R, res, rowlen, a, sa, C, B, ~(size_t) 0);
 }
 
-/* RN for k_to_z_mm's N4 columns: the fewest column slots
-   ceil (N4 / 8 RN) 8 RN, the larger RN on a tie */
+/* RN for k_to_z_mm's N4 columns: one column block if it can (each block
+   reloads the residues), the narrowest that holds them (RN 1 or 2 for up
+   to 8 or 16 limbs: at RN 3 two thirds of a 200-bit number's products
+   were zero columns, 3 % of stage 2 at c60); above 56 limbs the fewest
+   column slots ceil (N4 / 8 RN) 8 RN, the larger RN on a tie */
 static int
 tz_rn (int n4)
 {
+  if (n4 <= 56)
+    return (n4 + 7) / 8;
   int best = 7;
   for (int rn = 6; rn >= 3; rn--)
     if ((n4 + 8 * rn - 1) / (8 * rn) * rn
@@ -2388,7 +2393,8 @@ to_z_mm (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res,
     break
   switch (rn)
     {
-    TO_Z_MM (3); TO_Z_MM (4); TO_Z_MM (5); TO_Z_MM (6); TO_Z_MM (7);
+    TO_Z_MM (1); TO_Z_MM (2); TO_Z_MM (3); TO_Z_MM (4); TO_Z_MM (5);
+    TO_Z_MM (6); TO_Z_MM (7);
     }
 #undef TO_Z_MM
   return true;
