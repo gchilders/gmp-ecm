@@ -65,3 +65,7 @@ missing
 powerpc64/Makefile
 stamp-h1
 stamp-h2
+
+# GPU dev: benchmark scratch, kernel-set build modes
+gpu_dev/bench/work/
+gpu_kset_*.kmode

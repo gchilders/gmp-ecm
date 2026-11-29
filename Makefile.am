@@ -136,8 +136,40 @@ DIST_SUBDIRS = x86_64 powerpc64 aprtcle
 DISTCLEANFILES = config.m4 LCG.log Lchain_codes.dat
 
 if WANT_GPU
+# Developer option, for fast iteration on the GPU kernels; never set by
+# default, and a default build is unaffected by it.  The kernel sets
+# gpu_kset_NN.cu take most of the build time.  "make GPU_KSETS='NN NN ...'"
+# compiles only the listed sets, the others as empty stubs (their shapes
+# are then never offered by the planner; inputs needing only them fail or
+# use another shape).  "make GPU_KSETS=dev" keeps the sets used by
+# 200-1000 bit inputs (solo L 1..28, distributed/wide L 1..16): 00-05 and
+# 14-19.  Each set records how it was built in gpu_kset_NN.kmode, so going
+# back to a plain "make" rebuilds exactly the stubbed sets.
+GPU_KSETS =
+GPU_KSETS_DEV = 00 01 02 03 04 05 14 15 16 17 18 19
+GPU_KSET_MODES = gpu_kset_00.kmode gpu_kset_01.kmode gpu_kset_02.kmode \
+  gpu_kset_03.kmode gpu_kset_04.kmode gpu_kset_05.kmode gpu_kset_06.kmode \
+  gpu_kset_07.kmode gpu_kset_08.kmode gpu_kset_09.kmode gpu_kset_10.kmode \
+  gpu_kset_11.kmode gpu_kset_12.kmode gpu_kset_13.kmode gpu_kset_14.kmode \
+  gpu_kset_15.kmode gpu_kset_16.kmode gpu_kset_17.kmode gpu_kset_18.kmode \
+  gpu_kset_19.kmode
+CLEANFILES += $(GPU_KSET_MODES)
+
+$(GPU_KSET_MODES): gpu_kset_modes_force
+		@n=`echo $@ | sed 's/^gpu_kset_\(..\)\.kmode$$/\1/'`; m=full; \
+		l="$(GPU_KSETS)"; test "$$l" = dev && l="$(GPU_KSETS_DEV)"; \
+		if test -n "$$l"; then \
+		  case " $$l " in *" $$n "*) ;; *) m=stub;; esac; \
+		fi; \
+		if test "`cat $@ 2>/dev/null`" != "$$m"; then echo $$m > $@; fi
+gpu_kset_modes_force:
+.PHONY: gpu_kset_modes_force
+
 .cu.lo:
-		$(LIBTOOL) --tag=CC --mode=compile $(NVCC) --compile $(NVCCFLAGS) --compiler-options -fPIC $(CPPFLAGS) -o $@ $< -static
+		@stub=; if test -f $*.kmode && test "`cat $*.kmode`" = stub; then \
+		  echo "GPU_KSETS: $* built as a stub"; stub=-DGPU_KSET_STUB; fi; \
+		echo "$(LIBTOOL) --tag=CC --mode=compile $(NVCC) --compile $(NVCCFLAGS) $$stub --compiler-options -fPIC $(CPPFLAGS) -o $@ $< -static"; \
+		$(LIBTOOL) --tag=CC --mode=compile $(NVCC) --compile $(NVCCFLAGS) $$stub --compiler-options -fPIC $(CPPFLAGS) -o $@ $< -static
 
 cudacommon.lo: cudacommon.h ecm-gpu.h ecm-ecm.h
 gpu_stage1.lo: gpu_stage1.h gpu_kernels.h gpu_ntt.h gpu_common.cuh cudacommon.h ecm.h ecm-gpu.h
@@ -148,26 +180,26 @@ gpu_rns.lo: gpu_rns.h cudacommon.h
 gpu_polyalg.lo: gpu_polyalg.h gpu_rns.h cudacommon.h
 gpu_roots.lo: gpu_roots.h gpu_mont.cuh gpu_nmul.cuh gpu_common.cuh cudacommon.h
 gpu_s2poly.lo: gpu_s2poly.h gpu_rns.h gpu_polyalg.h gpu_roots.h gpu_common.cuh cudacommon.h ecm.h ecm-gpu.h
-gpu_kset_00.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_01.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_02.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_03.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_04.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_05.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_06.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_07.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_08.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_09.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_10.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_11.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_12.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_13.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_14.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_15.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_16.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_17.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_18.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
-gpu_kset_19.lo: gpu_kset.cuh gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_00.lo: gpu_kset.cuh gpu_kset_00.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_01.lo: gpu_kset.cuh gpu_kset_01.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_02.lo: gpu_kset.cuh gpu_kset_02.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_03.lo: gpu_kset.cuh gpu_kset_03.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_04.lo: gpu_kset.cuh gpu_kset_04.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_05.lo: gpu_kset.cuh gpu_kset_05.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_06.lo: gpu_kset.cuh gpu_kset_06.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_07.lo: gpu_kset.cuh gpu_kset_07.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_08.lo: gpu_kset.cuh gpu_kset_08.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_09.lo: gpu_kset.cuh gpu_kset_09.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_10.lo: gpu_kset.cuh gpu_kset_10.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_11.lo: gpu_kset.cuh gpu_kset_11.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_12.lo: gpu_kset.cuh gpu_kset_12.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_13.lo: gpu_kset.cuh gpu_kset_13.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_14.lo: gpu_kset.cuh gpu_kset_14.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_15.lo: gpu_kset.cuh gpu_kset_15.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_16.lo: gpu_kset.cuh gpu_kset_16.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_17.lo: gpu_kset.cuh gpu_kset_17.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_18.lo: gpu_kset.cuh gpu_kset_18.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_19.lo: gpu_kset.cuh gpu_kset_19.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
 endif
 
 ecm-params:	bench_mulredc$(EXEEXT) tune$(EXEEXT)

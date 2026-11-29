@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""GPU-ECM performance benchmark (driver for gpu_dev/bench_suite.sh).
+
+Estimates the time per curve of a real "ecm -gpu B1" run (default B2) for
+each (input size, B1) cell from short measurements:
+
+  stage 1: one run per size at a small B1 (B1s), stage 1 only (B2 = 0).
+           Stage-1 GPU time is linear in the number of bits of the
+           exponent s(B1) (checked: see PERF_LOG.md), so
+             s1(B1) = [gpu_ms_per_bit * bits(B1)       (kernel)
+                       + (wall - gpu)(B1s)              (startup, autotune,
+                                                         transfers, ...)
+                       + prep(B1)] / curves             (computing s(B1))
+           with curves the default (autotuned) batch size.  bits(B1) and
+           prep(B1) come from one run per B1 level, killed as soon as it
+           has printed "Computing batch product".
+  stage 2: a stage-1 save file at B1 = 1e4 with its B1 field rewritten to
+           the cell's B1 (rebase_save.py), resumed with "-resume f B1":
+           stage 1 is skipped and stage 2 runs with exactly the default B2,
+           dF, k of a real run.  Stage 2 handles the curves in sub-batches
+           of B = min(2^18/dF, memory fit), so it is timed for C and 2C
+           curves (C = two sub-batches) and
+             s2(B1) = slope + fixed / curves,
+             slope = (T(2C) - T(C)) / C,  fixed = T(C) - C * slope
+           (T = the "ms of GPU time" printed for Step 2, which is the
+           elapsed time of the whole stage-2 loop, host work included).
+Each measurement is the median of REPS runs.
+
+Usage: bench.py LABEL  (environment: ECM, QUICK, SIZES, LEVELS, REPS,
+                        S2REPS, OUT)
+"""
+import json, math, os, re, statistics, subprocess, sys, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
+ECM = os.environ.get("ECM", os.path.join(ROOT, "ecm"))
+WORK = os.path.join(HERE, "work")
+OUT = os.environ.get("OUT", os.path.join(HERE, "results"))
+QUICK = os.environ.get("QUICK", "0") not in ("", "0")
+
+SIZE_W = {60: 0.03, 100: 0.07, 155: 0.15, 200: 0.20, 250: 0.20, 270: 0.15,
+          300: 0.20}
+LEVEL_W = {3e6: 0.1, 11e6: 0.25, 43e6: 0.3, 110e6: 0.25, 260e6: 0.1}
+SIGMA = "3:1000"
+
+SIZES = [int(x) for x in os.environ.get(
+    "SIZES", "155 200 300" if QUICK else "60 100 155 200 250 270 300").split()]
+LEVELS = [float(x) for x in os.environ.get(
+    "LEVELS", "3e6 11e6 43e6 110e6 260e6").split()]
+REPS = int(os.environ.get("REPS", "3"))
+S2REPS = int(os.environ.get("S2REPS", "1" if QUICK else str(REPS)))
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def inp(d):
+    return os.path.join(HERE, "c%d" % d)
+
+
+def run(args, stdin_path=None, timeout=3600):
+    t0 = time.monotonic()
+    fi = open(stdin_path) if stdin_path else subprocess.DEVNULL
+    try:
+        p = subprocess.run([ECM] + args, stdin=fi, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, text=True,
+                           timeout=timeout)
+    finally:
+        if stdin_path:
+            fi.close()
+    wall = time.monotonic() - t0
+    if p.returncode not in (0, 8, 2, 6, 10, 14):
+        # ecm's exit codes encode "factor found" etc.; anything else is odd
+        log("warning: %s exited with %d" % (args, p.returncode))
+    return p.stdout, wall
+
+
+def b1_str(b1):
+    return "%d" % b1
+
+
+def s1_small_b1(d):
+    return 100000 if d <= 155 else 50000
+
+
+def stats(xs):
+    m = statistics.median(xs)
+    spread = (max(xs) - min(xs)) / m if m > 0 and len(xs) > 1 else 0.0
+    return m, spread
+
+
+# ---------------------------------------------------------------- prep
+def measure_prep(b1):
+    """bits of s(B1) and the time to compute it (from a GPU run killed
+    right after it prints the line)."""
+    cmd = ["stdbuf", "-oL", ECM, "-gpu", "-v", "-sigma", SIGMA,
+           b1_str(b1), "0"]
+    with open(inp(60)) as fi:
+        p = subprocess.Popen(cmd, stdin=fi, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        bits = ms = None
+        for line in p.stdout:
+            m = re.search(r"Computing batch product \(of (\d+) bits\).*took "
+                          r"(\d+)ms", line)
+            if m:
+                bits, ms = int(m.group(1)), int(m.group(2))
+                break
+        p.kill()
+        p.wait()
+    if bits is None:
+        raise RuntimeError("no batch product line for B1=%g" % b1)
+    return bits, ms
+
+
+# ---------------------------------------------------------------- stage 1
+RE_S1 = re.compile(r"Computing (\d+) Step 1 took (\d+)ms of CPU time / "
+                   r"(\d+)ms of GPU time")
+RE_BITS = re.compile(r"Computing batch product \(of (\d+) bits\)")
+RE_SHAPE = re.compile(r"GPU: (\d+)-bit arithmetic \((TPI=\d+, L=\d+)\)|"
+                      r"GPU: NTT multiplication, transform length (2\^\d+)")
+
+
+def measure_s1(d):
+    b1 = s1_small_b1(d)
+    gpu, wall, cpu = [], [], []
+    curves = bits = shape = None
+    for _ in range(REPS):
+        out, w = run(["-gpu", "-v", "-sigma", SIGMA, b1_str(b1), "0"], inp(d))
+        m = RE_S1.search(out)
+        if not m:
+            raise RuntimeError("no Step 1 line for c%d:\n%s" % (d, out[-2000:]))
+        curves = int(m.group(1))
+        cpu.append(int(m.group(2)))
+        gpu.append(int(m.group(3)))
+        wall.append(w * 1000)
+        bits = int(RE_BITS.search(out).group(1))
+        ms = RE_SHAPE.search(out)
+        if ms:
+            shape = ms.group(2) or ("NTT " + ms.group(3))
+    g, gs = stats(gpu)
+    wl, ws = stats(wall)
+    over = statistics.median([w - x for w, x in zip(wall, gpu)])
+    return dict(size=d, b1s=b1, bits_small=bits, curves=curves, shape=shape,
+                gpu_ms=g, gpu_spread=gs, wall_ms=wl, wall_spread=ws,
+                host_ms=over, cpu_ms=statistics.median(cpu),
+                ms_per_bit=g / bits, runs_gpu=gpu, runs_wall=wall)
+
+
+# ---------------------------------------------------------------- stage 2
+RE_S2 = re.compile(r"Computing (\d+) Step 2 took (\d+)ms of CPU time / "
+                   r"(\d+)ms of GPU time")
+RE_DF = re.compile(r"polynomial continuation, dF=(\d+), k=(\d+), (\d+) NTT "
+                   r"primes, (\d+) curves at a time")
+RE_B2 = re.compile(r"Using B1=\S+, B2=(\d+)")
+RE_PEAK = re.compile(r"Peak memory usage: (\d+)MB")
+C_DEFAULT = {3e6: 32, 11e6: 16, 43e6: 8, 110e6: 4, 260e6: 2}
+
+
+def s1_save(d):
+    """a stage-1 save file for c<d> at B1 = 1e4 (all the curves of one
+    default batch); made once and kept in work/"""
+    f = os.path.join(WORK, "c%d.b1e4.save" % d)
+    if not os.path.exists(f) or os.path.getsize(f) == 0:
+        tmp = f + ".tmp"
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        run(["-gpu", "-sigma", SIGMA, "-save", tmp, "10000", "0"], inp(d))
+        os.rename(tmp, f)
+    return f
+
+
+def s2_file(d, b1, c):
+    src = s1_save(d)
+    f = os.path.join(WORK, "c%d.%s.%d.save" % (d, b1_str(b1), c))
+    if not os.path.exists(f):
+        with open(src) as fi:
+            lines = [next(fi) for _ in range(c)]
+        sys.path.insert(0, HERE)
+        import rebase_save
+        with open(f, "w") as fo:
+            for line in lines:
+                fo.write(rebase_save.rebase(line, int(b1)))
+    return f
+
+
+def s2_run(d, b1, c):
+    out, w = run(["-gpu", "-v", "-resume", s2_file(d, b1, c), b1_str(b1)])
+    m = RE_S2.search(out)
+    info = {}
+    md = RE_DF.search(out)
+    if md:
+        info = dict(dF=int(md.group(1)), k=int(md.group(2)),
+                    primes=int(md.group(3)), sub=int(md.group(4)))
+    mb = RE_B2.search(out)
+    if mb:
+        info["B2"] = mb.group(1)
+    mp = RE_PEAK.search(out)
+    if mp:
+        info["peak_mb"] = int(mp.group(1))
+    info["path"] = ("poly" if md else
+                    "bsgs" if "baby-step" in out else
+                    "cpu" if "Step 2 on CPU" in out else "?")
+    if "lowered" in out:
+        info["note"] = "dF lowered to fit"
+    if not m:
+        raise RuntimeError("no Step 2 line for c%d B1=%g:\n%s"
+                           % (d, b1, out[-2000:]))
+    return int(m.group(3)), int(m.group(2)), w * 1000, info
+
+
+def measure_s2(d, b1, batch_curves):
+    c = C_DEFAULT.get(b1, 4)
+    t1, cpu1, w1, info = [], [], [], {}
+    for i in range(S2REPS):
+        g, cp, w, info = s2_run(d, b1, c)
+        if i == 0 and info.get("dF"):
+            nat = max(1, (1 << 18) // info["dF"])
+            if c < 2 * nat:   # dF lowered: make C two natural sub-batches
+                c = 2 * nat
+                g, cp, w, info = s2_run(d, b1, c)
+        t1.append(g); cpu1.append(cp); w1.append(w)
+    t2, cpu2, w2 = [], [], []
+    for _ in range(S2REPS):
+        g, cp, w, info2 = s2_run(d, b1, 2 * c)
+        t2.append(g); cpu2.append(cp); w2.append(w)
+    m1, sp1 = stats(t1)
+    m2, sp2 = stats(t2)
+    slope = (m2 - m1) / c
+    fixed = m1 - c * slope
+    per_curve = slope + max(fixed, 0) / batch_curves
+    return dict(size=d, b1=b1, C=c, T1=m1, T2=m2, spread1=sp1, spread2=sp2,
+                slope_ms=slope, fixed_ms=fixed, ms_per_curve=per_curve,
+                cpu_ms_per_curve=(statistics.median(cpu2)
+                                  - statistics.median(cpu1)) / c,
+                wall_minus_gpu_ms=statistics.median(
+                    [w - g for w, g in zip(w2, t2)]),
+                runs1=t1, runs2=t2, **info)
+
+
+# ---------------------------------------------------------------- main
+def headline(cells):
+    num = den = 0.0
+    for c in cells:
+        w = SIZE_W.get(c["size"], 0) * LEVEL_W.get(c["b1"], 0)
+        num += w * math.log(c["curves_per_s"])
+        den += w
+    return math.exp(num / den) if den > 0 else float("nan")
+
+
+def main():
+    label = sys.argv[1] if len(sys.argv) > 1 else "run"
+    os.makedirs(WORK, exist_ok=True)
+    os.makedirs(OUT, exist_ok=True)
+    t_start = time.monotonic()
+    git = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"],
+                         stdout=subprocess.PIPE, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain",
+                            "--untracked-files=no"],
+                           stdout=subprocess.PIPE, text=True).stdout.strip()
+
+    prep = {}
+    for b1 in LEVELS:
+        prep[b1] = measure_prep(b1)
+        log("prep B1=%g: %d bits, %d ms" % (b1, *prep[b1]))
+
+    s1 = {}
+    for d in SIZES:
+        s1[d] = measure_s1(d)
+        r = s1[d]
+        log("s1 c%d: %s, %d curves, %.3f us/bit/batch (spread %.1f%%), "
+            "host %.0f ms" % (d, r["shape"], r["curves"], r["ms_per_bit"] * 1e3,
+                              100 * r["gpu_spread"], r["host_ms"]))
+
+    s2, cells = {}, []
+    for d in SIZES:
+        for b1 in LEVELS:
+            r = measure_s2(d, b1, s1[d]["curves"])
+            s2[(d, b1)] = r
+            bits, prep_ms = prep[b1]
+            a = s1[d]
+            s1_batch = a["ms_per_bit"] * bits + a["host_ms"] + prep_ms
+            s1c = s1_batch / a["curves"]
+            s2c = r["ms_per_curve"]
+            tot = s1c + s2c
+            cell = dict(size=d, b1=b1, B2=r.get("B2", "?"),
+                        curves=a["curves"], shape=a["shape"],
+                        s1_ms=s1c, s2_ms=s2c, total_ms=tot,
+                        curves_per_s=1000.0 / tot, s1_share=s1c / tot,
+                        s2_share=s2c / tot, dF=r.get("dF"), k=r.get("k"),
+                        sub=r.get("sub"), peak_mb=r.get("peak_mb"),
+                        s2_path=r["path"], s2_note=r.get("note", ""),
+                        s1_kernel_ms=a["ms_per_bit"] * bits / a["curves"],
+                        s1_host_ms=(a["host_ms"] + prep_ms) / a["curves"])
+            cells.append(cell)
+            log("cell c%d B1=%g: s1 %.2f ms s2 %.2f ms (%s dF=%s sub=%s, "
+                "spread %.1f/%.1f%%) -> %.3f curves/s"
+                % (d, b1, s1c, s2c, r["path"], r.get("dF"), r.get("sub"),
+                   100 * r["spread1"], 100 * r["spread2"],
+                   cell["curves_per_s"]))
+
+    h = headline(cells)
+    elapsed = time.monotonic() - t_start
+    spreads = ([s1[d]["gpu_spread"] for d in SIZES]
+               + [x for r in s2.values() for x in (r["spread1"], r["spread2"])])
+    noise_max = max(spreads) if spreads else 0
+    noise_med = statistics.median(spreads) if spreads else 0
+
+    tsv = os.path.join(OUT, label + ".tsv")
+    cols = ["size", "b1", "B2", "curves", "shape", "s1_ms", "s2_ms",
+            "total_ms", "curves_per_s", "s1_share", "s2_share",
+            "s1_kernel_ms", "s1_host_ms", "s2_path", "dF", "k", "sub",
+            "peak_mb", "s2_note"]
+    with open(tsv, "w") as f:
+        f.write("# label=%s git=%s%s quick=%d reps=%d s2reps=%d "
+                "headline_curves_per_s=%.6f elapsed_s=%.0f noise_med=%.4f "
+                "noise_max=%.4f\n" % (label, git, "+dirty" if dirty else "",
+                                      QUICK, REPS, S2REPS, h, elapsed,
+                                      noise_med, noise_max))
+        f.write("\t".join(cols) + "\n")
+        for c in cells:
+            row = []
+            for k in cols:
+                v = c.get(k)
+                if isinstance(v, float):
+                    v = ("%g" % v) if k == "b1" else ("%.6g" % v)
+                row.append("" if v is None else str(v))
+            f.write("\t".join(row) + "\n")
+    raw = dict(label=label, git=git, dirty=bool(dirty), quick=QUICK,
+               reps=REPS, s2reps=S2REPS, headline=h, elapsed_s=elapsed,
+               prep={b1_str(k): v for k, v in prep.items()},
+               s1={str(k): v for k, v in s1.items()},
+               s2={"%d/%s" % (k[0], b1_str(k[1])): v for k, v in s2.items()})
+    with open(os.path.join(OUT, label + ".json"), "w") as f:
+        json.dump(raw, f, indent=1)
+
+    # human table
+    print("label %s  (git %s%s, %s, %.0f s)" % (label, git,
+          "+dirty" if dirty else "", "QUICK" if QUICK else "full", elapsed))
+    print("%5s %7s %15s %9s %9s %9s %9s %5s %8s" % (
+        "size", "B1", "B2", "s1 ms", "s2 ms", "total ms", "curves/s",
+        "s2 %", "s2 dF"))
+    for c in cells:
+        print("%5d %7s %15s %9.2f %9.2f %9.2f %9.3f %5.0f %8s" % (
+            c["size"], "%g" % c["b1"], c["B2"], c["s1_ms"], c["s2_ms"],
+            c["total_ms"], c["curves_per_s"], 100 * c["s2_share"],
+            "%s/%s" % (c["dF"], c["sub"])))
+    print("HEADLINE weighted geometric mean curves/s: %.4f%s" % (
+        h, "  (QUICK: weights renormalised over 155/200/300; not comparable "
+           "with full runs)" if QUICK or set(SIZES) != set(SIZE_W) else ""))
+    print("noise (max-min)/median per measurement: median %.2f%%, max %.2f%%"
+          % (100 * noise_med, 100 * noise_max))
+    print("results: %s (+ .json)" % tsv)
+
+
+if __name__ == "__main__":
+    main()

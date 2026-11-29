@@ -590,7 +590,9 @@ AS_IF([test "x$enable_gpu" = "xyes" ],
     dnl CGBN is no longer used; the option is accepted for compatibility.
     AS_IF([test -n "$cgbn_include"],
       [AC_MSG_NOTICE([--with-cgbn-include is ignored: CGBN is no longer needed])])
-    NVCCFLAGS="$GMPLIB $NVCCFLAGS"
+    dnl (no $GMPLIB here: the .cu files are only compiled by nvcc, never
+    dnl linked, and with --with-gmp GMPLIB is a path to libgmp.a, which
+    dnl nvcc --compile rejects as a second input file)
 
     LIBS="$LIBS_BACKUP"
     LDFLAGS="$LDFLAGS_BACKUP"

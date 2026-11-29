@@ -24,6 +24,17 @@
      GPU_KSET_DIST_LO, GPU_KSET_DIST_HI   distributed L range              */
 
 #include "gpu_kernels.h"
+
+#define GPU_KSET_NAME2(n) gpu_kset_ ## n
+#define GPU_KSET_NAME(n) GPU_KSET_NAME2 (n)
+
+#ifdef GPU_KSET_STUB
+/* Developer builds only ("make GPU_KSETS=...", see Makefile.am): this set
+   is left out, so its table entries stay NULL and the planner never offers
+   its shapes.  Never defined by a default build. */
+void GPU_KSET_NAME (GPU_KSET) (gpu_kernel_table *) {}
+#else
+
 #include "gpu_stage1_kernel.cuh"
 #include "gpu_stage2_kernel.cuh"
 
@@ -69,9 +80,6 @@ struct gpu_kset_fill_wide<L, HI, true> {
   static void run (gpu_kernel_set *) {}
 };
 
-#define GPU_KSET_NAME2(n) gpu_kset_ ## n
-#define GPU_KSET_NAME(n) GPU_KSET_NAME2 (n)
-
 void GPU_KSET_NAME (GPU_KSET) (gpu_kernel_table *t)
 {
 #if GPU_KSET_SOLO_LO <= GPU_KSET_SOLO_HI
@@ -82,3 +90,5 @@ void GPU_KSET_NAME (GPU_KSET) (gpu_kernel_table *t)
   gpu_kset_fill_wide<GPU_KSET_DIST_LO, GPU_KSET_DIST_HI>::run (t->wide);
 #endif
 }
+
+#endif /* GPU_KSET_STUB */
