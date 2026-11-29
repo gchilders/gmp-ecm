@@ -1077,3 +1077,102 @@ headline +0.18 %.
 Correctness: polyalg_test ALL OK (incl. the new prodvals test);
 check_suite residues/planted PASS; test.gpuecm without the 24571-bit
 case ok; check_products PASS (17 cells default S, 7 cells -dickson 3).
+
+### S3-4. Driver overheads and the batch / tree-cache split (investigated, no change)
+
+Overheads (nsys, c200 11e6 d3, 74 curves = 2 sub-batches, after S3-1):
+GPU idle time inside the stage-2 window 76 ms of 2212 ms, of which about
+55 ms once per process (roots shape and Z/N shape timing, the RNS negmap
+tables built on the host at the first evaluation: 10.5 + 5.4 + 2.5 + 1.3
++ 0.7 ms for the lengths 2^15 .. 2^11, sort and powmod per entry, in
+gpu_rns.cu) and about 10 ms per sub-batch (host round trips: root
+inversions, values copy and gcd).  The harness's fixed cost per call is
+30-100 ms; per sub-batch the idle time is under 1 % of its 1.05-1.5 s.
+Not worth restructuring (overlapping the host gcd with the next batch
+would win < 1 %); the negmap build could move to the GPU or be done
+once per length for all N on the RNS track.
+
+Batch against tree cache (GMPECM_S2POLY_BATCH = B, 2B curves, S3-3 code;
+ms per curve, tree levels kept):
+
+| cell | B: ms (kept) |
+|---|---|
+| c300 110e6 default S | 6: 551 (3), 5: 536 (6), 4: 570 (11), 3: 598 (11) |
+| c200 110e6 default S | 9: 320 (3), 8: 326 (5), 7: 335 (8), 6: 339 (10) |
+| c300 110e6 d3 | 6: 264 (3), 5: 260 (7), 4: 263 (11) |
+| c200 110e6 d3 | 9: 164 (3), 8: 163 (6), 7: 164 (8) |
+| c200 11e6 d3 | 40: 27.96 (2), 36: 27.85 (4), 32: 27.78 (6), 28: 27.82 (8) |
+| c300 11e6 d3 | 27: 45.26 (2), 24: 44.81 (4), 21: 44.76 (6) |
+
+The optimum moves both ways (c300 110e6 wants one curve less, c200 110e6
+at default S the largest batch); the differences are 0.5-3 %, and a
+1/B fill model plus a constant per uncached level does not fit these
+points.  No policy change.  An idea that would reduce the trade-off: a
+cached level's Z/N tree level (tree[t]) is dead after the build (the
+evaluation reads kx/ky instead), so its memory (NL n words per curve,
+about a fifth of the level's 2 P n words of transforms) could go to the
+cache if the build used scratch for those levels: about 1 % at 110e6.
+
+### S3 final: Z/N levels and polynomial algorithm layer (S3-1 .. S3-3)
+
+Bench S3_final (git 1c50b29, full) against S2_final (stage 1 is the same
+code, its 0.7-1.6 % are this run's clock state):
+
+```
+old: # label=S2_final git=260f0b6 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
+new: # label=S3_final git=1c50b29 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.908421 elapsed_s=1473 noise_med=0.0016 noise_max=0.0145
+ size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
+   60   3e+06 |      1.28      1.30  0.984 |      2.96      2.57  1.151 |   235.896   258.317  1.095
+   60 1.1e+07 |      4.65      4.73  0.984 |      8.87      7.92  1.119 |    73.962    79.048  1.069
+   60 4.3e+07 |     18.15     18.44  0.984 |     27.87     25.07  1.111 |    21.732    22.982  1.058
+   60 1.1e+08 |     46.42     47.16  0.984 |     62.22     57.33  1.085 |     9.205     9.570  1.040
+   60 2.6e+08 |    109.71    111.47  0.984 |    129.81    120.10  1.081 |     4.175     4.319  1.034
+  100   3e+06 |      2.98      3.00  0.991 |      4.80      4.17  1.152 |   128.538   139.361  1.084
+  100 1.1e+07 |     10.85     10.97  0.990 |     14.48     12.99  1.115 |    39.476    41.746  1.058
+  100 4.3e+07 |     42.37     42.82  0.989 |     45.81     41.08  1.115 |    11.341    11.919  1.051
+  100 1.1e+08 |    108.38    109.53  0.989 |    104.33     96.10  1.086 |     4.701     4.863  1.034
+  100 2.6e+08 |    256.15    258.89  0.989 |    221.51    204.94  1.081 |     2.094     2.156  1.030
+  155   3e+06 |      6.75      6.83  0.988 |      8.79      7.95  1.105 |    64.373    67.657  1.051
+  155 1.1e+07 |     24.63     24.92  0.988 |     27.64     25.51  1.083 |    19.133    19.826  1.036
+  155 4.3e+07 |     96.16     97.32  0.988 |     86.46     79.18  1.092 |     5.476     5.666  1.035
+  155 1.1e+08 |    245.97    248.95  0.988 |    221.31    218.65  1.012 |     2.140     2.139  0.999
+  155 2.6e+08 |    581.37    588.39  0.988 |    476.62    444.72  1.072 |     0.945     0.968  1.024
+  200   3e+06 |     10.37     10.45  0.993 |     11.97     11.14  1.075 |    44.765    46.330  1.035
+  200 1.1e+07 |     37.91     38.19  0.993 |     39.28     36.48  1.077 |    12.954    13.392  1.034
+  200 4.3e+07 |    148.10    149.19  0.993 |    121.00    112.53  1.075 |     3.716     3.821  1.028
+  200 1.1e+08 |    378.85    381.65  0.993 |    335.51    315.73  1.063 |     1.400     1.434  1.024
+  200 2.6e+08 |    895.44    902.02  0.993 |    703.51    673.02  1.045 |     0.625     0.635  1.015
+  250   3e+06 |     16.87     16.95  0.995 |     16.17     16.22  0.997 |    30.267    30.149  0.996
+  250 1.1e+07 |     61.75     62.03  0.995 |     55.90     54.07  1.034 |     8.500     8.614  1.013
+  250 4.3e+07 |    241.24    242.34  0.995 |    172.61    162.17  1.064 |     2.416     2.472  1.023
+  250 1.1e+08 |    617.13    619.93  0.995 |    531.85    499.51  1.065 |     0.870     0.893  1.026
+  250 2.6e+08 |   1458.61   1465.20  0.996 |   1056.85   1012.52  1.044 |     0.398     0.404  1.015
+  270   3e+06 |     19.39     19.55  0.991 |     17.53     16.31  1.075 |    27.088    27.885  1.029
+  270 1.1e+07 |     70.96     71.57  0.991 |     59.77     56.69  1.054 |     7.649     7.796  1.019
+  270 4.3e+07 |    277.25    279.66  0.991 |    180.35    172.50  1.045 |     2.185     2.212  1.012
+  270 1.1e+08 |    709.26    715.42  0.991 |    540.35    531.50  1.017 |     0.800     0.802  1.002
+  270 2.6e+08 |   1676.36   1690.90  0.991 |   1083.51   1051.18  1.031 |     0.362     0.365  1.006
+  300   3e+06 |     23.48     23.64  0.993 |     19.62     18.41  1.066 |    23.201    23.777  1.025
+  300 1.1e+07 |     85.98     86.58  0.993 |     64.82     62.06  1.044 |     6.632     6.728  1.014
+  300 4.3e+07 |    335.98    338.31  0.993 |    197.42    187.58  1.052 |     1.875     1.902  1.014
+  300 1.1e+08 |    859.51    865.49  0.993 |    564.11    559.68  1.008 |     0.702     0.702  0.999
+  300 2.6e+08 |   2031.49   2045.59  0.993 |   1195.27   1111.85  1.075 |     0.310     0.317  1.022
+HEADLINE over 35 common cells: 3.8219 -> 3.9084 curves/s, speedup 1.0226x (+2.26%)
+```
+
+Stage 2 x1.01-1.15 at default S (only c250 3e6 0.997); the 110e6 cells of
+c155/c270/c300 gain least (the sub-batch / tree-cache split, S3-4).  At
+-dickson 3 (S3-1's harness, S2_final code -> S3-3), stage 2 per curve:
+c200 11e6 30.12 -> 27.41 (-9.0 %), c200 110e6 173.78 -> 159.82 (-8.0 %),
+c300 11e6 47.65 -> 44.67 (-6.3 %), c300 110e6 275.42 -> 258.73 (-6.1 %).
+
+Remaining ideas (estimates for stage 2 at -dickson 3):
+* reuse the Z/N storage of cached tree levels for the cache (S3-4): ~1 %
+  at 110e6;
+* G - F and the evaluation's additions inside the RNS conversions (RNS
+  track): ~1 %;
+* lazy kernels for the distributed (TPI >= 2) Z/N shapes, used above 32
+  limbs (1000-1500 bits): the same 2-3x on those levels;
+
+Correctness of the final tree: full kernel-set build (plain make) check_suite PASS
+(residues, planted, test.gpuecm incl. its 24571-bit case).
