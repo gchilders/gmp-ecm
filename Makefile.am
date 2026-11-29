@@ -57,7 +57,7 @@ if WANT_GPU
   libecm_la_SOURCES += gpu_stage1.cu
   libecm_la_SOURCES += gpu_stage2.cu gpu_ntt.cu gpu_kernels.cu \
                        gpu_rns.cu gpu_polyalg.cu gpu_roots.cu gpu_s2poly.cu \
-                       gpu_kset_00.cu gpu_kset_01.cu gpu_kset_02.cu gpu_kset_03.cu gpu_kset_04.cu gpu_kset_05.cu gpu_kset_06.cu gpu_kset_07.cu gpu_kset_08.cu gpu_kset_09.cu gpu_kset_10.cu gpu_kset_11.cu gpu_kset_12.cu gpu_kset_13.cu gpu_kset_14.cu gpu_kset_15.cu gpu_kset_16.cu gpu_kset_17.cu gpu_kset_18.cu gpu_kset_19.cu
+                       gpu_kset_00.cu gpu_kset_01.cu gpu_kset_02.cu gpu_kset_03.cu gpu_kset_04.cu gpu_kset_05.cu gpu_kset_06.cu gpu_kset_07.cu gpu_kset_08.cu gpu_kset_09.cu gpu_kset_10.cu gpu_kset_11.cu gpu_kset_12.cu gpu_kset_13.cu gpu_kset_14.cu gpu_kset_15.cu gpu_kset_16.cu gpu_kset_17.cu gpu_kset_18.cu gpu_kset_19.cu gpu_kset_20.cu gpu_kset_21.cu
   libecm_la_LIBADD += $(CUDALIB)
   libecm_la_LDFLAGS += $(CUDALDFLAGS)
   ecm_LDFLAGS = $(CUDARPATH)
@@ -142,17 +142,17 @@ if WANT_GPU
 # compiles only the listed sets, the others as empty stubs (their shapes
 # are then never offered by the planner; inputs needing only them fail or
 # use another shape).  "make GPU_KSETS=dev" keeps the sets used by
-# 200-1000 bit inputs (solo L 1..28, distributed/wide L 1..16): 00-05 and
-# 14-19.  Each set records how it was built in gpu_kset_NN.kmode, so going
+# 200-1000 bit inputs (solo L 1..32, distributed/wide L 1..16): 00-05 and
+# 14-21.  Each set records how it was built in gpu_kset_NN.kmode, so going
 # back to a plain "make" rebuilds exactly the stubbed sets.
 GPU_KSETS =
-GPU_KSETS_DEV = 00 01 02 03 04 05 14 15 16 17 18 19
+GPU_KSETS_DEV = 00 01 02 03 04 05 14 15 16 17 18 19 20 21
 GPU_KSET_MODES = gpu_kset_00.kmode gpu_kset_01.kmode gpu_kset_02.kmode \
   gpu_kset_03.kmode gpu_kset_04.kmode gpu_kset_05.kmode gpu_kset_06.kmode \
   gpu_kset_07.kmode gpu_kset_08.kmode gpu_kset_09.kmode gpu_kset_10.kmode \
   gpu_kset_11.kmode gpu_kset_12.kmode gpu_kset_13.kmode gpu_kset_14.kmode \
   gpu_kset_15.kmode gpu_kset_16.kmode gpu_kset_17.kmode gpu_kset_18.kmode \
-  gpu_kset_19.kmode
+  gpu_kset_19.kmode gpu_kset_20.kmode gpu_kset_21.kmode
 CLEANFILES += $(GPU_KSET_MODES)
 
 $(GPU_KSET_MODES): gpu_kset_modes_force
@@ -200,6 +200,8 @@ gpu_kset_16.lo: gpu_kset.cuh gpu_kset_16.kmode gpu_kernels.h gpu_stage1_kernel.c
 gpu_kset_17.lo: gpu_kset.cuh gpu_kset_17.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
 gpu_kset_18.lo: gpu_kset.cuh gpu_kset_18.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
 gpu_kset_19.lo: gpu_kset.cuh gpu_kset_19.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_20.lo: gpu_kset.cuh gpu_kset_20.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
+gpu_kset_21.lo: gpu_kset.cuh gpu_kset_21.kmode gpu_kernels.h gpu_stage1_kernel.cuh gpu_stage2_kernel.cuh gpu_mont.cuh gpu_common.cuh
 endif
 
 ecm-params:	bench_mulredc$(EXEEXT) tune$(EXEEXT)

@@ -41,6 +41,8 @@ void gpu_kset_16 (gpu_kernel_table *);
 void gpu_kset_17 (gpu_kernel_table *);
 void gpu_kset_18 (gpu_kernel_table *);
 void gpu_kset_19 (gpu_kernel_table *);
+void gpu_kset_20 (gpu_kernel_table *);
+void gpu_kset_21 (gpu_kernel_table *);
 
 const gpu_kernel_set *
 gpu_kernels (uint32_t tpi, uint32_t L)
@@ -70,6 +72,8 @@ gpu_kernels (uint32_t tpi, uint32_t L)
       gpu_kset_17 (&t);
       gpu_kset_18 (&t);
       gpu_kset_19 (&t);
+      gpu_kset_20 (&t);
+      gpu_kset_21 (&t);
       init = 1;
     }
   const gpu_kernel_set *k;

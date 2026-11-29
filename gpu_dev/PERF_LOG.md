@@ -273,3 +273,87 @@ Host-side items (context creation, autotuning, scalar prep, transfers) are
 
 (Each entry: what changed, why, per-cell before/after (compare.py output),
 headline delta, check_suite result.)
+
+### A. Solo stage-1 kernels up to L = 32, N and 2N from constant memory
+
+What: the solo stage-1 kernel takes N and 2N by value in a new kernel
+parameter (`gpu_s1_const`, gpu_common.cuh); kernel parameters live in
+constant bank 0, which IMAD/IADD3 read directly as operands, so the
+modulus costs no registers (all curves share N).  That freed the 2L
+registers needed to compile solo L = 30 and 32 (GPU_SOLO_MAX_L 28 -> 32;
+new kernel sets gpu_kset_20.cu = solo 29..30, gpu_kset_21.cu = solo
+31..32, both in GPU_KSETS=dev; Makefile.am, gpu_kernels.cu).  Solo now
+covers inputs up to 1020 bits (~307 digits); the planner's timing picks
+it (it beats TPI = 2 at 270 and 300 digits, see below).  Stage-2 BSGS
+solo kernels are compiled for L = 30/32 too; they spill (s2_main L = 32:
+2280 B stack) but still time slightly better than the 2x16 shape they
+replace (c300, -gpubsgs B1 2e4 B2 2e6: 0.224 vs 0.240 ms/curve).
+
+Registers (cuobjdump/-Xptxas -v): L = 28 255 -> 254 regs (8 B spill);
+L = 30 255 regs, 164 B spill; L = 32 255 regs, 184 B spill.  The spills
+cost little: L = 32 runs at 94 % of the IMAD model, L = 30 at 87 %.
+
+The constant-memory N is not better for every L.  Back-to-back
+gpu_dev/s1_bench.cu (new: stage-1 kernel throughput + GMP check at one
+shape), ns per curve-bit, const vs global:
+
+| L | 3 | 5 | 7 | 9 | 11 | 13 | 15 | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20 | 24 | 26 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| const | .081 | .197 | .343 | .553 | .817 | 1.167 | 1.627 | .108 | .233 | .400 | .640 | .903 | 1.316 | 1.720 | 2.031 | 2.490 | 3.418 | 4.031 |
+| global | .084 | .182 | .343 | .577 | .885 | 1.237 | 1.683 | .109 | .233 | .401 | .657 | .995 | 1.234 | 1.745 | 1.982 | 2.446 | 3.772 | 4.213 |
+
+so L = 5, 14, 18, 20 keep N in registers (gpu_s1_kc in
+gpu_stage1_kernel.cuh); 28-32 need the constants.
+
+Bench `A_solo32` (full, measured with the constants for every L, i.e.
+before the per-L table; c155 = L 18 then lost 3 % in stage 1, which the
+table gives back: c155 B1 1e5 stage 1 3423 ms baseline, 3532 const,
+3371 ms with the table):
+
+    size      B1 |    s1 old    s1 new      x |   c/s old   c/s new      x
+      60   3e+06 |      1.53      1.55  0.986 |   191.568   191.893  1.002
+      60 1.1e+07 |      5.58      5.67  0.985 |    54.538    54.664  1.002
+      60 4.3e+07 |     21.80     22.12  0.985 |    16.863    16.807  0.997
+      60 1.1e+08 |     55.76     56.59  0.985 |     5.502     5.345  0.972
+      60 2.6e+08 |    131.79    133.75  0.985 |     2.489     2.477  0.995
+     100   3e+06 |      3.92      3.69  1.063 |   105.049   106.967  1.018
+     100 1.1e+07 |     14.32     13.49  1.061 |    29.509    30.250  1.025
+     100 4.3e+07 |     55.92     52.71  1.061 |     8.845     9.094  1.028
+     100 1.1e+08 |    143.06    134.83  1.061 |     2.902     2.987  1.029
+     100 2.6e+08 |    338.12    318.68  1.061 |     1.339     1.377  1.028
+     155   3e+06 |      8.75      9.03  0.969 |    54.975    53.869  0.980
+     155 1.1e+07 |     32.00     33.02  0.969 |    15.194    14.934  0.983
+     155 4.3e+07 |    125.01    128.99  0.969 |     4.456     4.376  0.982
+     155 1.1e+08 |    319.80    329.98  0.969 |     1.507     1.477  0.980
+     155 2.6e+08 |    755.87    779.92  0.969 |     0.680     0.670  0.985
+     200   3e+06 |     13.16     13.04  1.010 |    37.948    37.994  1.001
+     200 1.1e+07 |     48.17     47.70  1.010 |    10.252    10.294  1.004
+     200 4.3e+07 |    188.19    186.37  1.010 |     3.034     3.045  1.004
+     200 1.1e+08 |    481.43    476.76  1.010 |     0.984     0.990  1.006
+     200 2.6e+08 |   1137.88   1126.84  1.010 |     0.444     0.449  1.013
+     250   3e+06 |     21.00     20.88  1.006 |    25.829    25.888  1.002
+     250 1.1e+07 |     76.89     76.44  1.006 |     7.054     7.045  0.999
+     250 4.3e+07 |    300.47    298.72  1.006 |     2.025     2.034  1.004
+     250 1.1e+08 |    768.67    764.19  1.006 |     0.678     0.681  1.005
+     250 2.6e+08 |   1816.77   1806.17  1.006 |     0.304     0.305  1.005
+     270   3e+06 |     30.69     25.60  1.199 |    20.252    22.577  1.115
+     270 1.1e+07 |    112.36     93.78  1.198 |     5.541     6.179  1.115
+     270 4.3e+07 |    439.05    366.50  1.198 |     1.565     1.766  1.129
+     270 1.1e+08 |   1123.20    937.62  1.198 |     0.543     0.605  1.114
+     270 2.6e+08 |   2654.72   2216.07  1.198 |     0.241     0.269  1.116
+     300   3e+06 |     34.12     27.04  1.262 |    18.476    21.287  1.152
+     300 1.1e+07 |    124.95     99.04  1.262 |     5.082     5.842  1.150
+     300 4.3e+07 |    488.28    387.03  1.262 |     1.429     1.668  1.167
+     300 1.1e+08 |   1249.16    990.13  1.262 |     0.502     0.576  1.149
+     300 2.6e+08 |   2952.43   2340.19  1.262 |     0.222     0.256  1.158
+    HEADLINE over 35 common cells: 2.9036 -> 3.0410 curves/s (+4.73 %)
+
+Stage 1 x1.20 at 270 digits (2x15 -> 1x30), x1.26 at 300 (2x16 -> 1x32).
+Note: run-to-run drift of the whole GPU between sessions is up to ~2-3 %
+(c155 stage 1 3423 / 3435 / 3532 ms in different runs of the same kind of
+binary), so single-cell changes below ~3 % in different runs are not
+significant; per-L decisions were made from back-to-back A/B runs.
+
+Correctness: check_suite PASS (full build: residues incl. default shapes
+1x30 at c270 and 1x32 at c300, planted incl. c300 BSGS on solo L = 32,
+test.gpuecm incl. 2^1018-1 / 2^1019-1 on 1x32).

@@ -26,7 +26,7 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #include <gmp.h>
 
 #define GPU_TPB 128
-#define GPU_SOLO_MAX_L 28
+#define GPU_SOLO_MAX_L 32
 /* above this, solo kernels only for even L (the even/odd product of
    gpu_mont.cuh); an odd number of limbs takes the next even L */
 #define GPU_SOLO_ODD_MAX_L 16
@@ -34,6 +34,15 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #define GPU_WIDE_MAX_TPI 128   /* wide groups: 64 or 128 threads per curve */
 /* N must be below 2^(32n - GPU_SPARE_BITS) */
 #define GPU_SPARE_BITS 4
+
+/* N and 2N for the solo stage-1 kernels, passed by value: kernel
+   parameters live in constant memory, which the products read as operands,
+   so the modulus costs no registers (every curve has the same N).  The
+   other shapes read N from global memory and ignore this. */
+struct gpu_s1_const {
+  uint32_t N[GPU_SOLO_MAX_L];
+  uint32_t N2[GPU_SOLO_MAX_L];
+};
 
 /* Stage 2 state slots per curve (gpu_stage2.cu).  AUX holds 2Q during
    setup and the running product of the Z's while the baby steps are put on
