@@ -2022,12 +2022,16 @@ gpu_roots_curves (gpu_roots *G, mpz_t *A, mpz_t *x, mpz_t f, int *curve)
       CUDA_CHECK (cudaGetLastError ());
       rtp_end (G->stream, RP_CHAIN);
     }
-  if (G->nw > 1)
+  /* the rest of the fixed-base tables, in rounds (the W[k][2^b] came with
+     the chain) */
+  for (uint32_t b = 1; b < G->w; b++)
     {
+      const uint64_t cnt = (uint64_t) G->C * G->K * ((1u << b) - 1);
       rtp_begin (G->stream);
-      G->k->setup<<<rt_blocks (G, (uint64_t) G->C * G->K), GPU_TPB, 0, G->stream>>> (
-          G->tpi, RS_FILL, G->C * G->K, G->d_cst, G->d_W, G->K, G->w, G->nw,
-          0, 0, 0, 0, 0, NULL, NULL, NULL, 0, G->d_N, G->d_one, G->np0);
+      G->k->setup<<<rt_blocks (G, cnt), GPU_TPB, 0, G->stream>>> (
+          G->tpi, RS_FILLR, (uint32_t) cnt, G->d_cst, G->d_W, G->K, G->w,
+          G->nw, b, 0, 0, 0, 0, NULL, NULL, NULL, 0, G->d_N, G->d_one,
+          G->np0);
       CUDA_CHECK (cudaGetLastError ());
       rtp_end (G->stream, RP_FILL);
     }

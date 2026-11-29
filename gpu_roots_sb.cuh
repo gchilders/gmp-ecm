@@ -413,16 +413,20 @@ rt_add_lean (const G &g, rt_pt<L> &p, const Q &q,
 }
 
 /* modes of rt_setup_kernel */
-enum { RS_CHAIN, RS_FILL, RS_SCALAR, RS_TSCALAR };
+enum { RS_CHAIN, RS_FILL, RS_SCALAR, RS_TSCALAR, RS_FILLR };
 
 /* The fixed-base tables and the starting tables of the progressions, in one
    kernel with a single addition (each inlined addition costs much compile
    time).  The point j 2^(w k) P of curve c, W[c][k][j], is at numbers
    ((c K + k) NW + j - 1) 4 of W.
    RS_CHAIN: one instance per curve: W[c][k][1] for k in [K0, K1), by
-     doublings.
+     doublings, and on the way the W[c][k-1][2^b], 0 < b < w (after the
+     last digit, K1 = K, w - 1 more doublings for those of k = K - 1).
    RS_FILL: one instance per (c, k), i = c K + k: W[c][k][j] =
-     W[c][k][j-1] + W[c][k][1] for 1 < j <= NW.
+     W[c][k][j-1] + W[c][k][1] for 1 < j <= NW (the NTT backend's way).
+   RS_FILLR: round b = K0 (0 < b < w) of the fill after RS_CHAIN, one
+     addition per instance (c, k, j), 2^b < j < 2^(b+1), i = (c K + k)
+     (2^b - 1) + j - 2^b - 1: W[c][k][j] = W[c][k][j - 2^b] + W[c][k][2^b].
    RS_SCALAR: one instance per (c, e), i = c E + e: digits [K0, K1) of
      |coefficient e| (base 2^w, DIG[e K + k]), added into its table point,
      negated after the last digit if SGN[e].
@@ -436,6 +440,16 @@ enum { RS_CHAIN, RS_FILL, RS_SCALAR, RS_TSCALAR };
      interleaved point 0 of column ((c nr + r) S + t) TPI + lane, of TS =
      C nr S TPI columns (interleaved, also for solo), and Delta^S of curve
      c the contiguous numbers 4c .. 4c+3 from word 4 L TS on. */
+/* the number of W where doubling IT of RS_CHAIN (digits from KSTART)
+   leaves its result: W[k][1] after w of them, else W[k - 1][2^b] */
+GM_DEV size_t
+rt_chain_slot (size_t wc, uint32_t kstart, uint32_t it, uint32_t w,
+               uint32_t nw)
+{
+  const uint32_t kk = kstart + it / w, b = (it + 1) % w;
+  return wc + ((size_t) (b == 0 ? kk : kk - 1) * nw + (1u << b) - 1) * 4;
+}
+
 template<int L, class G>
 __device__ __forceinline__ void
 rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
@@ -452,7 +466,9 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
   const uint32_t n = g.tpi * L, off = g.lane * L;
   const bool live = inst < count;
   const uint32_t i = live ? inst : count - 1;
-  const uint32_t c = mode == RS_CHAIN ? i : mode == RS_FILL ? i / K : i / E;
+  const uint32_t rb = mode == RS_FILLR ? (1u << k0) - 1 : 1;  /* 2^b - 1 */
+  const uint32_t c = mode == RS_CHAIN ? i : mode == RS_FILL ? i / K
+                     : mode == RS_FILLR ? i / (K * rb) : i / E;
   const bool team = mode == RS_TSCALAR;
   const rt_mod<L, RT_SOLO> M_ (g, Ng, off);
   const uint32_t (&N)[L] = M_.n ();
@@ -478,12 +494,22 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
           rt_cload_pt<L> (acc, W, wc + (size_t) (k0 - 1) * nw * 4, n, off);
           kstart = k0;
         }
-      iters = k1 > kstart ? (k1 - kstart) * w : 0;
+      iters = (k1 > kstart ? (k1 - kstart) * w : 0) + (k1 == K ? w - 1 : 0);
     }
   else if (mode == RS_FILL)
     {
       rt_cload_pt<L> (acc, W, (size_t) i * nw * 4, n, off);
       iters = nw - 1;
+    }
+  else if (mode == RS_FILLR)
+    {
+      /* W[k][j - 2^b], then + W[k][2^b] into W[k][j] (number PT) */
+      const uint32_t k = (i / rb) % K, j = rb + 2 + i % rb;
+      rt_cload_pt<L> (acc, W, wc + ((size_t) k * nw + j - rb - 2) * 4, n,
+                      off);
+      e = (uint32_t) (wc / 4) + k * nw + rb;           /* W[k][2^b] - 1 */
+      pt = (uint32_t) (wc / 4) + k * nw + j - 1;
+      iters = 1;
     }
   else
     {
@@ -517,12 +543,14 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
           bool add = true;
           if (mode == RS_CHAIN)
             {
-              /* acc + acc, the second through this digit's slot */
-              qi = wc + (size_t) (kstart + it / w) * nw * 4;
+              /* acc + acc, the second through its result's slot */
+              qi = rt_chain_slot (wc, kstart, it, w, nw);
               rt_cstore_pt<L> (W, acc, qi, n, off);
             }
           else if (mode == RS_FILL)
             qi = (size_t) i * nw * 4;
+          else if (mode == RS_FILLR)
+            qi = (size_t) e * 4;
           else
             {
               /* digits 0 add the identity: skipped (the same point up to
@@ -534,10 +562,12 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
           if (add)
             rt_add_lean<L> (g, acc, rt_qc<L> { W, qi, n, off }, cc, n, off,
                             N, N2, np0);
-          if (mode == RS_CHAIN && (it + 1) % w == 0)
+          if (mode == RS_CHAIN)
             rt_cstore_pt<L> (W, acc, qi, n, off);
           if (mode == RS_FILL)
             rt_cstore_pt<L> (W, acc, ((size_t) i * nw + it + 1) * 4, n, off);
+          if (mode == RS_FILLR)
+            rt_cstore_pt<L> (W, acc, (size_t) pt * 4, n, off);
         }
     }
   else
@@ -547,6 +577,8 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
         rt_copy_pt<L> (q, acc);
       else if (mode == RS_FILL)
         rt_cload_pt<L> (q, W, (size_t) i * nw * 4, n, off);
+      else if (mode == RS_FILLR)
+        rt_cload_pt<L> (q, W, (size_t) e * 4, n, off);
       else
         {
           uint32_t k = k0 + it, d = dig[(size_t) e * K + k];
@@ -556,14 +588,16 @@ rt_setup_body (const G &g, uint32_t tpi, int mode, uint32_t count,
             rt_identity<L> (q, oneg, off);
         }
       rt_add<L> (g, acc, acc, q, cc, n, off, N, N2, np0);
-      if (live && mode == RS_CHAIN && (it + 1) % w == 0)
-        rt_cstore_pt<L> (W, acc, wc + (size_t) (kstart + it / w) * nw * 4, n,
+      if (live && mode == RS_CHAIN)
+        rt_cstore_pt<L> (W, acc, rt_chain_slot (wc, kstart, it, w, nw), n,
                          off);
       if (live && mode == RS_FILL)
         rt_cstore_pt<L> (W, acc, ((size_t) i * nw + it + 1) * 4, n, off);
+      if (live && mode == RS_FILLR)
+        rt_cstore_pt<L> (W, acc, (size_t) pt * 4, n, off);
     }
 
-  if (mode >= RS_SCALAR && k1 == K)
+  if ((mode == RS_SCALAR || team) && k1 == K)
     {
       /* -(X : Y : Z : T) = (-X : Y : Z : -T) */
       uint32_t zero[L];
