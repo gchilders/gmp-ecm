@@ -1852,3 +1852,291 @@ Remaining ideas (estimates, stage 2 at -dickson 3):
 * Shoup butterflies with twiddle pairs for all stages (the in-block passes
   look instruction bound, not pass bound, S4-4): unknown; S3 item 6 found
   twiddle loads as costly as the products they save.
+### S5-0. Roots of F and G at the target configuration: fresh measurement
+
+Track: the roots (gpu_roots.cu and its kernel headers), judged first at
+`-param 2 -dickson 3` (the coming GPU default), then at the default S.
+Stage 2 is measured as in S3: marginal ms per curve (T(2C) - T(C)) / C,
+C = two full sub-batches, one run each (gpu_dev/bench/work/s2m.py,
+cells.sh, from -param 2 save files of sigma 2:1000; work/ is not
+committed); phases with GMPECM_S2POLY_PROF + GMPECM_ROOTS_PROF (which
+synchronise, so the roots lose their overlap with the polynomial work).
+
+Phases at perf-loop e4b5c96, ms per curve (synchronised):
+
+| cell (dF, k, sub-batch) | roots setup | roots of F | roots of G | roots | stage 2 | share |
+|---|---|---|---|---|---|---|
+| c200 11e6 -dickson 3 (2^15, 3, 38) | 0.48 | 1.14 | 3.19 | 4.81 | 22.26 | 21.6 % |
+| c200 110e6 -dickson 3 (2^17, 4, 8) | 2.30 | 4.62 | 17.13 | 24.05 | 123.89 | 19.4 % |
+| c300 11e6 -dickson 3 (2^15, 3, 26) | 0.47 | 2.01 | 4.81 | 7.29 | 38.81 | 18.8 % |
+| c300 110e6 -dickson 3 (2^17, 4, 6) | 2.13 | 10.78 | 25.10 | 38.01 | 215.28 | 17.7 % |
+| c200 11e6 default (S = 12) | 1.58 | 3.44 | 8.77 | 13.79 | 31.36 | 44 % |
+| c300 110e6 default (S = 30) | 39.44 | 94.62 | 207.52 | 341.6 | 519.12 | 66 % |
+
+Roots kernels (GMPECM_ROOTS_PROF), ms per curve: c200 11e6 -dickson 3
+(shape 1 x 22): step 3.73, setup 0.47 (chain 0.08, fill 0.31, scalar
+0.08), inversion 0.56 (up 0.13, down 0.32, final 0.10); c200 110e6: step
+18.65, setup 2.29 (fill 1.38), inversion 2.85; c300 11e6 (4 x 8): step
+6.08, setup 0.46, inversion 0.66; c300 110e6: step 32.2, setup 2.11,
+inversion 3.34.
+
+What a root costs at S = 3 (c200 11e6, 131072 roots per curve):
+* the step: S = 3 unified Edwards additions (11 products each) + 3
+  products for the projective root (numerator (3+A) Z + (3-A) Y,
+  denominator 3g (Z - Y) of fd[0]): 36 products;
+* the conversion: Montgomery's trick as a product tree on the GPU (up: 1
+  product per root, down: 2, final num x inverse x 1: 2), one mpz_invert
+  on the host per sub-batch: 5 products;
+* setup: E K + K (2^w - 1) + K w additions per curve (E = 1862
+  coefficients of F and G, K = 14 digits of w = 8 bits: 29.8 K
+  additions), 0.23 additions = 2.5 products per root.
+About 43.5 products per root; at the rate of 1 x 22 products in
+registers (0.364 ns per product GPU-wide, 4.0 ns per addition) 2.08 ms
+per curve, measured 4.81 ms: 43 %.  The step ran at 9.5 ns per addition
+in place (4.0 in registers): per root it reads 3 table points and fd[S]
+and writes 3 points and num/den, (3 + 1 + 3) x 4 + 2 = 30 numbers = 2.6
+KB.  The fill (W[k][j] = W[k][j-1] + W[k][1], one thread per (curve,
+digit): 532 threads, 254 dependent additions) ran at 87 ns per addition,
+two thirds of the setup.
+
+### S5-1. Team step: a progression's table in registers (1761a51; fix a10ca9a)
+
+What (gpu_roots_team.cuh; solo kernels in gpu_roots_solo1..4.cu,
+distributed TPI 2..32 kernels in the new gpu_roots_team.cu, compiled in
+parallel with gpu_roots.cu): a team of S groups of TPI lanes in one warp
+(floor (32 / (S TPI)) teams per warp) per progression; member t holds
+fd[t] in registers for the whole launch.  A step is one addition per
+member, all at once, bottom up (fd[t] += old fd[t+1], coefficients
+!DESC): the second point is the next member's, read by warp shuffles
+(volatile shfl, else common subexpressions keep coordinates live and
+spill) at the moment rt_add_lean needs each coordinate, which is before
+the neighbour rewrites it (all lanes run the same instructions).  The
+top member adds fd[S] (one copy per curve, contiguous numbers so that
+the limbs are at fixed offsets: the interleaved layout needed address
+registers and spilled 640 B).  An instance with no step (G's last step)
+adds the identity.  The root of fd[0]: W = Z - Y, numerator C1 W + 6 Y
+(member 1), denominator C3 W (member 0), one product per member, the same
+numbers as before (num < 14N; RV_FINAL bounds hold).  Setup writes the
+team layout (RS_TSCALAR); state size within the old allocation.
+
+Shape and plan: rt_shape_cands times every candidate (TPI 1..32, step and
+team step; now 96/S steps per timing launch: with 2 steps the distributed
+kernels' table loads counted and 2 x 12 timed 9.1 instead of 6.9 ns), and
+gpu_roots_create takes the least modelled step time for the actual roots:
+seconds per addition x fill x S x (F steps + G steps) of the plan of
+progressions that fill gives (rt_fprog_make, rt_gprog_make).  The model
+matters because the team step has S times fewer progressions (fill 256
+threads per SM, or what is resident: rt_team_per_sm), and G's come in
+multiples of phi (d2) = 10: at S = 12, c200 11e6, 38 curves the team
+would get 10 G progressions per curve of 19.4 possible (half the GPU)
+and was 11 % slower than the old step (34.56 against 31.06 ms/curve), so
+the model keeps the old step there.  F's plan now takes the m (product
+of primes >= 5 of d1) and kf with the fewest steps (largest m kf with
+phi (m) kf within the target) instead of the greedy largest m: at
+target 40 m = 5, kf = 10 instead of m = 35, kf = 1.  GMPECM_ROOTS_TEAM=0
+/ 1 forbids / forces the team step; forced shapes (roots_test) take it
+where there is one.
+
+ns per Edwards addition (gpu_dev/roots_team_bench.cu, zeros, 256
+threads per SM; old step / team step):
+
+| shape | S = 1 | S = 2 | S = 3 | S = 12 | S = 30 |
+|---|---|---|---|---|---|
+| 1 x 22 | 12.11 / 5.64 | 9.72 / 4.70 | 9.64 / 5.16 | 8.44 / 5.87 | 8.26 / 4.74 |
+| 1 x 24, 26, 28 | | | 11.4 / 6.14, 14.2 / 7.29, 18.2 / 8.56 | | |
+| 1 x 30, 32 | | | 21.5 / 9.99, 27.1 / 16.5 (688 B spill) | 25.1 / 19.1 (1 x 32) | |
+| 2 x 16 | | | 20.9 / 13.2 | 18.8 / 16.5 | |
+| 2 x 12, 4 x 6, 4 x 8 | | | 9.56 / 7.99, 8.12 / 12.0, 12.7 / 19.1 | | |
+
+The distributed old step is not table-bound (its products shuffle
+anyway), so distributed teams win only where solo spilled (2 x 16).
+Shapes now chosen (11e6, 40 curves): -dickson 3: c60 team 1 x 8 (12.8
+against 13.0 ms modelled), c100 old 1 x 12, c155 team 1 x 18 (56.7
+against 99.8), c200 team 1 x 22, c250 team 1 x 28 (66.7 against 117.2
+for 4 x 8), c270 team 1 x 30, c300 team 2 x 16; default S: old steps
+except c250 (team 1 x 28) and c200 at 110e6 (S = 30, team 1 x 22).
+
+Bug found on the way (a10ca9a): the old solo step at S = 1 staged fd[0]
+for the next addition before storing the new fd[0] (stale point; roots
+of G wrong in roots_test's new 1 x 32, S = 1 case).  S = 1 only comes
+from -power 1 / -dickson 1.
+
+Stage 2 marginal ms/curve (-param 2, same session, base = e4b5c96):
+
+| cell | base | team step (no model) | + model |
+|---|---|---|---|
+| c200 11e6 -dickson 3 | 22.15 | 20.40 (-7.9 %) | 20.73 (base 22.61) |
+| c200 110e6 -dickson 3 | 124.06 | 115.44 (-6.9 %) | 115.00 (base 125.50) |
+| c300 11e6 -dickson 3 | 38.50 | 38.65 (4 x 8 kept) | 38.52 (base 38.98) |
+| c300 110e6 -dickson 3 | 214.92 | 210.58 (-2.0 %) | 209.83 (base 215.83) |
+| c200 11e6 default | 31.06 | 34.56 (+11 %) | 31.42 (base 31.49) |
+| c200 110e6 default | 278.22 | 222.50 (-20 %) | 212.94 (base 282.17) |
+| c300 11e6 default | 57.25 | 57.13 | 57.65 (base 57.81) |
+| c300 110e6 default | 517.75 | 512.67 | 502.83 (base 520.42) |
+
+(The "+ model" column: a binary with the model and S5-2, still timing 4
+steps per candidate, in a later session against that session's base.)
+
+Correctness: roots_test ALL OK (51 cases incl. 7 new solo/team ones: S =
+1, 2, 3, 12, 30, an 8 x 4 team filling a warp; also with "noteam", "ntt"
+and "big"); every "Product of G(f_i)" of 76 curves at c200 11e6
+-dickson 3 identical to the base binary's.
+
+### S5-2. Fixed-base tables filled in rounds (5c067aa)
+
+What: RS_CHAIN stores the doublings W[k][2^b] it passes (w - 1 more
+after the last digit), and RS_FILLR round b = 1 .. w-1 computes W[k][j] =
+W[k][j - 2^b] + W[k][2^b], 2^b < j < 2^(b+1), one addition per thread
+(C K (2^b - 1) threads), instead of one thread per (curve, digit) adding
+W[k][1] 254 times.  The NTT backend keeps its fill.  c200 11e6 -dickson
+3 (76 curves): fill 23.5 -> 2.7 ms, roots setup 0.41 -> 0.15 ms/curve.
+
+Stage 2 marginal ms/curve, same session (S5-1 binary -> S5-2):
+-dickson 3 c200 11e6 20.62 -> 20.24 (-1.8 %), c200 110e6 115.28 ->
+114.17 (-1.0 %), c300 11e6 38.30 -> 38.17, c300 110e6 209.58 -> 208.17;
+default S -0.6 .. +1.3 % (noise).  Kept: >= 1 % at the target c200
+cells, and the profile confirms it.
+
+### S5-3. Lowest inversion level fused with the final products (reverted)
+
+What was tried: RV_DFINAL did the last RV_DOWN level and RV_FINAL at
+once (the inverses of den were never stored), and the host gave the
+root inverse as R / v instead of R^2 / v so that num x inverse is
+already out of Montgomery form (4 instead of 5 products per root; num <
+8N for the team step).  roots_test, check_products (default and
+-dickson 3) passed.  Stage 2, same session: -dickson 3 20.70 -> 20.68,
+115.11 -> 114.67, 38.48 -> 38.31, 210.50 -> 209.92; default 31.53 ->
+31.47, 211.89 -> 213.17, 58.00 -> 58.00, 503.92 -> 499.75: below 1 %
+everywhere, reverted (the inversion is 0.55 ms of 20.3 at c200 11e6, and
+its kernels are bandwidth-bound: fusing one level saves two number
+transfers per root of about nine).
+
+### S5-4. Tried and not done
+
+* Streaming the second operand into the products (rt_mul_f: b's limbs
+  from shuffles / loads row by row, the last four products rotated
+  through the free T, so that P + one number + the products'
+  accumulators would be live), to make solo L 28..32 teams spill-free:
+  ptxas used more registers, not fewer (1 x 22: 228 -> 252, 1 x 28 spill
+  132 -> 220 B, loads made volatile included).  Dropped.
+* Dedicated (non-unified) 10-product addition (add-2008-hwcd-2): its
+  exceptions are P1 = P2 or P1 - P2 of order 2 or 4.  The stage-1 point
+  has odd order mod p (the 2-part is in s), so only P1 = P2 mod p
+  remains, i.e. ord_p(Q) dividing Delta^t f (n) - Delta^(t+1) f (n);
+  for a curve whose order is a stage-2 prime p (the curves that find p)
+  that happens with probability ~ (additions per curve) / p (~1e-4 at
+  p ~ 1e9), and then the formula gives (0 : GH : 0 : EH), a wrong
+  invertible root, silently losing p.  No cheap test exists (it would
+  need a gcd per addition), so not done.  Mixed addition (fd[S] with Z
+  = 1): only the top member of a team would save a product, and the
+  team runs in lockstep, so nothing.
+* Starting tables by finite differences across progressions: the
+  scalar setup is 1.7 ms of 1574 at c200 11e6 -dickson 3 (0.1 %): not
+  worth it at the target; at default S it is (see remaining ideas).
+
+### S5 final: roots of F and G (S5-1, S5-2)
+
+Stage 2 marginal ms/curve, -param 2, same session (e4b5c96 -> 5c067aa,
+dev kset build; gpu_dev/bench/work/cells.sh):
+
+| cell | base | S5 | x |
+|---|---|---|---|
+| c200 11e6 -dickson 3 | 22.10 | 20.24 | 0.916 |
+| c200 110e6 -dickson 3 | 123.83 | 113.83 | 0.919 |
+| c300 11e6 -dickson 3 | 38.89 | 38.17 | 0.981 |
+| c300 110e6 -dickson 3 | 215.58 | 209.25 | 0.971 |
+| c200 11e6 default (S = 12) | 30.96 | 31.03 | 1.002 |
+| c200 110e6 default (S = 30) | 279.33 | 211.28 | 0.756 |
+| c300 11e6 default (S = 12) | 57.46 | 57.48 | 1.000 |
+| c300 110e6 default (S = 30) | 515.83 | 500.92 | 0.971 |
+
+Roots (synchronised phases, ms/curve) base -> S5: c200 11e6 -dickson 3
+4.81 -> 2.90 (step kernel 3.73 -> 2.13: 9.5 -> 5.4 ns per addition in
+place), c200 110e6 24.05 -> 13.94, c300 11e6 7.29 -> 6.87 (2 x 16 team
+instead of 4 x 8), c300 110e6 38.01 -> 32.87; default c300 110e6 F 94.6
+-> 62.8 but setup 39.4 -> 52.5 (the better F plan has 480 instead of 288
+progressions per curve, and the model counts only steps).
+
+Full bench S5_final (full kset build of 5c067aa, param 3 and default S as
+every bench; GPU shared, every ecm run under the lock) against verify_s3:
+
+```
+old: # label=verify_s3 git=0c164ac quick=0 reps=3 s2reps=3 headline_curves_per_s=4.141623 elapsed_s=1334 noise_med=0.0013 noise_max=0.0088
+new: # label=S5_final git=5c067aa quick=0 reps=3 s2reps=3 headline_curves_per_s=4.282951 elapsed_s=1255 noise_med=0.0014 noise_max=0.0061
+ size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
+   60   3e+06 |      1.27      1.28  0.991 |      2.04      2.06  0.993 |   302.092   299.668  0.992
+   60 1.1e+07 |      4.61      4.65  0.991 |      6.42      6.43  0.999 |    90.619    90.221  0.996
+   60 4.3e+07 |     17.99     18.16  0.991 |     19.95     19.88  1.004 |    26.360    26.292  0.997
+   60 1.1e+08 |     46.01     46.45  0.991 |     47.48     46.31  1.025 |    10.697    10.782  1.008
+   60 2.6e+08 |    108.74    109.77  0.991 |    101.23    101.46  0.998 |     4.763     4.734  0.994
+  100   3e+06 |      2.96      2.96  0.998 |      3.40      3.40  1.000 |   157.314   157.175  0.999
+  100 1.1e+07 |     10.79     10.81  0.998 |     10.81     10.78  1.002 |    46.312    46.309  1.000
+  100 4.3e+07 |     42.11     42.20  0.998 |     33.57     33.21  1.011 |    13.213    13.261  1.004
+  100 1.1e+08 |    107.72    107.95  0.998 |     81.78     81.97  0.998 |     5.277     5.265  0.998
+  100 2.6e+08 |    254.58    255.14  0.998 |    177.57    178.00  0.998 |     2.314     2.309  0.998
+  155   3e+06 |      6.71      6.74  0.995 |      6.75      6.46  1.046 |    74.291    75.786  1.020
+  155 1.1e+07 |     24.48     24.59  0.996 |     22.38     22.40  0.999 |    21.340    21.282  0.997
+  155 4.3e+07 |     95.60     96.01  0.996 |     67.28     67.31  1.000 |     6.139     6.123  0.997
+  155 1.1e+08 |    244.56    245.59  0.996 |    196.27    156.28  1.256 |     2.268     2.488  1.097
+  155 2.6e+08 |    578.01    580.45  0.996 |    399.60    330.60  1.209 |     1.023     1.098  1.073
+  200   3e+06 |     10.30     10.33  0.997 |      9.39      8.35  1.125 |    50.781    53.537  1.054
+  200 1.1e+07 |     37.67     37.76  0.997 |     31.49     31.48  1.000 |    14.460    14.443  0.999
+  200 4.3e+07 |    147.14    147.51  0.997 |     95.66     94.40  1.013 |     4.119     4.134  1.004
+  200 1.1e+08 |    376.41    377.35  0.998 |    282.83    212.84  1.329 |     1.517     1.694  1.117
+  200 2.6e+08 |    889.64    891.86  0.998 |    609.50    468.75  1.300 |     0.667     0.735  1.102
+  250   3e+06 |     16.73     16.77  0.998 |     14.56     12.61  1.155 |    31.960    34.041  1.065
+  250 1.1e+07 |     61.24     61.37  0.998 |     50.36     47.23  1.066 |     8.961     9.209  1.028
+  250 4.3e+07 |    239.26    239.77  0.998 |    147.03    129.70  1.134 |     2.589     2.707  1.046
+  250 1.1e+08 |    612.07    613.38  0.998 |    467.93    325.50  1.438 |     0.926     1.065  1.150
+  250 2.6e+08 |   1446.63   1449.73  0.998 |    963.83    709.00  1.359 |     0.415     0.463  1.117
+  270   3e+06 |     19.25     19.25  1.000 |     14.55     13.64  1.067 |    29.580    30.401  1.028
+  270 1.1e+07 |     70.47     70.47  1.000 |     52.17     52.09  1.002 |     8.154     8.159  1.001
+  270 4.3e+07 |    275.35    275.35  1.000 |    156.22    158.43  0.986 |     2.317     2.305  0.995
+  270 1.1e+08 |    704.39    704.40  1.000 |    497.59    375.75  1.324 |     0.832     0.926  1.113
+  270 2.6e+08 |   1664.84   1664.84  1.000 |    991.83    855.17  1.160 |     0.376     0.397  1.054
+  300   3e+06 |     23.30     23.30  1.000 |     16.46     16.39  1.004 |    25.149    25.197  1.002
+  300 1.1e+07 |     85.34     85.32  1.000 |     58.06     58.06  1.000 |     6.973     6.974  1.000
+  300 4.3e+07 |    333.49    333.42  1.000 |    171.35    171.08  1.002 |     1.981     1.982  1.001
+  300 1.1e+08 |    853.15    852.96  1.000 |    522.09    502.01  1.040 |     0.727     0.738  1.015
+  300 2.6e+08 |   2016.42   2015.99  1.000 |   1041.50   1050.51  0.991 |     0.327     0.326  0.997
+HEADLINE over 35 common cells: 4.1416 -> 4.2829 curves/s, speedup 1.0341x (+3.41%)
+```
+
+Headline 4.1416 -> 4.2829 curves/s (+3.41 %).  Stage 2 x1.20 .. x1.44 at
+110e6 / 260e6 (S = 30: team steps, F plan), x1.05 .. x1.16 at 3e6 (S = 6)
+for 155-270 digits; the S = 12 levels (11e6, 43e6) unchanged (the model
+keeps the old step), c300 260e6 0.991 and c270 43e6 0.986 within the
+run-to-run noise of these cells.  At -dickson 3 the roots share of stage
+2 at c200 fell from 22 % to 14 %.
+
+Correctness (final tree): roots_test ALL OK (default, noteam, ntt, big);
+check_suite residues and planted PASS, test.gpuecm only its 24571-bit
+case in the dev build; full kset build: check_suite PASS (incl. test.gpuecm
+24571-bit case); check_products PASS at the default S (17 cells),
+-dickson 3 (7 cells), -power 2, -dickson 1, -power 1, -dickson 2 (5
+cells each: c60/c155 3e6, c200/c270/c300 11e6): every "Product of
+G(f_i)" equal to GMP-ECM's CPU stage 2.
+
+Remaining ideas (estimates for stage 2):
+* Setup in the plan model, and the starting tables of the progressions
+  by finite differences across progressions (their first arguments are
+  arithmetic in the q index): at the default S = 30 the scalar setup is
+  566 ms of 6036 at c300 110e6 (9 %): -5 .. -8 % there; ~0 at
+  -dickson 3 (scalar 0.1 %).
+* fd[S] of the team's curve from shared memory instead of L1 (6 L loads
+  per addition by the top member; in place 5.4 ns per addition against
+  4.0 x 12/11 x 32/30 = 4.65 for the arithmetic and the idle lanes):
+  -0.5 .. -1 % at the target.
+* A spill-free solo team at 32 limbs (1 x 32 team 16.5 ns, 688 B spill;
+  2 x 16 team 13.2 is used; L^2 scaling of 1 x 24 gives ~10.9): needs an
+  addition with fewer live numbers than rt_add_lean's 6 (the streamed
+  products of S5-4 did not get there): -1 .. -2 % at c300 -dickson 3, a
+  few % at c300 default S.
+* Teams at S = 12 (2 per warp, a quarter of the lanes idle, G
+  progressions in multiples of phi (d2)): teams across warp boundaries
+  through shared memory, or two table points per lane for small L; the
+  old step is kept there now (c200 11e6 default): up to -10 % stage 2 at
+  the S = 12 cells (default configuration only).
+* Inversion: a chunked Montgomery trick (prefix products per thread, one
+  tree on M/8 numbers): ~1 % at the target (S5-3's fused level got
+  0.1-0.4 %).
