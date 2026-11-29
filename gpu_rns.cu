@@ -85,6 +85,7 @@
 #include <string.h>
 #include <vector>
 #include <algorithm>
+#include <map>
 
 #include <cuda.h>
 #include "cudacommon.h"
@@ -2736,7 +2737,15 @@ gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc, const uint32_t *a,
 /* For transforms of length 2^LG: entry e of the result is the position of
    frequency -f, f the frequency at e, plus 2^31 if (-1)^f = -1.  Found
    once per length from the transform of the polynomial x, whatever order
-   the transform leaves (entry e holds w^f). */
+   the transform leaves (entry e holds w^f): with g = w^u, u odd, one of
+   the values of order 2^LG, the entry holding g^k has the frequency u k,
+   so the entries of g^k and g^-k are each other's, and the parity of k is
+   that of the frequency.  First tried: the order the transforms are
+   built to leave (bit-reversed in a block; four-step: frequency k1 + R1 k2
+   at row bitrev (k1), column bitrev (k2)), checked against every entry
+   with one table of the powers of w.  The order depends only on the
+   transform's shape, so the maps are kept (on the host) for later
+   contexts. */
 static const uint32_t *
 negmap (gpu_rns *R, int lg)
 {
@@ -2744,32 +2753,102 @@ negmap (gpu_rns *R, int lg)
     R->d_negmap.resize (lg + 1, NULL);
   if (R->d_negmap[lg] != NULL)
     return R->d_negmap[lg];
-  const size_t len = (size_t) 1 << lg;
-  std::vector<uint32_t> h ((size_t) R->P * len, 0);
-  for (int i = 0; i < R->P; i++)
-    h[(size_t) i * len + 1] = 1;
-  uint32_t *d;
-  CUDA_CHECK (cudaMalloc ((void **) &d, h.size () * 4));
-  CUDA_CHECK (cudaMemcpy (d, h.data (), h.size () * 4, cudaMemcpyHostToDevice));
-  gpu_rns_ntt (R, d, len, R->P, lg, 0, 0);
-  CUDA_CHECK (cudaMemcpy (h.data (), d, len * 4, cudaMemcpyDeviceToHost));
-  CUDA_CHECK (cudaFree (d));
-  const uint64_t p = R->p[0];
-  std::vector<std::pair<uint32_t, uint32_t> > pos (len);
-  for (size_t e = 0; e < len; e++)
-    pos[e] = std::make_pair ((uint32_t) (h[e] % p), (uint32_t) e);
-  std::sort (pos.begin (), pos.end ());
-  std::vector<uint32_t> map (len);
-  for (size_t e = 0; e < len; e++)
+  static std::map<std::vector<uint32_t>, std::vector<uint32_t> > cache;
+  const std::vector<uint32_t> key = { R->p[0], (uint32_t) R->K,
+                                      (uint32_t) R->base,
+                                      (uint32_t) R->split,
+                                      (uint32_t) R->ncol, (uint32_t) lg };
+  auto c = cache.find (key);
+  if (c == cache.end ())
     {
-      const uint64_t w = h[e] % p, wi = powmod64 (w, p - 2, p);
-      auto it = std::lower_bound (pos.begin (), pos.end (),
-                                  std::make_pair ((uint32_t) wi, (uint32_t) 0));
-      assert (it != pos.end () && it->first == wi);
-      const bool neg = powmod64 (w, len / 2, p) != 1;
-      map[e] = it->second | (neg ? 0x80000000u : 0);
+      const size_t len = (size_t) 1 << lg;
+      std::vector<uint32_t> h (len, 0);
+      if (len > 1)
+        h[1] = 1;
+      uint32_t *d;
+      CUDA_CHECK (cudaMalloc ((void **) &d, (size_t) R->P * len * 4));
+      CUDA_CHECK (cudaMemset (d, 0, (size_t) R->P * len * 4));
+      CUDA_CHECK (cudaMemcpy (d, h.data (), len * 4, cudaMemcpyHostToDevice));
+      gpu_rns_ntt (R, d, len, R->P, lg, 0, 0);
+      CUDA_CHECK (cudaMemcpy (h.data (), d, len * 4, cudaMemcpyDeviceToHost));
+      CUDA_CHECK (cudaFree (d));
+      const uint64_t p = R->p[0];
+      std::vector<uint32_t> map (len);
+      {
+        /* the designed order: f (e), and its inverse */
+        const int base = R->base;
+        const bool ftw = getenv ("GMPECM_RNS_RADIX2") == NULL
+                         && lg - std::min (base, 13) <= 7;
+        const int sl = lg <= base ? lg : ftw ? std::min (base, 13) : base;
+        const int r1 = lg - sl;
+        auto brev = [] (uint32_t v, int bits) -> uint32_t
+          {
+            uint32_t r = 0;
+            for (int t = 0; t < bits; t++, v >>= 1)
+              r = (r << 1) | (v & 1);
+            return r;
+          };
+        auto f = [&] (uint32_t e) -> uint32_t
+          {
+            return brev (e >> sl, r1) + (brev (e & ((1u << sl) - 1), sl) << r1);
+          };
+        auto finv = [&] (uint32_t k) -> uint32_t
+          {
+            return (brev (k & ((1u << r1) - 1), r1) << sl) + brev (k >> r1, sl);
+          };
+        bool good = len >= 2;
+        if (good)
+          {
+            const uint64_t w = h[finv (1)] % p;
+            std::vector<uint32_t> pw (len);
+            uint64_t x = 1;
+            for (size_t k = 0; k < len; k++, x = x * w % p)
+              pw[k] = (uint32_t) x;
+            for (size_t e = 0; e < len && good; e++)
+              good = finv (f ((uint32_t) e)) == e && h[e] % p == pw[f ((uint32_t) e)];
+          }
+        if (good)
+          {
+            for (size_t e = 0; e < len; e++)
+              {
+                const uint32_t k = f ((uint32_t) e);
+                map[e] = finv ((uint32_t) ((len - k) & (len - 1)))
+                         | ((k & 1) ? 0x80000000u : 0);
+              }
+            c = cache.insert (std::make_pair (key, map)).first;
+            R->d_negmap[lg] = upload (R, c->second);
+            return R->d_negmap[lg];
+          }
+      }
+      std::vector<std::pair<uint32_t, uint32_t> > pos (len);
+      for (size_t e = 0; e < len; e++)
+        pos[e] = std::make_pair ((uint32_t) (h[e] % p), (uint32_t) e);
+      std::sort (pos.begin (), pos.end ());
+      /* a value of order len (half of them are) */
+      uint64_t g = 1;
+      for (size_t e = 0; e < len; e++)
+        {
+          g = h[e] % p;
+          if (len == 1 || powmod64 (g, len / 2, p) != 1)
+            break;
+        }
+      /* at[k]: the entry holding g^k */
+      std::vector<uint32_t> at (len);
+      uint64_t x = 1;
+      for (size_t k = 0; k < len; k++)
+        {
+          auto it = std::lower_bound (pos.begin (), pos.end (),
+                                      std::make_pair ((uint32_t) x,
+                                                      (uint32_t) 0));
+          assert (it != pos.end () && it->first == x);
+          at[k] = it->second;
+          x = x * g % p;
+        }
+      for (size_t k = 0; k < len; k++)
+        map[at[k]] = at[(len - k) & (len - 1)] | ((k & 1) ? 0x80000000u : 0);
+      c = cache.insert (std::make_pair (key, map)).first;
     }
-  R->d_negmap[lg] = upload (R, map);
+  R->d_negmap[lg] = upload (R, c->second);
   return R->d_negmap[lg];
 }
 
