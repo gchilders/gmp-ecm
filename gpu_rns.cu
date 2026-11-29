@@ -157,7 +157,9 @@ struct gpu_rns {
   uint2 *d_thi, *d_thii;            /* [P][2^(K-base)]: w^(2^base j) */
   int split, ncol;                  /* four-step lengths 2^(split+c), c <=
                                        ncol: column pass by k_ntt_cols */
-  uint32_t *d_tc, *d_tci;           /* [P][ncol][2^split]: entry j of table
+  int ntc;                          /* tables in d_tc: min (ncol, 3) (longer
+                                       columns: from tlo, thi) */
+  uint32_t *d_tc, *d_tci;           /* [P][ntc][2^split]: entry j of table
                                        c - 1 w_(split+c)^(+-j) (w_l of order
                                        2^l) times 2^32 mod p */
   uint2 *d_sc;                      /* [P][K+1][2]: 2^-lg (2^32 if nmul) */
@@ -1041,6 +1043,7 @@ struct ntt_fuse {
      MULB (Montgomery, if MULB != NULL; rows as long as the transform's) */
   const uint32_t *src, *mulb;
   int mshare, P;
+  const uint4 *rr;                  /* k_ntt_cols, C > ntc: R->d_rr */
 };
 
 /* the input of a first pass: entry IDX of row ROW (at V), see ntt_fuse */
@@ -1576,7 +1579,19 @@ k_ntt_cols (uint32_t *res, size_t rowlen, int rows, int P, int base, int sl,
             y[t] = o >= f.nz ? o == f.one_at : v[(size_t) t << sl];
           }
       /* tw[k] = a^k, k >= 1 */
-      tw[1] = __ldg (&tc[(((size_t) i * ncol + C - 1) << sl) + n2]);
+      if (C <= ncol)
+        tw[1] = __ldg (&tc[(((size_t) i * ncol + C - 1) << sl) + n2]);
+      else
+        {
+          /* w_(sl+C)^(+-n2) = w^(+-n2 2^(K-sl-C)) from the four-step
+             twiddles (plain, Shoup pairs), times 2^32 (f.rr) */
+          const size_t ex = n2 << (f.K - sl - C);
+          const uint2 lo = f.tlo[((size_t) i << base) + (ex & ((1u << base) - 1))];
+          const uint2 hi = f.thi[((size_t) i << (f.K - base)) + (ex >> base)];
+          const uint32_t y = rns_red (rns_shoup (lo.x, hi.x, hi.y, p), p);
+          const uint4 r = f.rr[i];
+          tw[1] = rns_red (rns_shoup (y, r.x, r.y, p), p);
+        }
 #pragma unroll
       for (int k = 2; k < T; k++)
         tw[k] = rns_red (rns_mont (tw[k - 1], tw[1], p, pv), p);
@@ -1862,10 +1877,15 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   std::vector<uint2> tlo ((size_t) P << base), tloi (tlo.size ());
   std::vector<uint2> thi ((size_t) P << (K - base)), thii (thi.size ());
   std::vector<uint2> sc ((size_t) P * (K + 1) * 2);
-  const int sl = std::min (base, 13), ncol = std::min (K - sl, getenv ("GMPECM_RNS_NCOL") ? atoi (getenv ("GMPECM_RNS_NCOL")) : 5);
+  const int sl = std::min (base, 13);
+  const int ncol = std::max (0, std::min (K - sl, getenv ("GMPECM_RNS_NCOL")
+                                          ? atoi (getenv ("GMPECM_RNS_NCOL"))
+                                          : 5));
+  const int ntc = std::min (ncol, 3);
   R->split = sl;
   R->ncol = ncol;
-  std::vector<uint32_t> tc (((size_t) P * ncol) << sl), tci (tc.size ());
+  R->ntc = ntc;
+  std::vector<uint32_t> tc (((size_t) P * ntc) << sl), tci (tc.size ());
   for (int i = 0; i < P; i++)
     {
       const uint32_t p = R->p[i];
@@ -1911,15 +1931,15 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
           y = y * whi % p;
         }
       /* k_ntt_cols: w_(sl+c)^j = w^(j 2^(K-sl-c)) */
-      for (int c = 1; c <= ncol; c++)
+      for (int c = 1; c <= ntc; c++)
         {
           const uint64_t a = powmod64 (w, 1ull << (K - sl - c), p);
           const uint64_t ai = powmod64 (wi, 1ull << (K - sl - c), p);
           x = y = r32;
           for (size_t j = 0; j < ((size_t) 1 << sl); j++)
             {
-              tc[(((size_t) i * ncol + c - 1) << sl) + j] = (uint32_t) x;
-              tci[(((size_t) i * ncol + c - 1) << sl) + j] = (uint32_t) y;
+              tc[(((size_t) i * ntc + c - 1) << sl) + j] = (uint32_t) x;
+              tci[(((size_t) i * ntc + c - 1) << sl) + j] = (uint32_t) y;
               x = x * a % p;
               y = y * ai % p;
             }
@@ -1983,8 +2003,8 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   R->d_tloi = upload (R, tloi);
   R->d_thi = upload (R, thi);
   R->d_thii = upload (R, thii);
-  R->d_tc = ncol > 0 ? upload (R, tc) : NULL;
-  R->d_tci = ncol > 0 ? upload (R, tci) : NULL;
+  R->d_tc = ntc > 0 ? upload (R, tc) : NULL;
+  R->d_tci = ntc > 0 ? upload (R, tci) : NULL;
   R->d_sc = upload (R, sc);
   R->d_pow = upload (R, pw);
   R->d_pow64 = upload (R, pw64);
@@ -2340,12 +2360,14 @@ ntt_cols (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int r1lg,
       return;
     }
   const unsigned blocks = flat_blocks ((size_t) rows << R->split);
+  ntt_fuse fr = ft;
+  fr.rr = R->d_rr;
   const uint32_t *ws = inv ? R->d_wsi : R->d_ws;
   const uint32_t *tc = inv ? R->d_tci : R->d_tc;
 #define NTT_COLS(C) \
   k_ntt_cols<C><<<blocks, 256>>> (res, rowlen, rows, R->P, R->base,      \
                                   R->split, R->d_p, R->d_pinv, ws, tc,     \
-                                  R->ncol, inv, ft)
+                                  R->ntc, inv, fr)
   if (r1lg == 1)
     NTT_COLS (1);
   else if (r1lg == 2)
