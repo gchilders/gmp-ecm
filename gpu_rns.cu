@@ -1851,7 +1851,7 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   std::vector<uint2> tlo ((size_t) P << base), tloi (tlo.size ());
   std::vector<uint2> thi ((size_t) P << (K - base)), thii (thi.size ());
   std::vector<uint2> sc ((size_t) P * (K + 1) * 2);
-  const int sl = std::min (base, 13), ncol = std::min (K - sl, 3);
+  const int sl = std::min (base, 13), ncol = std::min (K - sl, getenv ("GMPECM_RNS_NCOL") ? atoi (getenv ("GMPECM_RNS_NCOL")) : 5);
   R->split = sl;
   R->ncol = ncol;
   std::vector<uint32_t> tc (((size_t) P * ncol) << sl), tci (tc.size ());
@@ -2339,8 +2339,12 @@ ntt_cols (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int r1lg,
     NTT_COLS (1);
   else if (r1lg == 2)
     NTT_COLS (2);
-  else
+  else if (r1lg == 3)
     NTT_COLS (3);
+  else if (r1lg == 4)
+    NTT_COLS (4);
+  else
+    NTT_COLS (5);
 #undef NTT_COLS
   CUDA_CHECK (cudaGetLastError ());
 }
