@@ -391,10 +391,10 @@ gpu_polyalg_create (gpu_rns *R, size_t n, int B)
       /* gpu_poly_prepare's transforms, now so that gpu_polyalg_treecache
          budgets with them */
       const size_t words = (size_t) B * gpu_rns_primes (R) << (A->l + 1);
-      CUDA_CHECK (cudaMalloc ((void **) &A->Iprep, 3 * words * 4));
+      CUDA_CHECK (cudaMalloc ((void **) &A->Iprep, 5 * words / 2 * 4));
       A->dev.push_back (A->Iprep);
       A->Fprep = A->Iprep + words;
-      A->invFprep = A->Fprep + words;
+      A->invFprep = A->Fprep + words / 2;
     }
   CUDA_CHECK (cudaMalloc ((void **) &A->Tprep,
                           (size_t) gpu_rns_primes (R) * n * B * 4));
@@ -548,14 +548,18 @@ gpu_poly_prepare (gpu_polyalg *A, const uint32_t *F, const uint32_t *I)
   const size_t words = (size_t) B * P << lg;
   if (A->Iprep == NULL)
     {
-      CUDA_CHECK (cudaMalloc ((void **) &A->Iprep, 3 * words * 4));
+      CUDA_CHECK (cudaMalloc ((void **) &A->Iprep, 5 * words / 2 * 4));
       A->dev.push_back (A->Iprep);
       A->Fprep = A->Iprep + words;
-      A->invFprep = A->Fprep + words;
+      A->invFprep = A->Fprep + words / 2;
     }
   A->F = F;
   gpu_rns_prep (A->R, A->Iprep, I, n, n - 1 > 0 ? n - 1 : 1, lg, B);
-  gpu_rns_prep (A->R, A->Fprep, F, n, n, lg, B);
+  /* x^n + F at length n (x^n = 1 there): F with 1 added to its constant
+     term, for gpu_poly_reduce's cyclic product */
+  zn_copy (A, A->t[0], F, n * B);
+  zn_lin (A, A->t[0], n, A->t[0], n, A->d_one, 0, 1, B, ZN_ADD);
+  gpu_rns_prep (A->R, A->Fprep, A->t[0], n, n, lg - 1, B);
   zn_rev (A, A->t[0], n, I, n, n, B);             /* invF = rev (I) */
   gpu_rns_prep (A->R, A->invFprep, A->t[0], n, n, lg, B);
 }
@@ -577,8 +581,14 @@ gpu_poly_reduce (gpu_polyalg *A, uint32_t *Rm, const uint32_t *A2)
   gpu_rns_conv (A->R, rq, n, 0, n - 1, ra, n, n - 1, NULL, 1, 0, A->Iprep,
                 lg, B);
   zn_rev (A, Q, n, rq, n, n - 1, B);
-  gpu_rns_conv (A->R, QF, n, 0, n, Q, n, n - 1, NULL, 1, 0, A->Fprep, lg, B);
+  /* A = Q (x^n + F) + Rm with deg Q <= n - 2: the cyclic product of
+     length n of Q and x^n + F is low (Q F) + Q + high (Q F), and
+     high (Q F) = high (A) - Q, so Rm = low (A) + high (A) - that product
+     (as GMP-ECM's ntt_PrerevertDivision): length n instead of 2n */
+  gpu_rns_conv (A->R, QF, n, 0, n, Q, n, n - 1, NULL, 1, 0, A->Fprep, lg - 1,
+                B);
   zn_lin (A, Rm, n, A2, 2 * n, QF, n, n, B, ZN_SUB);
+  zn_lin (A, Rm, n, Rm, n, A2 + n * nl, 2 * n, n - 1, B, ZN_ADD);
 }
 
 void

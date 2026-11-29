@@ -994,3 +994,39 @@ Correctness: zn_lazy_bench ALL OK; check_suite: residues and planted all
 ok, test.gpuecm fails only at its 24571-bit case (dev kset build, known);
 check_products PASS (17 cells, default S) and PASS at -dickson 3 (7
 cells: c100/c200/c300 11e6, c155/c250 3e6, c200/c300 110e6).
+
+### S3-2. Q F in the reduction mod F at length n (wrap-around)
+
+What (gpu_polyalg.cu): gpu_poly_reduce computed low (Q F) as a cyclic
+product of length 2n.  With A = Q (x^n + F) + Rm and deg Q <= n - 2, the
+cyclic product of length n of Q and x^n + F (x^n = 1 there) is low (Q F)
++ Q + high (Q F), and high (Q F) = high (A) - Q, so Rm = low (A) + high (A)
+- that product, as GMP-ECM's ntt_PrerevertDivision does.  gpu_poly_prepare
+now transforms x^n + F (F with 1 added to its constant term, kept below
+2N) at length n: Fprep is half as large (s2p_bytes updated: the batch
+model frees P n words per curve; c200 11e6 d3 37 -> 38 curves per
+sub-batch, c300 25 -> 26).  The product saves only its transforms and
+pointwise product at half length; the conversions (n coefficients in, n
+out) stay.  Of the two transforms of length 2n in gpu_poly_reduce, the
+other (rev (Q) = rev (high A) I mod x^(n-1)) cannot wrap: its high
+coefficients are unknown.
+
+First attempt: Rm = low + high - product in one kernel with a thread per
+number (as k_zn_lin): 12 ms per call at c200 11e6 (uncoalesced, 49.8 ms
+in all, more than the transforms saved).  Now two passes of the tiled
+zn_lin (SUB, then ADD of the n - 1 high coefficients): 0.4 ms each.
+
+Stage 2, ms per curve at 2C (S3-1 -> S3-2): -dickson 3: c200 11e6 28.35 ->
+28.04 (-1.1 %), c200 110e6 163.17 -> 163.14 (0.0 %; S3-1's run there was
+noisy: marginal 158.4 vs 160.6 now), c300 11e6 45.83 -> 45.21 (-1.4 %),
+c300 110e6 265.02 -> 260.83 (-1.6 %); default S: c200 11e6 37.84 -> 37.66,
+c200 110e6 323.88 -> 326.33, c300 11e6 62.26 -> 63.02, c300 110e6 545.48
+-> 543.85 (noise level; the larger sub-batch leaves less for the tree
+cache).  Bench QUICK (Q_item2 against Q_item1, default S): stage 2 x0.995
+.. x1.028, headline +0.98 % (stage 1 drifted +0.6 % in the same run).
+Kept: about 1 % at -dickson 3, the primary criterion, and less memory.
+
+Correctness: polyalg_test ALL OK (reduce against GMP long division,
+chains, n = 1 .. 1024); check_suite residues/planted ok; test.gpuecm
+without its 24571-bit case (scratch copy) all ok; check_products PASS
+(17 cells default S, 7 cells -dickson 3).
