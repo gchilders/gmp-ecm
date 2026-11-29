@@ -37,7 +37,7 @@ struct gpu_s1_kc {
 #ifdef GPU_S1_CONST_MIN_L
   static constexpr bool value = L >= GPU_S1_CONST_MIN_L;
 #else
-  static constexpr bool value = !(L == 5 || L == 14 || L == 18 || L == 20);
+  static constexpr bool value = !(L == 5 || L == 14 || L == 16);
 #endif
 };
 

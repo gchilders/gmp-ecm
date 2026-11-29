@@ -291,6 +291,20 @@ main (int argc, char **argv)
   gmp_randinit_default (rs);
   gmp_randseed_ui (rs, 12345);
 
+#ifdef SOLO_ONLY
+  /* nvcc ... -DSOLO_ONLY: the solo even/odd shapes only (quick build) */
+  run_shape<2, true> (1, iters);
+  run_shape<4, true> (1, iters);
+  run_shape<6, true> (1, iters);
+  run_shape<8, true> (1, iters);
+  run_shape<16, true> (1, iters);
+  run_shape<22, true> (1, iters);
+  run_shape<28, true> (1, iters);
+  run_shape<30, true> (1, iters);
+  run_shape<32, true> (1, iters);
+  printf ("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
+  return failures != 0;
+#endif
   run_shape<1, true> (1, iters);
   run_shape<2, true> (1, iters);
   run_shape<3, true> (1, iters);

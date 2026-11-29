@@ -357,3 +357,88 @@ significant; per-L decisions were made from back-to-back A/B runs.
 Correctness: check_suite PASS (full build: residues incl. default shapes
 1x30 at c270 and 1x32 at c300, planted incl. c300 BSGS on solo L = 32,
 test.gpuecm incl. 2^1018-1 / 2^1019-1 on 1x32).
+
+### B. Dedicated Montgomery squaring for solo even L
+
+What: gm_sqr_eo (gpu_mont.cuh, additive; gm_sqr dispatches to it for solo
+even L, -DGM_SOLO_EO_MUL_SQR restores the full product).  It keeps the
+even/odd accumulator layout of gm_mul_eo (all IMAD.WIDE pairs aligned) and
+the interleaved row-by-row reduction, but row r of the square multiplies
+a_r only by the limbs i >= r, the ones above r doubled:
+a^2 = sum_r a_r W^r (a_r W^r + 2 sum_(i>r) a_i W^i).  The doubling comes
+from D = 2a (fits L limbs since a < R/4), with u_(r+1) = D_(r+1) - c_r
+and a_r recomputed from D (one SHF / LOP per row), so no extra registers
+beyond D.  Because the leading products of a row are absent, the two-limb
+shift of the odd accumulator is done by the reduction's chain instead (no
+carry ripple).  The partial sums agree with those of a*a mod W^(r+1), so
+the quotient digits and the result are bit-identical to gm_mul_eo (a, a)
+and every bound of the ladder table is unchanged.  IMAD.WIDE per ladder
+step at L = 22: 8561 -> 7637 (-10.8 %; the 4 squarings save L(L-1)/2
+products each).
+
+gpu_arith_test.cu gained -DSOLO_ONLY (solo L 2..32 only, quick build):
+ALL OK at 8 iterations.  The constant-N table was re-measured with the
+squaring (s1_bench, ns per curve-bit, old sqr = full product with the A
+table; c / g = N from constants / registers):
+
+| L | 4 | 6 | 8 | 10 | 12 | 14 | 16 | 18 | 20 | 22 | 24 | 26 | 28 | 30 | 32 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| old sqr | .116 | .250 | .402 | .635 | .896 | 1.224 | 1.706 | 1.967 | 2.412 | 2.904 | 3.376 | 4.014 | 4.673 | 5.753 | 6.011 |
+| sqr, c | .111 | .216 | .369 | .577 | .819 | 1.162 | 1.518 | 1.698 | 2.084 | 2.609 | 3.044 | 3.586 | 4.194 | 4.735 | 5.325 |
+| sqr, g | .111 | .216 | .369 | .588 | .895 | 1.091 | 1.478 | 1.846 | 2.120 | 2.667 | 3.181 | 3.696 | 4.575 | 5.224 | 5.609 |
+
+-> registers for L = 5, 14, 16 only.  Stage-1 kernel speedup (best new
+vs old): 4-14 % for L 4..32 (L 22: 10 %, L 30: 18 %, L 32: 11 %).  Odd L
+(<= 15) keep gm_sqr_solo (unchanged); the planner still prefers 1x7 and
+1x11 over 1x8 / 1x12 at 60 / 100 digits.  (s1_bench repeats of one
+binary vary by up to ~5 % at 3000 bits; the table rows were run back to
+back.)
+
+Bench `B_sqr` vs `A_solo32`:
+
+     size      B1 |    s1 old    s1 new      x |   c/s old   c/s new      x
+       60   3e+06 |      1.55      1.51  1.027 |   191.893   192.256  1.002
+       60 1.1e+07 |      5.67      5.51  1.029 |    54.664    54.581  0.998
+       60 4.3e+07 |     22.12     21.49  1.029 |    16.807    17.023  1.013
+       60 1.1e+08 |     56.59     54.97  1.030 |     5.345     5.465  1.023
+       60 2.6e+08 |    133.75    129.91  1.030 |     2.477     2.504  1.011
+      100   3e+06 |      3.69      3.60  1.025 |   106.967   109.463  1.023
+      100 1.1e+07 |     13.49     13.17  1.025 |    30.250    30.728  1.016
+      100 4.3e+07 |     52.71     51.43  1.025 |     9.094     9.212  1.013
+      100 1.1e+08 |    134.83    131.55  1.025 |     2.987     3.028  1.014
+      100 2.6e+08 |    318.68    310.92  1.025 |     1.377     1.394  1.012
+      155   3e+06 |      9.03      7.51  1.203 |    53.869    59.224  1.099
+      155 1.1e+07 |     33.02     27.43  1.204 |    14.934    16.394  1.098
+      155 4.3e+07 |    128.99    107.13  1.204 |     4.376     4.854  1.109
+      155 1.1e+08 |    329.98    274.06  1.204 |     1.477     1.614  1.093
+      155 2.6e+08 |    779.92    647.75  1.204 |     0.670     0.736  1.098
+      200   3e+06 |     13.04     11.51  1.132 |    37.994    40.585  1.068
+      200 1.1e+07 |     47.70     42.11  1.133 |    10.294    10.930  1.062
+      200 4.3e+07 |    186.37    164.53  1.133 |     3.045     3.270  1.074
+      200 1.1e+08 |    476.76    420.89  1.133 |     0.990     1.047  1.057
+      200 2.6e+08 |   1126.84    994.77  1.133 |     0.449     0.474  1.055
+      250   3e+06 |     20.88     18.38  1.136 |    25.888    27.749  1.072
+      250 1.1e+07 |     76.44     67.29  1.136 |     7.045     7.545  1.071
+      250 4.3e+07 |    298.72    262.92  1.136 |     2.034     2.192  1.078
+      250 1.1e+08 |    764.19    672.62  1.136 |     0.681     0.725  1.065
+      250 2.6e+08 |   1806.17   1589.74  1.136 |     0.305     0.325  1.067
+      270   3e+06 |     25.60     20.74  1.234 |    22.577    25.361  1.123
+      270 1.1e+07 |     93.78     75.94  1.235 |     6.179     6.947  1.124
+      270 4.3e+07 |    366.50    296.75  1.235 |     1.766     2.013  1.140
+      270 1.1e+08 |    937.62    759.15  1.235 |     0.605     0.677  1.119
+      270 2.6e+08 |   2216.07   1794.25  1.235 |     0.269     0.304  1.129
+      300   3e+06 |     27.04     23.37  1.157 |    21.287    23.091  1.085
+      300 1.1e+07 |     99.04     85.57  1.157 |     5.842     6.344  1.086
+      300 4.3e+07 |    387.03    334.37  1.157 |     1.668     1.829  1.096
+      300 1.1e+08 |    990.13    855.39  1.158 |     0.576     0.626  1.086
+      300 2.6e+08 |   2340.19   2021.73  1.158 |     0.256     0.279  1.089
+    HEADLINE over 35 common cells: 3.0410 -> 3.2846 curves/s, speedup 1.0801x (+8.01%)
+
+Stage 1 x1.13-1.14 at 200/250 digits, x1.20 at 155 (L 18: squaring plus
+the constant N, which now wins there), x1.23 at 270 (L 30, also fewer
+spills), x1.16 at 300; 60/100 digits (odd L, unchanged kernels) +2.5 %,
+i.e. drift.  Headline 3.0410 -> 3.2846 (+8.0 %); vs baseline 2.9036 ->
+3.2846 (+13.1 %).  Stage 2 unchanged (within noise).
+
+Correctness: check_suite PASS (full build: 22 residue comparisons, 12
+planted, test.gpuecm).
