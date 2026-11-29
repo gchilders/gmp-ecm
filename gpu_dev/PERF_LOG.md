@@ -1030,3 +1030,50 @@ Correctness: polyalg_test ALL OK (reduce against GMP long division,
 chains, n = 1 .. 1024); check_suite residues/planted ok; test.gpuecm
 without its 24571-bit case (scratch copy) all ok; check_products PASS
 (17 cells default S, 7 cells -dickson 3).
+
+### S3-3. No transforms of rev(I); products of the values in Z/N
+
+What (gpu_polyalg.cu):
+* (a) The transposed evaluation's first product took T = rev of the
+  coefficients n-1 .. 2n-2 of rev(I) H, with rev(I)'s own transforms
+  (invFprep: a conversion and a transform of length 2n per sub-batch,
+  P 2n words per curve).  Those coefficients reversed are the coefficients
+  0 .. n-1 of I rev(H) (T_m = sum_(j <= m) I_(m-j) H_(n-1-j)), so T is now
+  one product with I's transforms (Iprep, which gpu_poly_reduce has:
+  built from all n coefficients of I now; the reduction's outputs below
+  x^(n-1) do not see I[n-1]) after reversing H instead of the result.
+  invFprep is gone (s2p_bytes: 3 P n words per curve for I and x^n + F
+  instead of 5 P n).  This replaces the planned negmap permutation plus
+  twist of Iprep, which would have needed a new function inside
+  gpu_rns.cu (being rewritten on another track).
+* (c) gpu_poly_prodvals: the products of the n values per curve were
+  length-1 cyclic convolutions in RNS form, level by level (a conversion
+  of every value to P residues and back per level).  Now n - 1 Montgomery
+  products in Z/N (k_zp_prod: runtime-NL CIOS for NL <= 40, a block per
+  chunk of 1024 values, a stride per thread then a tree in shared memory,
+  a second launch over the chunks, the last product also by R^n mod N
+  from the host, so the result is the plain product mod N, below 2N);
+  larger NL keep the RNS path.  polyalg_test checks it against GMP (NL 4
+  .. 40 and 44, n 1 .. 16384, values up to 2N - 1).
+* (b) not done: G - F (mulmod) and the evaluation's two additions per RNS
+  level would have to move into the conversions of gpu_rns.cu (from_z /
+  to_z variants); left to the RNS track to avoid conflicts.  Each is one
+  tiled zn_lin pass (k_zn_lin_t was 1.4 % of the stage-2 kernels at c200
+  11e6 d3, both uses together).
+
+Stage 2, ms per curve at 2C (S3-2 -> S3-3; the freed memory makes the
+sub-batches larger: c200 11e6 d3 38 -> 40, c300 26 -> 27, c300 110e6
+default 5 -> 6): -dickson 3: c200 11e6 28.04 -> 27.41 (-2.2 %), c200 110e6
+163.14 -> 159.82 (-2.0 %), c300 11e6 45.21 -> 44.67 (-1.2 %), c300 110e6
+260.83 -> 258.73 (-0.8 %); default S: c200 11e6 37.66 -> 36.55 (-2.9 %),
+c200 110e6 326.33 -> 316.94 (-2.9 %), c300 11e6 63.02 -> 62.47 (-0.9 %),
+c300 110e6 543.85 -> 558.44 (+2.7 %).  The last is the batch policy: at
+B = 6 the tree cache keeps 3 of 17 levels (551 ms/curve), at B = 5 6
+levels (536 ms/curve, with this code): one more curve is not worth the
+levels it takes (see S3-4).  Bench QUICK (Q_item3 against Q_item2):
+stage 2 x0.96 (c155 and c300 at 110e6, the same effect) .. x1.035,
+headline +0.18 %.
+
+Correctness: polyalg_test ALL OK (incl. the new prodvals test);
+check_suite residues/planted PASS; test.gpuecm without the 24571-bit
+case ok; check_products PASS (17 cells default S, 7 cells -dickson 3).

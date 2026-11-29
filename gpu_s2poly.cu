@@ -163,8 +163,8 @@ gpu_ecm_stage2_poly_fit (const mpz_t N, unsigned long dF)
    *FIXED the part that does not grow with B (an upper bound), the return
    value the bytes per curve.  Per curve: here 7 + l numbers of dF
    coefficients (gpu_ecm_stage2_poly below); gpu_polyalg_create's PA_NTMP
-   scratch of 2 dF, its transforms of I and 1/F (P 2^(l+1) words each),
-   of F (P 2^l) and Tprep (P dF); the RNS scratch reserved for the tree cache (4 P dF);
+   scratch of 2 dF, its transforms of I (P 2^(l+1) words), of x^n + F
+   (P 2^l) and Tprep (P dF); the RNS scratch reserved for the tree cache (4 P dF);
    the roots' numerators, denominators and inversion tree (3 dF numbers of
    gpu_roots_words), constants, and the fixed-base table (window 4 with
    coefficients below 2^(64 |S|), or a wider window within gpu_roots.cu's
@@ -187,7 +187,7 @@ s2p_bytes (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
                                       dev));
   double curve = (7 + std::max (l, 1.0)) * n * nl * 4
                  + 6 * 2 * n * nl * 4
-                 + (l + 1 <= gpu_rns_lg (R) ? 5 * P * n * 4 : 0)
+                 + (l + 1 <= gpu_rns_lg (R) ? 3 * P * n * 4 : 0)
                  + P * n * 4
                  + 4 * P * n * 4
                  + (3 * n + 64 + 9) * rw * 4
