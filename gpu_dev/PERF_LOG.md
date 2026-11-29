@@ -2140,3 +2140,89 @@ Remaining ideas (estimates for stage 2):
 * Inversion: a chunked Montgomery trick (prefix products per thread, one
   tree on M/8 numbers): ~1 % at the target (S5-3's fused level got
   0.1-0.4 %).
+
+### V. Verification of the merged tip (8c5b6b0): `final_identical`
+
+The five tracks (stage 1; stage 2 batch + roots S2; RNS engine S3/S4;
+Z/N levels S3-1..4; -param 1/2 D; roots S5) merged at 8c5b6b0 touched
+disjoint source files (only PERF_LOG.md and bench.py both), so this checks
+that the merged tree is correct with the defaults of the whole campaign
+(param 3, the CPU's choice of S): full kernel-set build (make -j14, 5 min
+45 s), then
+
+* check_suite.sh: PASS (100 s; 22 -param 3 residue comparisons incl. forced
+  shapes, the -param 2 / 1 residue and resume checks, 12 + 9 + 6 planted
+  factors through stage 1, polynomial and BSGS stage 2, test.gpuecm incl.
+  the 24571-bit case);
+* check_products.sh (17 cells: every size at 3e6 and 11e6, 155/200/300 at
+  110e6) at the default S and with EXTRA="-dickson 3", "-power 2",
+  "-dickson 1": PASS, every "Product of G(f_i)" equal to GMP-ECM's CPU
+  stage 2;
+* rns_test, polyalg_test, roots_test (default, ntt, noteam, big): ALL OK.
+
+Nothing failed, so no track needed a fix.  Full bench `final_identical`
+(param 3, default B2 / dF / k / S, the primary benchmark unchanged since
+phase 0) against `baseline`:
+
+```
+old: # label=baseline git=15188ce+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=2.903588 elapsed_s=621 noise_med=0.0038 noise_max=0.0124
+new: # label=final_identical git=8c5b6b0 quick=0 reps=3 s2reps=3 headline_curves_per_s=4.319856 elapsed_s=1236 noise_med=0.0015 noise_max=0.0074
+ size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
+   60   3e+06 |      1.53      1.27  1.202 |      3.69      2.00  1.848 |   191.568   305.736  1.596
+   60 1.1e+07 |      5.58      4.64  1.204 |     12.75      6.31  2.022 |    54.538    91.361  1.675
+   60 4.3e+07 |     21.80     18.10  1.205 |     37.50     19.41  1.932 |    16.863    26.663  1.581
+   60 1.1e+08 |     55.76     46.29  1.205 |    126.00     45.22  2.787 |     5.502    10.928  1.986
+   60 2.6e+08 |    131.79    109.40  1.205 |    270.00     99.68  2.709 |     2.489     4.783  1.922
+  100   3e+06 |      3.92      2.95  1.332 |      5.60      3.32  1.686 |   105.049   159.641  1.520
+  100 1.1e+07 |     14.32     10.74  1.333 |     19.56     10.55  1.854 |    29.509    46.955  1.591
+  100 4.3e+07 |     55.92     41.95  1.333 |     57.13     32.55  1.755 |     8.845    13.424  1.518
+  100 1.1e+08 |    143.06    107.30  1.333 |    201.51     80.44  2.505 |     2.902     5.327  1.835
+  100 2.6e+08 |    338.12    253.59  1.333 |    408.51    174.86  2.336 |     1.339     2.334  1.743
+  155   3e+06 |      8.75      6.72  1.301 |      9.44      6.42  1.470 |    54.975    76.064  1.384
+  155 1.1e+07 |     32.00     24.54  1.304 |     33.82     22.05  1.533 |    15.194    21.461  1.412
+  155 4.3e+07 |    125.01     95.83  1.305 |     99.38     66.74  1.489 |     4.456     6.151  1.380
+  155 1.1e+08 |    319.80    245.12  1.305 |    343.76    155.69  2.208 |     1.507     2.495  1.656
+  155 2.6e+08 |    755.87    579.34  1.305 |    714.02    330.30  2.162 |     0.680     1.099  1.616
+  200   3e+06 |     13.16     10.30  1.278 |     13.19      8.22  1.605 |    37.948    53.999  1.423
+  200 1.1e+07 |     48.17     37.67  1.279 |     49.38     31.13  1.586 |    10.252    14.535  1.418
+  200 4.3e+07 |    188.19    147.14  1.279 |    141.38     93.79  1.507 |     3.034     4.151  1.368
+  200 1.1e+08 |    481.43    376.41  1.279 |    534.76    211.78  2.525 |     0.984     1.700  1.728
+  200 2.6e+08 |   1137.88    889.65  1.279 |   1116.52    466.00  2.396 |     0.444     0.738  1.663
+  250   3e+06 |     21.00     16.73  1.255 |     17.72     12.08  1.466 |    25.829    34.700  1.343
+  250 1.1e+07 |     76.89     61.24  1.256 |     64.88     46.81  1.386 |     7.054     9.255  1.312
+  250 4.3e+07 |    300.47    239.26  1.256 |    193.25    125.34  1.542 |     2.025     2.743  1.354
+  250 1.1e+08 |    768.67    612.07  1.256 |    707.26    317.65  2.227 |     0.678     1.076  1.587
+  250 2.6e+08 |   1816.77   1446.64  1.256 |   1478.02    692.34  2.135 |     0.304     0.468  1.540
+  270   3e+06 |     30.69     19.26  1.593 |     18.69     13.05  1.432 |    20.252    30.951  1.528
+  270 1.1e+07 |    112.36     70.49  1.594 |     68.13     50.38  1.352 |     5.541     8.273  1.493
+  270 4.3e+07 |    439.05    275.42  1.594 |    200.01    155.71  1.284 |     1.565     2.319  1.482
+  270 1.1e+08 |   1123.20    704.58  1.594 |    720.02    367.00  1.962 |     0.543     0.933  1.720
+  270 2.6e+08 |   2654.72   1665.28  1.594 |   1496.04    847.67  1.765 |     0.241     0.398  1.652
+  300   3e+06 |     34.12     23.30  1.464 |     20.01     15.74  1.271 |    18.476    25.618  1.387
+  300 1.1e+07 |    124.95     85.32  1.464 |     71.82     56.23  1.277 |     5.082     7.064  1.390
+  300 4.3e+07 |    488.28    333.42  1.464 |    211.39    165.39  1.278 |     1.429     2.005  1.403
+  300 1.1e+08 |   1249.16    852.96  1.464 |    744.52    493.42  1.509 |     0.502     0.743  1.481
+  300 2.6e+08 |   2952.43   2015.98  1.465 |   1561.54   1031.84  1.513 |     0.222     0.328  1.481
+HEADLINE over 35 common cells: 2.9036 -> 4.3199 curves/s, speedup 1.4878x (+48.78%)
+```
+
+Headline **2.9036 -> 4.3199 curves/s (x1.488, +48.8 %)**, with identical
+results (same curves, same B2, dF, k and S, residues and stage-2 values
+checked above).  Weighted over the cells stage 1 is x1.359 and stage 2
+x1.651 faster.  Per size (geometric mean over the five B1 levels; stage 1
+has the same ratio at every level):
+
+| digits | shape (curves) | stage 1 | stage 2 (range) | curves/s (range) |
+|---|---|---|---|---|
+| 60 | 1x7 (35328) | x1.204 | x2.23 (1.85-2.79) | x1.74 (1.58-1.99) |
+| 100 | 1x11 (23552) | x1.333 | x2.00 (1.69-2.51) | x1.64 (1.52-1.84) |
+| 155 | 1x17 (11776) | x1.304 | x1.74 (1.47-2.21) | x1.49 (1.38-1.66) |
+| 200 | 1x21 (11776) | x1.279 | x1.88 (1.51-2.53) | x1.51 (1.37-1.73) |
+| 250 | 1x27 (11776) | x1.256 | x1.72 (1.39-2.23) | x1.42 (1.31-1.59) |
+| 270 | 1x29 (11776) | x1.594 | x1.54 (1.28-1.96) | x1.57 (1.48-1.72) |
+| 300 | 1x32 (11776) | x1.464 | x1.37 (1.27-1.51) | x1.43 (1.39-1.48) |
+
+Against S5_final (5c067aa, before S4-6) +0.86 % (S4-6's c60/c100 to_z
+kernels plus noise).  Factors per hour (tlevel.py, same p in both since
+nothing that sets the probability changed): baseline 1.0050 ->
+final_identical 1.4952 (x1.488, the same ratio as curves/s).
