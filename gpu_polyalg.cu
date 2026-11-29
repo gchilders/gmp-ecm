@@ -32,7 +32,8 @@
  * - A mod F for deg A <= 2n-2: rev(Q) = rev(high A) I mod x^(n-1), then
  *   R = low(A) - low(Q F), F's leading term not contributing below x^n;
  * - transposed multipoint evaluation (polyeval_tellegen): T = rev of the
- *   coefficients n-1 .. 2n-2 of invF H, invF = rev(I); then down the tree,
+ *   coefficients n-1 .. 2n-2 of rev(I) H, which are the coefficients
+ *   0 .. n-1 of I rev(H) (no transforms of rev(I)); then down the tree,
  *   a node's values b (k of them, children L and R of degree k/2) become
  *   MP(R, b) + b[k/2 ..] for L's half and MP(L, b) + b[k/2 ..] for R's,
  *   MP(a, b)[i] = sum_j a_j b_(i+j), the middle product: entries
@@ -60,9 +61,10 @@ struct gpu_polyalg {
   int l, nl;
   const uint32_t *d_N;
   uint32_t *d_N2, *d_one;
+  uint32_t *d_Rn, np0;              /* R^n mod N (R = 2^(32 NL)), -1/N mod 2^32 */
   uint32_t *t[PA_NTMP];             /* scratch, 2n B numbers each */
   const uint32_t *F;                /* from gpu_poly_prepare */
-  uint32_t *Iprep, *Fprep, *invFprep;
+  uint32_t *Iprep, *Fprep;           /* I at length 2n, x^n + F at n */
   uint32_t *Tprep;                  /* B P n words: an operand's transforms
                                        (gpu_poly_inverse, gpu_poly_tpeval) */
   /* product tree levels up to degree lowmax by lowmul (gpu_polyalg_lowmul) */
@@ -277,6 +279,97 @@ k_zn_reduce (uint32_t *xs, size_t count, const uint32_t *N, int nl)
     }
 }
 
+/* ---- products of the values (gpu_poly_prodvals) ------------------------ */
+
+/* numbers of at most ZP_MAXNL limbs take the Z/N products below; larger
+   ones length-1 convolutions in RNS form */
+#define ZP_MAXNL 40
+#define ZP_TPB 128
+
+/* r = a b / R mod N (R = 2^(32 NL)), a, b below 2N: r below N + 4N^2/R <
+   2N (16 N <= R); R may alias a or b */
+static __device__ void
+zp_mont (uint32_t *r, const uint32_t *a, const uint32_t *b, const uint32_t *N,
+         uint32_t np0, int nl)
+{
+  uint32_t t[ZP_MAXNL + 2];
+  for (int j = 0; j < nl + 2; j++)
+    t[j] = 0;
+  for (int i = 0; i < nl; i++)
+    {
+      const uint64_t bi = b[i];
+      uint64_t c = 0;
+      for (int j = 0; j < nl; j++)
+        {
+          c += t[j] + a[j] * bi;
+          t[j] = (uint32_t) c;
+          c >>= 32;
+        }
+      c += t[nl];
+      t[nl] = (uint32_t) c;
+      t[nl + 1] = (uint32_t) (c >> 32);
+      const uint64_t m = (uint32_t) (t[0] * np0);
+      c = (t[0] + m * N[0]) >> 32;
+      for (int j = 1; j < nl; j++)
+        {
+          c += t[j] + m * N[j];
+          t[j - 1] = (uint32_t) c;
+          c >>= 32;
+        }
+      c += t[nl];
+      t[nl - 1] = (uint32_t) c;
+      t[nl] = t[nl + 1] + (uint32_t) (c >> 32);
+    }
+  for (int j = 0; j < nl; j++)
+    r[j] = t[j];
+}
+
+/* Montgomery product of the CS numbers of each chunk (chunk x of item y at
+   v + (y VS + x CS) numbers) into out[y G + x], G = gridDim.x: each of the
+   threads multiplies a stride of the chunk, then a tree in shared memory.
+   With RN (G = 1): the result times RN / R. */
+__global__ void
+k_zp_prod (uint32_t *out, const uint32_t *v, size_t vs, size_t cs,
+           const uint32_t *N, uint32_t np0, int nl, const uint32_t *Rn)
+{
+  __shared__ uint32_t sm[ZP_TPB * ZP_MAXNL];
+  const int tid = threadIdx.x, T = blockDim.x;
+  const uint32_t *base = v + ((size_t) blockIdx.y * vs
+                              + (size_t) blockIdx.x * cs) * nl;
+  uint32_t acc[ZP_MAXNL], x[ZP_MAXNL];
+  for (int j = 0; j < nl; j++)
+    acc[j] = base[(size_t) tid * nl + j];
+  for (size_t i = tid + T; i < cs; i += T)
+    {
+      for (int j = 0; j < nl; j++)
+        x[j] = base[i * nl + j];
+      zp_mont (acc, acc, x, N, np0, nl);
+    }
+  for (int j = 0; j < nl; j++)
+    sm[tid * nl + j] = acc[j];
+  __syncthreads ();
+  for (int h = T / 2; h >= 1; h /= 2)
+    {
+      if (tid < h)
+        {
+          for (int j = 0; j < nl; j++)
+            x[j] = sm[(tid + h) * nl + j];
+          zp_mont (acc, acc, x, N, np0, nl);
+          for (int j = 0; j < nl; j++)
+            sm[tid * nl + j] = acc[j];
+        }
+      __syncthreads ();
+    }
+  if (tid == 0)
+    {
+      if (Rn != NULL)
+        zp_mont (acc, acc, Rn, N, np0, nl);
+      uint32_t *o = out + ((size_t) blockIdx.y * gridDim.x + blockIdx.x) * nl;
+      for (int j = 0; j < nl; j++)
+        o[j] = acc[j];
+    }
+}
+
 static unsigned
 blocks_for (size_t items)
 {
@@ -373,6 +466,27 @@ gpu_polyalg_create (gpu_rns *R, size_t n, int B)
       c = N[w] >> 31;
     }
   one[0] = 1;
+  {
+    /* R^n mod N for gpu_poly_prodvals' n - 1 Montgomery products */
+    mpz_t z, r;
+    mpz_inits (z, r, NULL);
+    mpz_import (z, nl, -1, 4, 0, 0, N.data ());
+    mpz_set_ui (r, 2);
+    mpz_t e;
+    mpz_init_set_ui (e, n);
+    mpz_mul_ui (e, e, 32 * (unsigned long) nl);
+    mpz_powm (r, r, e, z);
+    std::vector<uint32_t> h (nl, 0);
+    mpz_export (h.data (), NULL, -1, 4, 0, 0, r);
+    CUDA_CHECK (cudaMalloc ((void **) &A->d_Rn, nl * 4));
+    CUDA_CHECK (cudaMemcpy (A->d_Rn, h.data (), nl * 4, cudaMemcpyHostToDevice));
+    A->dev.push_back (A->d_Rn);
+    uint32_t inv = 1;                 /* N[0]^-1 mod 2^32 (Newton) */
+    for (int i = 0; i < 5; i++)
+      inv *= 2 - N[0] * inv;
+    A->np0 = 0 - inv;
+    mpz_clears (z, r, e, NULL);
+  }
   CUDA_CHECK (cudaMalloc ((void **) &A->d_N2, nl * 4));
   CUDA_CHECK (cudaMalloc ((void **) &A->d_one, nl * 4));
   CUDA_CHECK (cudaMemcpy (A->d_N2, N2.data (), nl * 4, cudaMemcpyHostToDevice));
@@ -385,16 +499,15 @@ gpu_polyalg_create (gpu_rns *R, size_t n, int B)
       A->dev.push_back (A->t[i]);
     }
   A->F = NULL;
-  A->Iprep = A->Fprep = A->invFprep = NULL;
+  A->Iprep = A->Fprep = NULL;
   if (A->l + 1 <= gpu_rns_lg (R))
     {
       /* gpu_poly_prepare's transforms, now so that gpu_polyalg_treecache
          budgets with them */
       const size_t words = (size_t) B * gpu_rns_primes (R) << (A->l + 1);
-      CUDA_CHECK (cudaMalloc ((void **) &A->Iprep, 3 * words * 4));
+      CUDA_CHECK (cudaMalloc ((void **) &A->Iprep, 3 * words / 2 * 4));
       A->dev.push_back (A->Iprep);
       A->Fprep = A->Iprep + words;
-      A->invFprep = A->Fprep + words;
     }
   CUDA_CHECK (cudaMalloc ((void **) &A->Tprep,
                           (size_t) gpu_rns_primes (R) * n * B * 4));
@@ -548,16 +661,19 @@ gpu_poly_prepare (gpu_polyalg *A, const uint32_t *F, const uint32_t *I)
   const size_t words = (size_t) B * P << lg;
   if (A->Iprep == NULL)
     {
-      CUDA_CHECK (cudaMalloc ((void **) &A->Iprep, 3 * words * 4));
+      CUDA_CHECK (cudaMalloc ((void **) &A->Iprep, 3 * words / 2 * 4));
       A->dev.push_back (A->Iprep);
       A->Fprep = A->Iprep + words;
-      A->invFprep = A->Fprep + words;
     }
   A->F = F;
-  gpu_rns_prep (A->R, A->Iprep, I, n, n - 1 > 0 ? n - 1 : 1, lg, B);
-  gpu_rns_prep (A->R, A->Fprep, F, n, n, lg, B);
-  zn_rev (A, A->t[0], n, I, n, n, B);             /* invF = rev (I) */
-  gpu_rns_prep (A->R, A->invFprep, A->t[0], n, n, lg, B);
+  /* all n coefficients of I: gpu_poly_reduce uses the low n - 1 (its
+     outputs below x^(n-1) do not see I[n-1]), gpu_poly_tpeval all */
+  gpu_rns_prep (A->R, A->Iprep, I, n, n, lg, B);
+  /* x^n + F at length n (x^n = 1 there): F with 1 added to its constant
+     term, for gpu_poly_reduce's cyclic product */
+  zn_copy (A, A->t[0], F, n * B);
+  zn_lin (A, A->t[0], n, A->t[0], n, A->d_one, 0, 1, B, ZN_ADD);
+  gpu_rns_prep (A->R, A->Fprep, A->t[0], n, n, lg - 1, B);
 }
 
 void
@@ -577,8 +693,14 @@ gpu_poly_reduce (gpu_polyalg *A, uint32_t *Rm, const uint32_t *A2)
   gpu_rns_conv (A->R, rq, n, 0, n - 1, ra, n, n - 1, NULL, 1, 0, A->Iprep,
                 lg, B);
   zn_rev (A, Q, n, rq, n, n - 1, B);
-  gpu_rns_conv (A->R, QF, n, 0, n, Q, n, n - 1, NULL, 1, 0, A->Fprep, lg, B);
+  /* A = Q (x^n + F) + Rm with deg Q <= n - 2: the cyclic product of
+     length n of Q and x^n + F is low (Q F) + Q + high (Q F), and
+     high (Q F) = high (A) - Q, so Rm = low (A) + high (A) - that product
+     (as GMP-ECM's ntt_PrerevertDivision): length n instead of 2n */
+  gpu_rns_conv (A->R, QF, n, 0, n, Q, n, n - 1, NULL, 1, 0, A->Fprep, lg - 1,
+                B);
   zn_lin (A, Rm, n, A2, 2 * n, QF, n, n, B, ZN_SUB);
+  zn_lin (A, Rm, n, Rm, n, A2 + n * nl, 2 * n, n - 1, B, ZN_ADD);
 }
 
 void
@@ -602,9 +724,39 @@ void
 gpu_poly_prodvals (gpu_polyalg *A, uint32_t *out, uint32_t *vals)
 {
   const int nl = A->nl, B = A->B;
+  const size_t n = A->n;
+  if (n == 1)
+    {
+      zn_copy (A, out, vals, B);
+      return;
+    }
+  if (nl <= ZP_MAXNL)
+    {
+      /* n - 1 Montgomery products per polynomial (chunks of 1024, then
+         the chunks' results), the last also times R^n */
+      gpu_rns_prof_begin ();
+      const size_t cs = std::min (n, (size_t) 1024);
+      const unsigned G = (unsigned) (n / cs);
+      const int T = (int) std::min (cs, (size_t) ZP_TPB);
+      if (G == 1)
+        k_zp_prod<<<dim3 (1, B), T>>> (out, vals, n, n, A->d_N, A->np0, nl,
+                                       A->d_Rn);
+      else
+        {
+          k_zp_prod<<<dim3 (G, B), T>>> (A->t[0], vals, n, cs, A->d_N,
+                                         A->np0, nl, NULL);
+          CUDA_CHECK (cudaGetLastError ());
+          k_zp_prod<<<dim3 (1, B), (int) std::min ((size_t) G,
+                                                   (size_t) ZP_TPB)>>> (
+              out, A->t[0], G, G, A->d_N, A->np0, nl, A->d_Rn);
+        }
+      CUDA_CHECK (cudaGetLastError ());
+      gpu_rns_prof_end ();
+      return;
+    }
   /* products of pairs, as cyclic convolutions of length 1, level by level
      (a level's pairs never straddle two polynomials) */
-  size_t cnt = A->n;
+  size_t cnt = n;
   uint32_t *cur = vals;
   int ping = 0;
   while (cnt > 1)
@@ -615,8 +767,6 @@ gpu_poly_prodvals (gpu_polyalg *A, uint32_t *out, uint32_t *vals)
       cur = dst;
       cnt /= 2;
     }
-  if (A->n == 1)
-    zn_copy (A, out, vals, B);
 }
 
 void
@@ -631,10 +781,11 @@ gpu_poly_tpeval (gpu_polyalg *A, uint32_t *vals, const uint32_t *H,
       zn_copy (A, vals, H, nb);
       return;
     }
-  /* T = rev of the coefficients n-1 .. 2n-2 of invF H */
-  gpu_rns_conv (A->R, U, n, n - 1, n, H, n, n, NULL, 1, 0, A->invFprep,
-                l + 1, B);
-  zn_rev (A, T, n, U, n, n, B);
+  /* T = rev of the coefficients n-1 .. 2n-2 of rev(I) H: T_m =
+     sum_(j <= m) I_(m-j) H_(n-1-j), the coefficients 0 .. n-1 of
+     I rev(H) */
+  zn_rev (A, U, n, H, n, n, B);
+  gpu_rns_conv (A->R, T, n, 0, n, U, n, n, NULL, 1, 0, A->Iprep, l + 1, B);
   for (int t = 0; t < l; t++)
     {
       const size_t k = n >> t, half = k / 2, nodes = nb / k;

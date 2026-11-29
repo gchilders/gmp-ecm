@@ -163,8 +163,8 @@ gpu_ecm_stage2_poly_fit (const mpz_t N, unsigned long dF)
    *FIXED the part that does not grow with B (an upper bound), the return
    value the bytes per curve.  Per curve: here 7 + l numbers of dF
    coefficients (gpu_ecm_stage2_poly below); gpu_polyalg_create's PA_NTMP
-   scratch of 2 dF, its transforms of 1/F, F (3 P 2^(l+1) words) and
-   Tprep (P dF); the RNS scratch reserved for the tree cache (4 P dF);
+   scratch of 2 dF, its transforms of I (P 2^(l+1) words), of x^n + F
+   (P 2^l) and Tprep (P dF); the RNS scratch reserved for the tree cache (4 P dF);
    the roots' numerators, denominators and inversion tree (3 dF numbers of
    gpu_roots_words), constants, and the fixed-base table (window 4 with
    coefficients below 2^(64 |S|), or a wider window within gpu_roots.cu's
@@ -187,7 +187,7 @@ s2p_bytes (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
                                       dev));
   double curve = (7 + std::max (l, 1.0)) * n * nl * 4
                  + 6 * 2 * n * nl * 4
-                 + (l + 1 <= gpu_rns_lg (R) ? 3 * P * 2 * n * 4 : 0)
+                 + (l + 1 <= gpu_rns_lg (R) ? 3 * P * n * 4 : 0)
                  + P * n * 4
                  + 4 * P * n * 4
                  + (3 * n + 64 + 9) * rw * 4
@@ -261,16 +261,17 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
       return ECM_ERROR;
     }
 
-  /* the low levels of the product trees in Z/N: each costs D + 1 products
-     per coefficient, against two conversions and transforms through RNS
-     (GMPECM_S2POLY_LOWMAX overrides) */
+  /* the low levels of the product trees in Z/N, up to the degree where
+     the transforms through RNS take over (gpu_roots_zn_max;
+     GMPECM_S2POLY_LOWMAX and GMPECM_S2POLY_MPMAX override) */
   {
+    const size_t zmax = gpu_roots_zn_max (RT);
     const char *env = getenv ("GMPECM_S2POLY_LOWMAX");
     gpu_polyalg_lowmul (PA, gpu_roots_tree, RT,
-                        env != NULL ? (size_t) atoi (env) : 16);
+                        env != NULL ? (size_t) atoi (env) : zmax);
     env = getenv ("GMPECM_S2POLY_MPMAX");
     gpu_polyalg_lowmp (PA, gpu_roots_mp, RT,
-                       env != NULL ? (size_t) atoi (env) : 16);
+                       env != NULL ? (size_t) atoi (env) : zmax);
   }
 
   const size_t bytes = (size_t) B * dF * nl * 4;
