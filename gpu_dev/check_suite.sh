@@ -5,7 +5,8 @@
 #  residues  stage-1 residues of -gpu (fixed sigma, B1 = 2e4, several sizes
 #            60-300 digits and forced kernel shapes) equal to the CPU's
 #            ecm -param 3 residues; the same for -gpu -param 2 and 1,
-#            and resumed -param 2 / 1 batches                     (~2 min)
+#            resumed -param 2 / 1 batches, and the -gpu default (no
+#            -param: -param 2 curves, random sigma)               (~2 min)
 #  planted   planted ~25-digit factors found by -gpu end to end in stage 1,
 #            in stage 2 (polynomial) and in stage 2 (-gpubsgs), as
 #            recorded in gpu_dev/check/planted.tsv, and for -param 2 / 1
@@ -13,10 +14,10 @@
 #  products  check_products.sh on a few cells, in both of its modes: the
 #            -gpu defaults (-param 2, the GPU's own Brent-Suyama degree)
 #            and the old ones (-param 3, the CPU's choice of S): GPU
-#            stage-2 values equal to the CPU's                    (~3 min)
-#  gpuecm    the repository's test.gpuecm                     (~25 s)
+#            stage-2 values equal to the CPU's                  (~45 s)
+#  gpuecm    the repository's test.gpuecm                   (~3 min)
 #
-# Default: all four (~7 min).  ECM=path overrides the binary (./ecm).
+# Default: all four (~5 min).  ECM=path overrides the binary (./ecm).
 # GPU_LOCK=FILE: every GPU run holds flock FILE (a GPU shared with other
 # jobs), test.gpuecm as a whole.
 set -e

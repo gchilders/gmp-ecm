@@ -88,8 +88,9 @@ It will compute both step 1 and step 2 on the GPU.
 
 Step 2 on the GPU is GMP-ECM's own FFT continuation (the same polynomials and
 the same numbers as its step 2 on the CPU: the same "Product of G(f_i)" at
--v -v -v, the same factors), with its default B2 and Brent-Suyama polynomial,
-for inputs up to 98300 bits.  It always uses the parameters of GMP-ECM's NTT
+-v -v -v, the same factors, for the same Brent-Suyama polynomial), with
+GMP-ECM's default B2 and the GPU's own default Brent-Suyama polynomial (see
+below), for inputs up to 98300 bits.  It always uses the parameters of GMP-ECM's NTT
 step 2 (dF a power of 2), lowered if needed to fit the GPU memory; to compare
 with the CPU above 1920 bits, give the CPU run "-ntt".
 
@@ -107,27 +108,64 @@ continuation and the usual default B2), add "-cpustage2":
 
   $ echo "(2^835+1)/33" | ./ecm -gpu -cpustage2 1e4
 
-The GPU code takes the batch parametrizations "-param 3" (the default with
--gpu), "-param 2" and "-param 1", with sigmas below 2^32:
+The GPU code takes the batch parametrizations "-param 2" (the default with
+-gpu), "-param 3" and "-param 1", with sigmas below 2^32:
 
-  $ echo "(2^835+1)/33" | ./ecm -gpu -param 2 1e6
+  $ echo "(2^835+1)/33" | ./ecm -gpu 1e6                  (-param 2)
   $ echo "(2^835+1)/33" | ./ecm -gpu -sigma 2:1000 1e6
+  $ echo "(2^835+1)/33" | ./ecm -gpu -param 3 1e6         (the old default)
 
--param 3 has a 32-bit curve constant, so each step 1 ladder step multiplies
-by it with a single row; -param 2 (curves with a torsion point of order 6)
-has a full-size constant, one more full product per step (step 1 11-14%
-slower), but by GMP-ECM's own model ("ecm -v", expected number of curves)
-each curve is about 1.2 times as likely to find a factor: measured on an
-RTX 3070 for 60-300 digit inputs at B1 = 3e6..260e6, -param 2 finds about
-13% more factors per hour than -param 3, so it is the better choice for
-long runs.  -param 1 (d a square) costs two rows per step (step 1 about 2%
-slower) and is about 1.04 times as likely (+3% factors per hour).  See
-gpu_dev/PERF_LOG.md (entry D).  -param 1 and 2 run up to 24572 bits (no wide or
-NTT step 1 kernels for them); the residues are exactly those of the CPU's
-"ecm -param 2 -sigma 2:S" (or 1:S).  Save files record the parametrization
-(PARAM=2), and -resume puts lines of the same parametrization into one GPU
-batch.  Adding -DGPU_NO_PARAM12 to NVCCFLAGS in the Makefile leaves their
-kernels out (about a fifth of the kernel-set compile time).
+-param 2 (curves with a torsion point of order 6) has a full-size curve
+constant, one more full product per step 1 ladder step than -param 3 (whose
+32-bit constant takes a single row): step 1 is 11-14% slower, but by
+GMP-ECM's own model ("ecm -v", expected number of curves) each curve is
+about 1.2 times as likely to find a factor.  Measured on an RTX 3070 for
+60-300 digit inputs at B1 = 3e6..260e6, -param 2 finds about 13% more
+factors per hour than -param 3, so it is the default.  -param 1 (d a
+square) costs two rows per step (step 1 about 2% slower) and is about 1.04
+times as likely (+3% factors per hour).  See gpu_dev/PERF_LOG.md (entries D
+and E).
+
+-param 1 and 2 run up to 24572 bits (no wide or NTT step 1 kernels for
+them).  Above that the default is -param 3, with the message "GPU: using
+-param 3 (...)" (also when GMPECM_GPU_KERNEL forces a shape without -param 2
+kernels, or the build has none); an explicit "-param 2" there is an error.
+"-param 3" or "-sigma 3:S" gives exactly the curves and results of the
+earlier default.  The residues are exactly those of the CPU's
+"ecm -param 2 -sigma 2:S" (or 1:S, 3:S), and the "Using B1=..." line
+prints the parametrization (sigma=2:...).  Save files record it (PARAM=2),
+and -resume puts lines of the same parametrization into one GPU batch.
+Adding -DGPU_NO_PARAM12 to NVCCFLAGS in the Makefile leaves the -param 1/2
+kernels out (about a fifth of the kernel-set compile time); -gpu then
+defaults to -param 3.
+
+The Brent-Suyama polynomial of the GPU's FFT step 2 (when neither -power
+nor -dickson is given) is the GPU's own choice, by the length B2 - B2min of
+step 2: x^1 below 1e7, x^2 below 1e8, Dickson(3) below 5e11, Dickson(6)
+above.  GMP-ECM's CPU choice (which -cpustage2, -gpubsgs and CPU runs keep)
+is the same below 1e9, then Dickson(6) below 1e10, Dickson(12) below 3e11
+and Dickson(30) above.  On the GPU the roots of the polynomials (S curve
+additions each) are a larger part of step 2 than on the CPU, so a lower
+degree gives more factors per hour: at -param 2, 60-300 digits, B1 = 3e6 ..
+260e6, about 7% more than with the CPU's choice (gpu_dev/PERF_LOG.md,
+entry E).  The "Using B1=..." line prints the polynomial used.  To get the
+earlier GPU default (the CPU's choice), give it explicitly, e.g. at the
+default B2: -dickson 6 for B1 = 3e6 (B2 - B1 below 1e10), -dickson 12 for
+11e6 and 43e6 (below 3e11), -dickson 30 for 110e6 and above; with
+"-param 3" as well that gives exactly the results of the earlier default.
+
+The default B2 is GMP-ECM's (and dF, k with it).  Measured at the new
+defaults (gpu_dev/PERF_LOG.md, entry E), it is also the best single
+choice over 60-300 digits and B1 = 3e6..260e6: 0.5, 2 and 4 times the
+default give 4.5%, 1.1% and 5.5% fewer factors per hour.  For B1 >= 110e6
+on inputs of 200 digits or more, twice the default B2 gives about 1-3%
+more (close to the measurement noise), e.g.
+
+  $ ./ecm -gpu 110e6 1.6e12 < c200          (default B2 7.8e11)
+  $ ./ecm -gpu 260e6 6.4e12 < c200          (default B2 3.2e12)
+
+while inputs of 60-100 digits at B1 <= 43e6 do up to 5% better with half
+the default B2.
 
 You can save the end of step 1 with "-save" and resume it later, on the GPU
 too:
@@ -156,9 +194,8 @@ Moreover, you can use GMP-ECM option "-v" (verbose) to see the properties of the
 GPU on which the code is run.
 
 The option "-gpucurves n" forces GMP-ECM to compute n curves in parallel on the
-GPU. By default, the number of curves is choose to fill completly the GPU. The
-number of curves must be a multiple of the number of curves by multiprocessors
-(which depend on the GPU) or else it would be rounded to the next multiple.
+GPU. By default, the number of curves is chosen to fill the GPU. A given
+number of curves is rounded up to a multiple of 32.
 
 Inputs of any size up to 262140 bits run without recompiling.  Up to 98300
 bits, numbers are held as n 32-bit limbs spread over TPI threads per curve

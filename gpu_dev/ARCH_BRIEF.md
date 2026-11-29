@@ -2,6 +2,30 @@
 
 Scope: branch perf-loop, HEAD 15188ce. File:line refs are repo-relative (/home/harryw/gmp-ecm).
 Everything below was read from source, the docs and commit messages; nothing was run.
+
+**Update at the end of the campaign (after 9385a94; read with gpu_dev/PERF_LOG.md,
+whose "Summary" lists what changed).**  The line numbers below are those of
+15188ce and have moved.  What is stale in the text below:
+- -param 1 and 2 run on the GPU (entry D), and with -gpu the default
+  parametrization is now -param 2 (gpu_ecm in cudawrapper.c: -param 3 when the
+  input is above 24572 bits, the build has no -param 1/2 kernels, or
+  GMPECM_GPU_KERNEL forces an NTT / wide shape; gpu_ecm_stage1_param_unsupported
+  in gpu_stage1.cu).  main.c resets params->param for each new number.
+- The polynomial GPU stage 2 has its own default Brent-Suyama degree when no
+  -power / -dickson is given (gpu_choose_S, cudawrapper.c; see PERF_LOG entry E);
+  -cpustage2, -gpubsgs and CPU runs keep GMP-ECM's choose_S (BSGS: S = 1).  The
+  "Using B1=..." line of a polynomial GPU stage 2 prints the S it uses.
+- Solo stage-1 kernels go to L = 32 (GPU_SOLO_MAX_L / GPU_SOLO_ODD_MAX_L 32,
+  kernel sets gpu_kset_20/21), even/odd products and squarings for all solo L,
+  N from kernel parameters (entries A-C2).
+- Stage 2: sub-batches sized by device memory (S2-A), solo and team roots kernels
+  (gpu_roots_solo*.cu, gpu_roots_team.cu; S2-B, S5), lazy Z/N levels (S3-1),
+  a rewritten RNS engine (S3, S4).
+- Benchmarks: gpu_dev/bench_suite.sh (curves/s, pins -sigma 3:1000 and, through
+  bench.py's SMODE cpu, the CPU's choice of S) and gpu_dev/bench/tlevel.py
+  (factors per hour; `--measure L --param 2 --smode gpu` measures the GPU defaults).
+  Gates: gpu_dev/check_suite.sh, gpu_dev/check_products.sh (both test the new
+  and the old defaults).
 Figures quoted from gpu_dev/poly_stage2_design.md are the authors' A10 measurements, not re-checked.
 
 ## 1. Call flow

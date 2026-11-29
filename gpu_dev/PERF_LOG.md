@@ -4,6 +4,137 @@ Machine: RTX 3070 8 GB (sm_86, 46 SMs, ~1.95 GHz under load), 16 CPU threads,
 CUDA 12.8, GMP 6.3.0.  Goal: less time per curve for 60-300 digit inputs at
 the B1 levels used for 40-70 digit factors (150-300 digits weighted most).
 
+## Summary
+
+End result on this machine (60-300 digit inputs, B1 = 3e6 .. 260e6; the
+benchmark and both metrics are defined in "Benchmark definition" below):
+
+* **Same results, faster** (`final_identical`, the merged tip 8c5b6b0;
+  -param 3 and the CPU's choice of S, exactly the baseline's computation):
+  **2.9036 -> 4.3199 curves/s (x1.488)**; stage 1 x1.36 and stage 2 x1.65
+  weighted.  Residues, planted factors and every stage-2 "Product of
+  G(f_i)" checked equal to GMP-ECM's CPU code (section V).
+* **New -gpu defaults** (`final_defaults`: -param 2 and the GPU's own
+  Brent-Suyama degree, entry E): **1.0050 -> 1.7817 factors per hour
+  (x1.773)** against the baseline, x1.192 against `final_identical`
+  (1.4952); every cell gains.  Factors per hour rests on GMP-ECM's
+  probability model (rho.c, with ecm.c's smoothness corrections per
+  parametrization and its Brent-Suyama model: the "expected number of
+  curves" of ecm -v), which nothing here re-derives; curves/s of the new
+  defaults (4.5374) is not comparable, since they change the probability
+  per curve.
+
+### Accepted changes, in order
+
+(Headline = curves/s of the primary bench, before -> after, against the
+bench the track started from; f/h = factors per hour.  "s1" / "s2":
+stage-1 / stage-2 time per curve, x = speedup.)
+
+| # | track | what (commits) | why | headline | s1 / s2 | correctness evidence |
+|---|---|---|---|---|---|---|
+| 1 | stage 2 | S2-A: sub-batch sized by device memory (40fe02b) | 2^18/dF curves per sub-batch left the GPU idle | 2.9036 -> 3.1354 (+8.0 %) | - / x1.18 weighted (0.98-1.66) | same computation regrouped; check_suite PASS |
+| 2 | stage 1 | A: solo kernels to L = 32, N and 2N from kernel parameters (d4fc686) | 270/300 digits ran TPI 2 at ~70 % of the IMAD peak | 2.9036 -> 3.0410 (+4.7 %) | x1.20 / x1.26 at c270 / c300 / - | check_suite PASS (incl. 1x30, 1x32 residues) |
+| 3 | stage 1 | B: even/odd squaring for solo even L (e125775) | squarings used the full product | 3.0410 -> 3.2846 (+8.0 %) | x1.13-1.23 / - | same quotient digits as the product; gpu_arith_test, check_suite PASS |
+| 4 | stage 1 | C1: even/odd product and squaring for odd solo L (b57068d) | odd limb counts ran as L + 1 | 3.2846 -> 3.4129 (+3.9 %) | x1.07-1.22 / - | gpu_arith_test, check_suite PASS |
+| 5 | stage 1 | C2: register cap and constant-N table for solo L <= 16 (1863b01) | 4-9 % stage 1 at 380-510 bits (no bench size) | 3.4129 -> 3.4046 (noise) | x1.04-1.09 at L 12-16 / - | check_suite PASS |
+| 6 | stage 2 | S2-B: solo roots kernels, timed shapes, window 8, solo Z/N tree (11f3153) | the roots step ran on distributed shapes | 3.1354 -> 3.2097 (+2.4 %); merged with 2-5: 3.4046 -> 3.8219 (S2_final) | - / x1.06 (x1.25 merged) | check_products 17 cells PASS, check_suite PASS |
+| 7 | D | factors-per-hour metric (e640070); -param 2 and 1 opt-in (5a307b5, a6d2a1a) | a -param 2 curve is ~1.2x as likely to find a factor | p3 unchanged (3.3890 vs 3.4046, noise); f/h at -param 2 +12.7 % (1.1730 -> 1.3222) | -param 2 s1 x0.88-0.90 / - | -param 3 SASS identical; -param 1/2 residues = CPU's, planted factors, check_suite PASS |
+| 8 | S3 RNS | k_from_z_p, k_conv_fused, long transforms, 16/32-point columns, negmap, k_to_z_mm RN 3 (7b8f2b0 .. cd1f067) | conversions and small transforms were launch / DRAM bound | 3.8219 -> 4.0318 (+5.5 %) | - / x1.07-1.30 | rns_test, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
+| 9 | S3 Z/N | S3-1 lazy Z/N levels, crossover 64/32 (4489ece); S3-2 Q F at length n (319ebda); S3-3 no rev(I) transforms, Z/N products of the values (1c50b29) | one REDC per term; half-length products | 3.8219 -> 3.9084 (+2.3 %); merged with 8: 4.1416 (verify_s3) | - / x1.01-1.15 | zn_lazy_bench, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
+| 10 | S4 | S4-1 to_z from the inverse transforms' t_i, RN 4 (fa92a80); S4-3 evaluation additions in to_z (031b6b2); S4-6 RN 1/2 for 60-100 digits (b29621d) | to_z was instruction bound at c300; zn_lin passes | 4.1416 -> 4.1660 (+0.6 %, before S4-6) | - / x1.01-1.04 (default S); -1.4..-4.8 % s2 at -dickson 3 | rns_test, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
+| 11 | S5 | S5-1 team step (1761a51; S = 1 roots fix a10ca9a); S5-2 fixed-base tables in rounds (5c067aa) | the roots step was bound by its table traffic | 4.1416 -> 4.2829 (+3.4 %) | - / x1.20-1.44 at 110e6 / 260e6; -8 % s2 at -dickson 3 (c200) | roots_test ALL OK; check_products default and 6 S variants; check_suite PASS |
+| - | V | merged tip verified (9385a94) | | 2.9036 -> 4.3199 (+48.8 %) | x1.36 / x1.65 weighted | all gates PASS, no fix needed |
+| 12 | E | -param 2 is the -gpu default, -param 3 fallback above 24572 bits (cc27653) | +11 % f/h (Sc_cpu: 1.4952 -> 1.6599) | primary bench unchanged (pins 3:1000) | x0.88 (s1 time x1.14) / - | check.py default residues, test.gpuecm (default, fallback, save/resume), check_suite PASS |
+| 13 | E | the GPU's own default S: Dickson(3), Dickson(6) above B2 - B2min = 5e11 (f1c3c00) | the roots are a larger share of stage 2 on the GPU | primary bench unchanged (SMODE=cpu); f/h 1.6599 -> 1.7817 (final_defaults) | - / x1.55 against final_identical | check_products new + old modes, -power 1 / 2; test.gpuecm GPU vs CPU values both ways; check_suite PASS |
+
+### Tried and rejected (one line each; details in the sections)
+
+* Stage 1: one-row gm_mul_ui in the even/odd layout for odd L (noise);
+  removing the ladder's conditional subtractions (issue slots are not the
+  limit at ~92 % of the IMAD.WIDE peak); a separate -param 1 kernel (not
+  timed, +25 % kernel-set compile time).
+* Stage-2 roots: L1/L2 prefetch of the next table point (slower);
+  __launch_bounds__ (128, 3) on the solo step (1.9 KB spills); streaming
+  stores (no change); top-down tables for the distributed step (2 %
+  slower); 1024 progressions per SM (setup grows, stage 2 no faster);
+  lowest inversion level fused with the final products (S5-3, < 1 %);
+  streamed second operand to make 1 x 28..32 teams spill-free (more
+  registers, not fewer); dedicated 10-product Edwards addition (can give a
+  wrong invertible root, silently losing p); starting tables by finite
+  differences across progressions (0.1 % at the target).
+* RNS engine: 1D-grid / TM 128 / 3-4 blocks / mad.lo.cc variants of
+  k_from_z (slower); fused 2^13 rows passes of the four-step transforms
+  (no faster; opt-in GMPECM_RNS_SEG); Shoup or table-twiddle butterflies
+  (twiddle loads cost what they save, < 1 %); k_to_z_mm TM 128, persistent
+  k_to_z_p, a register prefetch, 4-5 blocks for RN 3 (no gain or spills);
+  k_mul_corr folded into the inverse (S4-2, at most 0.6 %, not done);
+  radix-16 passes for 2^14 rows (S4-4, -0.4 %, reverted), radix 16
+  everywhere (+8..+50 %), __launch_bounds__ (1024) (+10 %); G - F and the
+  reduction's sign inside the CRT (break its bound).
+* Z/N and polynomial layer: one-kernel low + high - QF (uncoalesced, 12 ms
+  per call; replaced by two tiled passes); warps mapped to one k across 32
+  pairs (L1-bound); lazy sums below d = 4 (bandwidth bound); a batch /
+  tree-cache policy change (S3-4: the optimum moves both ways by 0.5-3 %);
+  restructuring the driver's host round trips (< 1 %).
+* Defaults (E): x^1, x^2, Dickson(2) as the GPU's default S (0.5-2 % below
+  Dickson(3)/(6)); Dickson(6) at B1 <= 43e6 (ties or loses); B2 0.5 x / 2 x
+  / 4 x the default as the default (-4.5 / -1.1 / -5.5 % weighted).
+
+### End to end
+
+| | curves/s headline | factors per hour (weighted) | results |
+|---|---|---|---|
+| baseline (15188ce + build fix) | 2.9036 | 1.0050 | - |
+| final_identical (8c5b6b0, old defaults) | **4.3199 (x1.488)** | 1.4952 (x1.488) | identical (same curves, B2, dF, k, S; checked) |
+| final_defaults (f1c3c00, -param 2 + GPU S) | 4.5374 (other p per curve) | **1.7817 (x1.773)** | different curves and S by design |
+
+Per size, baseline -> final_identical (stage 1 has the same ratio at every
+level; stage 2 and curves/s as a geometric mean over the five levels and
+their range): c60 s1 x1.20, s2 x2.23, c/s x1.74; c100 x1.33, x2.00,
+x1.64; c155 x1.30, x1.74, x1.49; c200 x1.28, x1.88, x1.51; c250 x1.26,
+x1.72, x1.42; c270 x1.59, x1.54, x1.57; c300 x1.46, x1.37, x1.43 (table
+in section V).  Factors per hour baseline -> final_defaults per size:
+c60 x2.05, c100 x1.89, c155 x1.77, c200 x1.78, c250 x1.70, c270 x1.87,
+c300 x1.70; per level 3e6 x1.64, 11e6 x1.75, 43e6 x1.64, 110e6 x1.99,
+260e6 x1.90 (per-cell table in entry E).  Caveat as above: the f/h
+figures for -param 2 and for the S change come from GMP-ECM's model, the
+curves/s figures from measurement only.
+
+### Remaining ideas, ranked (estimated effect on factors per hour at the new defaults)
+
+1. Edwards curves with Z/12 or Z/2 x Z/8 torsion (GMP-ECM's -torsion
+   families, twisted Edwards a = -1), stage 1 in extended coordinates with
+   a signed window (~8-8.5 products per bit against the -param 2 ladder's
+   10): +10-20 % if those families' smoothness gain over Z/6 holds on the
+   GPU's sigma range; large work (new stage-1 kernels, curve construction,
+   a stage-2 entry point; the roots are Edwards already), and GMP-ECM's
+   probability model has no correction for these families, so the gain
+   needs its own validation first.
+2. CPU threads assisting stage 2 (15 idle cores; a core does stage 2 ~80x
+   slower than the GPU, so ~15-18 % more stage-2 capacity, which is now
+   25-30 % of the time): +3-5 %, medium work (curve hand-off, sync thread
+   must block instead of spin).
+3. B2 / dF / k retune: B2 = 2 x default gains 1-3 % at B1 >= 110e6 for 200+
+   digits, 0.5 x up to 5 % at 60-100 digits (measured, entry E); k and dF at
+   fixed B2 not measured: +1-3 % weighted if made size and level dependent.
+4. Tensor-core (mma.sync int8) products for the base conversions (to_z /
+   from_z, 16-23 % of the stage-2 kernels, at the IMAD.WIDE roofline):
+   -5..-8 % stage 2, +1.5-2.5 %; large work.
+5. Small roots items (fd[S] from shared memory, a spill-free 1 x 32 team,
+   a chunked Montgomery trick for the inversion): about -1 % stage 2 each
+   at the affected sizes, +0.5-1 % together.
+6. RNS / polynomial small items (Z/N storage of cached tree levels reused
+   for the cache, a 2^14 fused convolution, the reduction's two zn_lin
+   passes as one kernel): ~1 % stage 2 each, +0.5-1 % together.
+7. Team step for S = 12 (teams across warps or two points per lane): up
+   to -10 % stage 2 at S = 12, i.e. only for an explicit -dickson 12 or
+   the old defaults; 0 at the new defaults (S = 3 / 6).
+8. Lazy Z/N kernels for the distributed shapes above 32 limbs (1000-1500
+   bits): 2-3x on those levels, ~-5 % stage 2 there; 0 in the bench.
+9. Karatsuba in the Z/N tree levels: < 0.5 % (the lazy sums leave 3
+   product units of fixed cost per output; levels below d = 4 are
+   bandwidth bound).
+
 ## Build
 
     autoreconf -i
@@ -98,15 +229,24 @@ Validation of the method:
   max 1.24 % (stage-2 cells of c60); stage 1 spreads <= 0.4 %.  Treat
   headline changes below ~1 % as noise.
 
+Since entry E the -gpu defaults are -param 2 and the GPU's own
+Brent-Suyama degree; the primary bench still measures the old
+computation: stage 1 pins -sigma 3:1000, stage 2 resumes -param 3 save
+files, and bench.py (SMODE=cpu, its default) passes the CPU's choice of S
+explicitly (-dickson 6/12/12/30/30 at the five levels), which gives
+bit-identical results to the old default.  The new defaults are measured
+by `tlevel.py --measure LABEL --param 2 --smode gpu` (factors per hour;
+`final_defaults` in the summary).
+
 Caution for later changes: the metric is curves/s at the default B2 and
-Brent-Suyama degree.  A change that alters B2, dF/k or S (e.g. choose_S,
+the old Brent-Suyama degree.  A change that alters B2, dF/k or S (e.g. choose_S,
 ecm.c:1532) changes the success probability per curve and must be judged by
 expected time to find a factor (-v prints it), not by this headline.
 
 ### Secondary metric: factors per hour (gpu_dev/bench/tlevel.py)
 
     gpu_dev/bench/tlevel.py gpu_dev/bench/results/A.tsv [B.tsv ...]
-    gpu_dev/bench/tlevel.py --measure LABEL --param 2 [--extra "-k 4"] [--b2 "100*b1"]
+    gpu_dev/bench/tlevel.py --measure LABEL --param 2 [--extra "-k 4"] [--b2 "100*b1"] [--smode gpu]
     gpu_dev/bench/tlevel.py --validate      # model vs ecm -v, CPU only, ~10 s
 
 For alternatives that change the success probability per curve (another
@@ -317,9 +457,15 @@ Host-side items (context creation, autotuning, scalar prep, transfers) are
 ## Change log
 
 (Each entry: what changed, why, per-cell before/after (compare.py output),
-headline delta, check_suite result.)
+headline delta, check_suite result.)  The campaign ran as parallel tracks on
+branches merged into perf-loop; the sections below are in the order the
+tracks were merged (stage 1 and stage 2 on 11-29, then S3 RNS and S3 Z/N,
+D, then S4 and S5 on 11-30), each track's items in the order they were
+made.  Track headings are level 3, items level 4.
 
-### A. Solo stage-1 kernels up to L = 32, N and 2N from constant memory
+### Stage-1 track (A, B, C1, C2; bench C2_final)
+
+#### A. Solo stage-1 kernels up to L = 32, N and 2N from constant memory
 
 What: the solo stage-1 kernel takes N and 2N by value in a new kernel
 parameter (`gpu_s1_const`, gpu_common.cuh); kernel parameters live in
@@ -403,7 +549,7 @@ Correctness: check_suite PASS (full build: residues incl. default shapes
 1x30 at c270 and 1x32 at c300, planted incl. c300 BSGS on solo L = 32,
 test.gpuecm incl. 2^1018-1 / 2^1019-1 on 1x32).
 
-### B. Dedicated Montgomery squaring for solo even L
+#### B. Dedicated Montgomery squaring for solo even L
 
 What: gm_sqr_eo (gpu_mont.cuh, additive; gm_sqr dispatches to it for solo
 even L, -DGM_SOLO_EO_MUL_SQR restores the full product).  It keeps the
@@ -488,7 +634,7 @@ i.e. drift.  Headline 3.0410 -> 3.2846 (+8.0 %); vs baseline 2.9036 ->
 Correctness: check_suite PASS (full build: 22 residue comparisons, 12
 planted, test.gpuecm).
 
-### C1. Even/odd product and squaring for odd solo L (all L 3..31 solo)
+#### C1. Even/odd product and squaring for odd solo L (all L 3..31 solo)
 
 What (an item-C ladder-level saving: fewer limbs per number): odd L had
 only the rotating-accumulator product (gm_rows, misaligned pairs) and
@@ -566,7 +712,7 @@ Correctness: check_suite PASS (full build; the default shapes are now
 1x7, 1x11, 1x17, 1x21, 1x27, 1x29, 1x32; c155 BSGS planted runs on the
 solo L 17 stage-2 kernels).
 
-### C2. Register cap (min blocks per SM) and constant-N table, solo L <= 16
+#### C2. Register cap (min blocks per SM) and constant-N table, solo L <= 16
 
 What: gpu_s1_minb (gpu_stage1_kernel.cuh) gives the stage-1 kernel
 `__launch_bounds__ (128, k)`: k = 4 for solo L 12..15, 6 for L 7/8, else
@@ -618,7 +764,9 @@ Tried, not kept:
   conditional subtractions / adds of the ladder would not help.  Host-side
   items (per-launch sync, pacing) stay < 0.5 % (profile above).
 
-### S2-A. Stage-2 sub-batch sized by device memory (gpu_s2poly.cu s2p_batch)
+### Stage-2 track (S2-A, S2-B; bench S2_final)
+
+#### S2-A. Stage-2 sub-batch sized by device memory (gpu_s2poly.cu s2p_batch)
 
 What: the polynomial stage 2 took 2^18/dF curves per sub-batch (16, 8, 4,
 2, 1 at 3e6 .. 260e6), capped by a rough memory estimate (s2p_mem, x1.25).
@@ -729,7 +877,7 @@ Correctness: check_suite PASS (residues, planted stage-1/poly/BSGS
 factors, test.gpuecm); the change only regroups curves, every curve's
 stage 2 is the same computation.
 
-### S2-B. Roots of F and G: solo kernels, timed shapes, window 8, solo Z/N tree
+#### S2-B. Roots of F and G: solo kernels, timed shapes, window 8, solo Z/N tree
 
 Starting point (after A; nsys, c200 43e6, 38 curves, stream overlap off
 so that kernel times add up): kernels 5.12 s, of which roots step 1.53 s,
@@ -873,7 +1021,7 @@ Tried, did not help (kept out):
   level" of the baseline profile is gone; what remains is bandwidth that
   only fusing conversions, transforms and products per level would save.
 
-### S2 final: stage-2 track (S2-A + S2-B) merged with the stage-1 track
+#### S2 final: stage-2 track (S2-A + S2-B) merged with the stage-1 track
 
 perf-loop (stage-1 track, C2_final, headline 3.4046) merged into the
 stage-2 branch; bench S2_final against C2_final (stage 1 is the same
@@ -948,7 +1096,7 @@ Not done / remaining ideas (estimated headline effect):
   cases mod a prime of N, so "identical results" would need an argument
   or a fallback.  +1-2 %.
 
-### S3. RNS/NTT engine of the polynomial stage 2 (gpu_rns.cu)
+### S3 (RNS track). RNS/NTT engine of the polynomial stage 2 (gpu_rns.cu; bench S3_rns)
 
 Track: the conversions, transforms and pointwise products of gpu_rns.cu,
 judged mainly at `-dickson 3` (the coming GPU default), secondarily at the
@@ -1153,7 +1301,10 @@ Remaining ideas (estimates at -dickson 3):
   fused kernel would need 16 entries per thread at 1024 threads.  ~1-2 %.
 * corr_kept at >= 2^14: fold k_mul_corr into the inverse's first pass
   (as item 3 does for k_mul): ~1 %.
-### S3-1. Z/N tree and evaluation levels: lazy sums, one REDC per output; crossover 64/32
+
+### S3 (Z/N track). Z/N levels and the polynomial algorithm layer (S3-1 .. S3-4; bench S3_final)
+
+#### S3-1. Z/N tree and evaluation levels: lazy sums, one REDC per output; crossover 64/32
 
 Starting point (nsys, c200 11e6 -dickson 3, 74 curves): the solo Z/N tree
 kernel (rt_tree_skernel<22>) 139.5 ms, the Z/N evaluation levels
@@ -1245,7 +1396,7 @@ ok, test.gpuecm fails only at its 24571-bit case (dev kset build, known);
 check_products PASS (17 cells, default S) and PASS at -dickson 3 (7
 cells: c100/c200/c300 11e6, c155/c250 3e6, c200/c300 110e6).
 
-### S3-2. Q F in the reduction mod F at length n (wrap-around)
+#### S3-2. Q F in the reduction mod F at length n (wrap-around)
 
 What (gpu_polyalg.cu): gpu_poly_reduce computed low (Q F) as a cyclic
 product of length 2n.  With A = Q (x^n + F) + Rm and deg Q <= n - 2, the
@@ -1281,7 +1432,7 @@ chains, n = 1 .. 1024); check_suite residues/planted ok; test.gpuecm
 without its 24571-bit case (scratch copy) all ok; check_products PASS
 (17 cells default S, 7 cells -dickson 3).
 
-### S3-3. No transforms of rev(I); products of the values in Z/N
+#### S3-3. No transforms of rev(I); products of the values in Z/N
 
 What (gpu_polyalg.cu):
 * (a) The transposed evaluation's first product took T = rev of the
@@ -1328,7 +1479,7 @@ Correctness: polyalg_test ALL OK (incl. the new prodvals test);
 check_suite residues/planted PASS; test.gpuecm without the 24571-bit
 case ok; check_products PASS (17 cells default S, 7 cells -dickson 3).
 
-### S3-4. Driver overheads and the batch / tree-cache split (investigated, no change)
+#### S3-4. Driver overheads and the batch / tree-cache split (investigated, no change)
 
 Overheads (nsys, c200 11e6 d3, 74 curves = 2 sub-batches, after S3-1):
 GPU idle time inside the stage-2 window 76 ms of 2212 ms, of which about
@@ -1363,7 +1514,7 @@ evaluation reads kx/ky instead), so its memory (NL n words per curve,
 about a fifth of the level's 2 P n words of transforms) could go to the
 cache if the build used scratch for those levels: about 1 % at 110e6.
 
-### S3 final: Z/N levels and polynomial algorithm layer (S3-1 .. S3-3)
+#### S3 final: Z/N levels and polynomial algorithm layer (S3-1 .. S3-3)
 
 Bench S3_final (git 1c50b29, full) against S2_final (stage 1 is the same
 code, its 0.7-1.6 % are this run's clock state):
@@ -1426,6 +1577,7 @@ Remaining ideas (estimates for stage 2 at -dickson 3):
 
 Correctness of the final tree: full kernel-set build (plain make) check_suite PASS
 (residues, planted, test.gpuecm incl. its 24571-bit case).
+
 ### D. -gpu -param 2 and -param 1 (opt-in), judged by factors per hour
 
 What: the GPU now also runs GMP-ECM's parametrizations 2 (curves with a
@@ -1558,7 +1710,7 @@ N = 10007 * c60, sigma 2:9990..10021, B1 = 10): the GPU reports exactly
 the CPU's finders 9992 9998 10007 10008 10009 10017, 10008 being the one
 whose curve construction itself fails mod 10007.
 
-### S4. RNS/NTT engine, round 3 (target: -param 2 -dickson 3)
+### S4. RNS/NTT engine, round 3 (target: -param 2 -dickson 3; track, bench S4_final)
 
 Measured at the coming GPU default, -param 2 (sigma 2:1000 resume files,
 bench.py's c200 / c300 `.p2` stage-1 saves) with `-dickson 3`, and
@@ -1777,7 +1929,7 @@ and RN 2 (16, c100) are new instantiations (64 registers, 4 blocks per SM,
 Correctness: rns_test 16 / 18 ALL OK; check_suite, check_products: see S4
 final (all PASS).
 
-### S4 final
+#### S4 final
 
 Full bench `S4_final` (full kernel-set build of 031b6b2 = S4-1 + S4-3,
 before S4-6; default param 3 and S as every bench; GPU_LOCK per run on the
@@ -1852,7 +2004,10 @@ Remaining ideas (estimates, stage 2 at -dickson 3):
 * Shoup butterflies with twiddle pairs for all stages (the in-block passes
   look instruction bound, not pass bound, S4-4): unknown; S3 item 6 found
   twiddle loads as costly as the products they save.
-### S5-0. Roots of F and G at the target configuration: fresh measurement
+
+### S5. Roots of F and G at the target configuration (track; bench S5_final)
+
+#### S5-0. Roots of F and G at the target configuration: fresh measurement
 
 Track: the roots (gpu_roots.cu and its kernel headers), judged first at
 `-param 2 -dickson 3` (the coming GPU default), then at the default S.
@@ -1899,7 +2054,7 @@ KB.  The fill (W[k][j] = W[k][j-1] + W[k][1], one thread per (curve,
 digit): 532 threads, 254 dependent additions) ran at 87 ns per addition,
 two thirds of the setup.
 
-### S5-1. Team step: a progression's table in registers (1761a51; fix a10ca9a)
+#### S5-1. Team step: a progression's table in registers (1761a51; fix a10ca9a)
 
 What (gpu_roots_team.cuh; solo kernels in gpu_roots_solo1..4.cu,
 distributed TPI 2..32 kernels in the new gpu_roots_team.cu, compiled in
@@ -1982,7 +2137,7 @@ Correctness: roots_test ALL OK (51 cases incl. 7 new solo/team ones: S =
 and "big"); every "Product of G(f_i)" of 76 curves at c200 11e6
 -dickson 3 identical to the base binary's.
 
-### S5-2. Fixed-base tables filled in rounds (5c067aa)
+#### S5-2. Fixed-base tables filled in rounds (5c067aa)
 
 What: RS_CHAIN stores the doublings W[k][2^b] it passes (w - 1 more
 after the last digit), and RS_FILLR round b = 1 .. w-1 computes W[k][j] =
@@ -1997,7 +2152,7 @@ Stage 2 marginal ms/curve, same session (S5-1 binary -> S5-2):
 default S -0.6 .. +1.3 % (noise).  Kept: >= 1 % at the target c200
 cells, and the profile confirms it.
 
-### S5-3. Lowest inversion level fused with the final products (reverted)
+#### S5-3. Lowest inversion level fused with the final products (reverted)
 
 What was tried: RV_DFINAL did the last RV_DOWN level and RV_FINAL at
 once (the inverses of den were never stored), and the host gave the
@@ -2011,7 +2166,7 @@ everywhere, reverted (the inversion is 0.55 ms of 20.3 at c200 11e6, and
 its kernels are bandwidth-bound: fusing one level saves two number
 transfers per root of about nine).
 
-### S5-4. Tried and not done
+#### S5-4. Tried and not done
 
 * Streaming the second operand into the products (rt_mul_f: b's limbs
   from shuffles / loads row by row, the last four products rotated
@@ -2034,7 +2189,7 @@ transfers per root of about nine).
   scalar setup is 1.7 ms of 1574 at c200 11e6 -dickson 3 (0.1 %): not
   worth it at the target; at default S it is (see remaining ideas).
 
-### S5 final: roots of F and G (S5-1, S5-2)
+#### S5 final: roots of F and G (S5-1, S5-2)
 
 Stage 2 marginal ms/curve, -param 2, same session (e4b5c96 -> 5c067aa,
 dev kset build; gpu_dev/bench/work/cells.sh):
@@ -2226,3 +2381,165 @@ Against S5_final (5c067aa, before S4-6) +0.86 % (S4-6's c60/c100 to_z
 kernels plus noise).  Factors per hour (tlevel.py, same p in both since
 nothing that sets the probability changed): baseline 1.0050 ->
 final_identical 1.4952 (x1.488, the same ratio as curves/s).
+
+
+### E. GPU defaults: -param 2 and the GPU's own Brent-Suyama degree (cc27653, f1c3c00)
+
+What (user decision: the -gpu defaults change; explicit flags override and
+the old behaviour stays reachable, bit-identical):
+
+* (a) Default parametrization -param 2 when neither -param nor a -sigma i:s
+  is given (gpu_ecm, cudawrapper.c; -param 3 and -sigma 3:s give exactly
+  the old curves).  Fallback to -param 3 with a message "GPU: using -param
+  3 (...)" where -param 2 has no stage-1 kernel: inputs above 24572 bits,
+  a GPU_NO_PARAM12 build, GMPECM_GPU_KERNEL forcing an NTT or wide shape
+  (gpu_ecm_stage1_param_unsupported, gpu_stage1.cu).  An explicit -param 2
+  above the limit stays an error.  main.c asks again for each new number
+  (the GPU code writes its choice back to params->param, which -save, the
+  printed "sigma=2:..." and the next number see).  Resume: the param of
+  the save line, as before (a default run writes PARAM=2 lines, resumed as
+  GPU batches).  Sigma numbering and range checks are those of -param 2
+  (track D); -gpucurves, -cpustage2 and -gpubsgs work with it (D).
+* (b) Default Brent-Suyama degree of the polynomial GPU stage 2 when no
+  -power / -dickson is given: gpu_choose_S (cudawrapper.c), by B2 - B2min:
+  x^1 below 1e7, x^2 below 1e8, Dickson(3) below 5e11, Dickson(6) above
+  (choose_S: the same below 1e9, then Dickson(6) / (12) / (30) from 1e9 /
+  1e10 / 3e11).  -cpustage2, -gpubsgs (S = 1), Fermat numbers (S = 1) and
+  CPU runs are unchanged.  The "Using B1=..." line of a polynomial stage
+  2 (GPU or -cpustage2) now prints the polynomial used.
+* B2, dF and k rules unchanged.
+
+Measurement of S (screening: full bench through `tlevel.py --measure
+Sc_X --param 2 --extra "X"`, one run per measurement, REPS = S2REPS = 1;
+results/Sc_*.tsv).  Factors per hour relative to the CPU's choose_S
+(Sc_cpu: Dickson 6, 12, 12, 30, 30), weighted over the seven sizes per
+level and over all cells:
+
+| B1 (B2 - B1) | choose_S | Dickson(3) | x^2 | Dickson(2) | Dickson(6) | x^1 |
+|---|---|---|---|---|---|---|
+| 3e6 (5.7e9) | D6: 1 | **1.011** | **1.013** | 1.012 | 0.991 | 0.998 |
+| 11e6 (3.5e10) | D12: 1 | **1.087** | 1.084 | 1.083 | 1.077 | 1.063 |
+| 43e6 (2.4e11) | D12: 1 | **1.053** | 1.048 | 1.047 | 1.051 | 1.031 |
+| 110e6 (7.8e11) | D30: 1 | 1.087 | 1.078 | 1.076 | **1.095** | 1.064 |
+| 260e6 (3.2e12) | D30: 1 | 1.078 | 1.069 | 1.068 | **1.087** | 1.053 |
+| weighted | 1.6599 f/h | 1.068 | 1.063 | 1.062 | 1.066 | 1.046 |
+
+(Noise: the 3e6 cells of Sc_cpu and Sc_dickson6 run the same S and differ
+by 0.9 %, so single-cell differences below ~1 % are noise; the level rows
+average seven sizes.)  What decides it, c200: S = Dickson(3) -> (6) ->
+(30) at 110e6 changes the expected curves 19533 -> 18991 -> 17884 (p x1.029
+and x1.092) and the time per curve 546 -> 558 -> 640 ms (stage 2 113 ->
+124 -> 211 ms): from 3 to 6 the time grows by 2.1 %, less than p, from 6
+to 30 by 15 %, far more.  At 11e6 Dickson(6) costs 3.6 % for 3.1 % in p.
+Dickson(6) beats Dickson(3) at 110e6 and 260e6 in every one of the seven
+sizes (0.2-1.5 %), ties at 43e6 and loses below, so the rule switches at
+B2 - B2min = 5e11 (between 2.4e11 and 7.8e11); x^2 / Dickson(2) are within
+noise of Dickson(3) at 3e6 and below it elsewhere; x^1 is worst at every
+level.  The ranking was the same at every size (dF 2^14 .. 2^18 follow the
+level), so the rule depends on B2 only, and it is monotone (degree 1, 2,
+3, 6 as B2 grows).  Below a stage-2 length of 1e9 (B1 below about 6e5)
+nothing was measured and the rule keeps choose_S.  S = 1 and 2 were checked
+against the CPU (check_products -power 1 / -power 2 / -dickson 1, the S5
+fix a10ca9a) before being compared.  Rule vs the best candidate per level:
+it takes the best or a tie (< 0.2 %) at every level.
+
+B2 at the new defaults (not changed; `tlevel.py --measure B2xF --param 2
+--smode gpu --b2 "F*(11.0/6*b1)**1.43"`, i.e. F times the nominal default
+before bestD rounds it up; screening runs, results/B2x*.tsv; B2x1 is the
+default itself in the same conditions):
+
+| B1 | 0.5 x | 1 x (default) | 2 x | 4 x |
+|---|---|---|---|---|
+| 3e6 | 0.974 | 1 | 0.939 | 0.890 |
+| 11e6 | 0.933 | 1 | 0.959 | 0.923 |
+| 43e6 | 0.978 | 1 | 1.002 | 0.939 |
+| 110e6 | 0.945 | 1 | **1.015** | 0.984 |
+| 260e6 | 0.955 | 1 | **1.013** | 0.983 |
+| weighted | 0.956 | 1 (1.7949 f/h) | 0.989 | 0.945 |
+
+Per cell, 2 x B2 gains 1-3 % at 110e6 / 260e6 for 200-300 digits (dF
+2^18 / 2^19, k = 2; 155 digits 0.2 %) and 0-2 % at 43e6 for 200-300 digits; 60-100 digits
+gain up to 5 % with 0.5 x at B1 <= 43e6.  Since the default is the best
+single choice weighted and the gains are near the noise, the default
+stays; README.gpu recommends B2 = 2 x default (e.g. `ecm -gpu 110e6
+1.6e12`, `ecm -gpu 260e6 6.4e12`) for long runs at B1 >= 110e6 on inputs
+of 200 digits or more.  A k / dF retune at fixed B2 was not measured
+(remaining ideas).
+
+Final measurement of the new defaults, `final_defaults`: `tlevel.py
+--measure final_defaults --param 2 --smode gpu` (full bench, REPS =
+S2REPS = 3, binary of f1c3c00; the label says cc27653+dirty because the
+commit was made while it ran).  Curves/s 4.5374 (final_identical 4.3199:
+-param 2 has the slower stage 1, the lower S the faster stage 2).  Factors
+per hour per cell (target digits as in the metric's definition; expected
+curves are the same at every size):
+
+| digits | B1 | target | exp. curves p3 / p2 | f/h baseline | f/h final_identical | f/h final_defaults (S) | x vs baseline | x vs final_identical |
+|---|---|---|---|---|---|---|---|---|
+| 60 | 3e+06 | 40 | 2872 / 2431 | 240.1 | 383.3 | 446.6 (Dickson(3)) | 1.860 | 1.165 |
+| 60 | 1.1e+07 | 45 | 5429 / 4741 | 36.16 | 60.58 | 71.94 (Dickson(3)) | 1.989 | 1.188 |
+| 60 | 4.3e+07 | 50 | 9009 / 7959 | 6.738 | 10.65 | 12.22 (Dickson(3)) | 1.814 | 1.147 |
+| 60 | 1.1e+08 | 55 | 21207 / 18991 | 0.9339 | 1.855 | 2.249 (Dickson(6)) | 2.408 | 1.212 |
+| 60 | 2.6e+08 | 60 | 49588 / 44517 | 0.1807 | 0.3472 | 0.4142 (Dickson(6)) | 2.292 | 1.193 |
+| 100 | 3e+06 | 40 | 2872 / 2431 | 131.7 | 200.1 | 229.1 (Dickson(3)) | 1.740 | 1.145 |
+| 100 | 1.1e+07 | 45 | 5429 / 4741 | 19.57 | 31.13 | 36.14 (Dickson(3)) | 1.847 | 1.161 |
+| 100 | 4.3e+07 | 50 | 9009 / 7959 | 3.534 | 5.364 | 6.021 (Dickson(3)) | 1.704 | 1.123 |
+| 100 | 1.1e+08 | 55 | 21207 / 18991 | 0.4927 | 0.9043 | 1.08 (Dickson(6)) | 2.193 | 1.195 |
+| 100 | 2.6e+08 | 60 | 49588 / 44517 | 0.09723 | 0.1694 | 0.1983 (Dickson(6)) | 2.040 | 1.170 |
+| 155 | 3e+06 | 40 | 2872 / 2431 | 68.91 | 95.35 | 112.7 (Dickson(3)) | 1.636 | 1.182 |
+| 155 | 1.1e+07 | 45 | 5429 / 4741 | 10.07 | 14.23 | 17.64 (Dickson(3)) | 1.751 | 1.240 |
+| 155 | 4.3e+07 | 50 | 9009 / 7959 | 1.781 | 2.458 | 2.892 (Dickson(3)) | 1.624 | 1.177 |
+| 155 | 1.1e+08 | 55 | 21207 / 18991 | 0.2558 | 0.4235 | 0.5084 (Dickson(6)) | 1.987 | 1.200 |
+| 155 | 2.6e+08 | 60 | 49588 / 44517 | 0.04939 | 0.07981 | 0.09334 (Dickson(6)) | 1.890 | 1.170 |
+| 200 | 3e+06 | 40 | 2872 / 2431 | 47.57 | 67.69 | 77.21 (Dickson(3)) | 1.623 | 1.141 |
+| 200 | 1.1e+07 | 45 | 5429 / 4741 | 6.797 | 9.637 | 11.93 (Dickson(3)) | 1.755 | 1.238 |
+| 200 | 4.3e+07 | 50 | 9009 / 7959 | 1.212 | 1.658 | 1.955 (Dickson(3)) | 1.613 | 1.179 |
+| 200 | 1.1e+08 | 55 | 21207 / 18991 | 0.1671 | 0.2886 | 0.3404 (Dickson(6)) | 2.038 | 1.179 |
+| 200 | 2.6e+08 | 60 | 49588 / 44517 | 0.0322 | 0.05355 | 0.06226 (Dickson(6)) | 1.933 | 1.163 |
+| 250 | 3e+06 | 40 | 2872 / 2431 | 32.38 | 43.5 | 51.15 (Dickson(3)) | 1.580 | 1.176 |
+| 250 | 1.1e+07 | 45 | 5429 / 4741 | 4.677 | 6.137 | 7.834 (Dickson(3)) | 1.675 | 1.277 |
+| 250 | 4.3e+07 | 50 | 9009 / 7959 | 0.8093 | 1.096 | 1.269 (Dickson(3)) | 1.568 | 1.158 |
+| 250 | 1.1e+08 | 55 | 21207 / 18991 | 0.115 | 0.1826 | 0.2188 (Dickson(6)) | 1.903 | 1.199 |
+| 250 | 2.6e+08 | 60 | 49588 / 44517 | 0.02203 | 0.03394 | 0.04012 (Dickson(6)) | 1.821 | 1.182 |
+| 270 | 3e+06 | 40 | 2872 / 2431 | 25.39 | 38.8 | 43.69 (Dickson(3)) | 1.721 | 1.126 |
+| 270 | 1.1e+07 | 45 | 5429 / 4741 | 3.674 | 5.486 | 6.765 (Dickson(3)) | 1.841 | 1.233 |
+| 270 | 4.3e+07 | 50 | 9009 / 7959 | 0.6253 | 0.9268 | 1.098 (Dickson(3)) | 1.756 | 1.185 |
+| 270 | 1.1e+08 | 55 | 21207 / 18991 | 0.0921 | 0.1584 | 0.1889 (Dickson(6)) | 2.051 | 1.192 |
+| 270 | 2.6e+08 | 60 | 49588 / 44517 | 0.01749 | 0.02889 | 0.03466 (Dickson(6)) | 1.982 | 1.200 |
+| 300 | 3e+06 | 40 | 2872 / 2431 | 23.16 | 32.11 | 36.96 (Dickson(3)) | 1.596 | 1.151 |
+| 300 | 1.1e+07 | 45 | 5429 / 4741 | 3.37 | 4.684 | 5.664 (Dickson(3)) | 1.681 | 1.209 |
+| 300 | 4.3e+07 | 50 | 9009 / 7959 | 0.5711 | 0.8011 | 0.918 (Dickson(3)) | 1.607 | 1.146 |
+| 300 | 1.1e+08 | 55 | 21207 / 18991 | 0.08515 | 0.1261 | 0.1572 (Dickson(6)) | 1.846 | 1.247 |
+| 300 | 2.6e+08 | 60 | 49588 / 44517 | 0.01608 | 0.02382 | 0.02882 (Dickson(6)) | 1.792 | 1.210 |
+
+Weighted factors per hour: baseline 1.0050, final_identical 1.4952,
+**final_defaults 1.7817: x1.773 over the baseline, x1.192 over
+final_identical** (per level x1.155 / 1.232 / 1.164 / 1.204 / 1.184 over
+final_identical; every one of the 35 cells gains, x1.12 .. x1.28).  Of the
+x1.192, -param 2 gives about x1.11 (Sc_cpu: param 2 with the old S,
+1.6599) and the S rule about x1.07.  These rest on GMP-ECM's probability
+model (see the metric's definition); nothing here re-derives the
+smoothness corrections of the parametrizations or the Brent-Suyama
+effect.
+
+Tests: test.gpuecm now checks the default's sigma=2: line, -param 3 given
+explicitly, the fallback above 24572 bits (and the error for an explicit
+-param 2 there), a default save (PARAM=2) resumed on the GPU against a run
+from scratch with -sigma 2:S, and GPU against CPU stage-2 values at B1 =
+2e4 and 1.5e6 (where the GPU's and the CPU's S differ) for -param 2 and 3,
+with the GPU's S given to the CPU and the CPU's S given to the GPU.
+check.py adds the default's residues (random sigma, PARAM=2) against the
+CPU's -param 2; check_products.sh runs both modes (new: -param 2 saves and
+the GPU's S; old: -param 3 saves and the CPU's S); check_suite.sh runs it
+on three cells.  The primary bench is unchanged (SMODE=cpu passes the old
+S, sigma 3:1000).
+
+Correctness (final tree f1c3c00, full kernel-set build): check_suite.sh
+PASS (311 s: the -param 3 / 2 / 1 residue and resume checks, the new
+default-param residues at c60 / c200 / c300, 12 + 9 + 6 planted factors,
+check_products on 3 cells in both modes, test.gpuecm 165 s);
+check_products.sh PASS in both modes on all 17 cells (new: Dickson(3) at
+3e6 / 11e6, Dickson(6) at 110e6, -param 2 saves; old: Dickson(6) / (12) /
+(30), -param 3 saves), and in the new mode with EXTRA="-power 1" (17
+cells) and "-power 2" (3 cells).  The roots / RNS / polynomial code did not
+change after section V (rns_test, polyalg_test, roots_test ALL OK there).
