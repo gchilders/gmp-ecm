@@ -53,13 +53,14 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
  * subtrahend stays below 2N, as gm_sub needs, and every sum below 4.5N,
  * far from R.  Nothing else is needed for the results mod N to be right.
  *
- * -param 2 (ladder_step in gpu_stage1_kernel.cuh) changes only dK:
- *   dK = K * d, d < N   < 2N^2 -> < 2N (full product)
- * so aZ' = K (BB + dK) < 8N^2 -> < 2N as before.  gpu_dev/ladder_bounds.py
- * iterates the worst cases over any swap pattern for -param 3 and 2 (and
- * the two rows of -param 1): the inputs settle below aX, bX < 1.7N and
- * aZ, bZ < 2.5N, every subtrahend stays below 2N and every sum below 4.5N
- * (4.2N for -param 2), far from R >= 16N.
+ * -param 1 and 2 (ladder_step in gpu_stage1_kernel.cuh) change only dK:
+ *   -param 1  dK = (K s / 2^32) s / 2^32  < K + 2N < 4N  (two rows)
+ *   -param 2  dK = K * d, d < N           < 2N^2 -> < 2N (full product)
+ * so aZ' = K (BB + dK) < 12N^2 -> < 2N as before.  gpu_dev/ladder_bounds.py
+ * iterates the worst cases over any swap pattern for the three: the inputs
+ * settle below aX, bX < 1.7N and aZ, bZ < 2.5N for all of them, every
+ * subtrahend stays below 2N and every sum below 5.5N (-param 1; 4.5N for
+ * 3, 4.2N for 2), far from R >= 16N.
  */
 
 #ifndef __CUDACC__
@@ -89,7 +90,7 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 struct gpu_plan_t {
   uint32_t n_min;        /* key: minimal limb count */
   uint32_t req_curves;   /* key: requested curves (0 = fill GPU) */
-  int param;             /* key: parametrization (3, or 2: fn is the
+  int param;             /* key: parametrization (3, or 1, 2: fn is the
                             kernel for it) */
   uint32_t tpi, L;       /* schoolbook shape (tpi = 0 for the NTT path) */
   uint32_t curves;
@@ -199,6 +200,7 @@ time_plan (const gpu_plan_t &p, uint32_t n_min)
      long enough to time */
   gpu_s1_const kc;
   memset (&kc, 0, sizeof (kc));
+  kc.param = p.param;
   launch (p, padded, gpu_s_bits, s_nbits, 0, 1, gpu_data, gpu_N, 1, 2, kc,
           gpu_d);
   CUDA_CHECK (cudaDeviceSynchronize ());
@@ -315,8 +317,8 @@ gpu_ecm_stage1_plan (const mpz_t N, unsigned int *curves, int verbose,
                "%zu bits\n", gpu_ecm_stage1_max_bits ());
       return ECM_ERROR;
     }
-  /* -param 2 has kernels within a warp only (no wide or NTT ones) */
-  assert (param == 2 || param == 3);
+  /* -param 1 and 2 have kernels within a warp only (no wide or NTT ones) */
+  assert (param == 1 || param == 2 || param == 3);
   if (param != 3 && bits > warp_max_bits ())
     {
       outputf (OUTPUT_ERROR, "GPU: Error, -param %d takes inputs of at most "
@@ -530,9 +532,9 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
                                        : sigma + (i))
 
   /* Initial points in Montgomery form (R = 2^(32n)), with
-   * a24 = d = sigma_i / 2^32 mod N (-param 3), or d = a24s[i] (-param 2;
-   * the kernel also takes d itself, in Montgomery form, in the place of
-   * the sigmas):
+   * a24 = d = sigma_i / 2^32 mod N (-param 3), or d = a24s[i] (-param 1
+   * and 2; the -param 2 kernel also takes d itself, in Montgomery form, in
+   * the place of the sigmas):
    *   P  = (2 : 1)
    *   2P = (9 : 64 d + 8)
    * or, for a resumed curve (from_x), P = (x0 : 1) with x0 = factors[i] and
@@ -647,6 +649,7 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
   uint32_t np0 = gpu_find_np0 (N);
   gpu_s1_const kc;
   memset (&kc, 0, sizeof (kc));
+  kc.param = p.param;
   if (p.ntt == NULL && p.tpi == 1)
     {
       assert (n <= GPU_SOLO_MAX_L);

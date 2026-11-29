@@ -58,7 +58,8 @@ s2_copy (uint32_t (&r)[L], const uint32_t (&a)[L])
 
 /* (X : Z) = 2 (X1 : Z1).  Inputs < 2N, outputs < 2N.  May alias.  a24 is
    d / 2^32 for a 32-bit d (-param 3), or, when DD is not NULL, the full
-   residue at DD (this thread's limbs, Montgomery form, < N): -param 2. */
+   residue at DD (this thread's limbs, Montgomery form, < N): -param 1
+   and 2. */
 template<int L, bool SOLO, class G>
 __device__ __forceinline__ void
 xdbl (const G &g, uint32_t (&X)[L], uint32_t (&Z)[L],

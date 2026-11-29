@@ -48,7 +48,8 @@ struct gpu_ntt_plan *gpu_ecm_plan_ntt (int config);
 /* Stage 1 for CURVES curves: multiply each curve's point by S.  Curve i has
    sigma + i, or sigmas[i] when SIGMAS is not NULL.  The parametrization is
    the PARAM given to gpu_ecm_stage1_plan for CONFIG: for 3 the curve
-   follows from sigma; for 2 A24S[i] is curve i's a24 = (A+2)/4 mod N.  The points start at
+   follows from sigma; for 1 and 2 A24S[i] is curve i's a24 = (A+2)/4 mod N
+   (for 1 it must be sigma_i^2 / 2^64, the kernel uses sigma_i).  The points start at
    x = 2 (a fresh run), or at x = factors[i] when FROM_X (resuming a saved
    residue: S is then the exponent from the saved B1done to the new B1).
    On return factors[i] is the residue x, or the factor found. */

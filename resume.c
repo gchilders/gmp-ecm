@@ -663,7 +663,7 @@ write_resumefile (char *fn, int method, ecm_params params,
           write_resumefile_line (file, method, params->B1done, params->sigma,
 				 params->sigma_is_A, params->E->type,
                                  /* the GPU's parametrization: 3 (its
-                                    default), or 2 when asked for */
+                                    default), or 1 or 2 when asked for */
 				 params->param == ECM_PARAM_DEFAULT
 				 ? ECM_PARAM_BATCH_32BITS_D : params->param,
 				 tmp_x, NULL, n, orig_x0, orig_y0,

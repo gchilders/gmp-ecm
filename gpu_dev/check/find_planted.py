@@ -14,7 +14,7 @@ the given size (fixed seed).  With B1 = 5e4:
   bsgs:  the same with -gpubsgs (B2 = 100 B1); confirmed with the CPU at
          B2 = 100 B1 and -power 1 (no Brent-Suyama extension, as the GPU).
 Usage: find_planted.py [ECM]   (writes planted.tsv next to this file)
-Environment: PARAM=2 does the same for -param 2 (same composites,
+Environment: PARAM=1 or 2 does the same for -param 1 / 2 (same composites,
 sigmas of that parametrization; writes planted_pPARAM.tsv; SIZES, e.g.
 "60:0 155:1 300:1", picks sizes and whether to find a bsgs case);
 GPU_LOCK=FILE holds flock FILE around every GPU run.

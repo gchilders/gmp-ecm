@@ -34,7 +34,7 @@ extern "C" {
 #define GPU_STAGE2_DEFAULT_B2_FACTOR 100
 
 /* Stage 2 for CURVES curves (sigma, sigma+1, ..., or sigmas[i] when SIGMAS
-   is not NULL, as for a resumed batch; for -param 2 (PARAM), A24S[i]
+   is not NULL, as for a resumed batch; for -param 1 and 2 (PARAM), A24S[i]
    is curve i's a24 = (A+2)/4, else NULL) whose stage 1 residues
    x = X/Z are in xs[].  For each curve where a factor is found, xs[i] is
    replaced by it and array_found[i] set.  CONFIG is from

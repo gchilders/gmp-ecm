@@ -6,15 +6,15 @@
      CPU "ecm -param 3 -sigma 3:S -save" for S = 1000, 1001, 1031 (first,
      second and last curve of the batch): the saved x must be equal mod N.
      Also with forced kernel shapes (GMPECM_GPU_KERNEL) for some sizes.
- (a') the same for -gpu -param 2 (sigma 2:1000) against the CPU's
-     ecm -param 2, at sizes and forced kernel shapes covering solo odd and
-     even L and distributed TPI; and a -param 2 batch resumed from a GPU
-     save file at B1/2 (stage 1 continued from B1done, sigmas from the
-     file) against the CPU run from scratch.
+ (a') the same for -gpu -param 2 and -param 1 (sigma 2:1000, 1:1000) against
+     the CPU's ecm -param 2 / -param 1, at sizes and forced kernel shapes
+     covering solo odd and even L and distributed TPI; and a -param 2 / 1
+     batch resumed from a GPU save file at B1/2 (stage 1 continued from
+     B1done, sigmas from the file) against the CPU run from scratch.
  (b) planted factors (planted.tsv, from find_planted.py): a GPU batch of 32
      curves from the window start must report p found in the given step
-     by the given sigma; "bsgs" rows run with -gpubsgs.  planted_p2.tsv:
-     the same with -param 2 (PARAM=2 find_planted.py).
+     by the given sigma; "bsgs" rows run with -gpubsgs.  planted_p2.tsv /
+     planted_p1.tsv: the same with -param 2 / 1 (PARAM=2 find_planted.py).
 Exit status 1 on any failure.  Environment: ECM (default ./ecm), GPU_LOCK
 (a lock file: every GPU run holds flock on it).
 """
@@ -194,7 +194,8 @@ def cpu_x(tmp, d, s, param, b1, n_txt):
 
 
 def check_planted():
-    for name, param in (("planted.tsv", 3), ("planted_p2.tsv", 2)):
+    for name, param in (("planted.tsv", 3), ("planted_p2.tsv", 2),
+                        ("planted_p1.tsv", 1)):
         if os.path.exists(os.path.join(HERE, name)):
             check_planted_file(name, param)
 
@@ -231,6 +232,7 @@ def main():
         if "residues" in what:
             check_residues(tmp)
             check_residues_param(tmp, 2)
+            check_residues_param(tmp, 1)
         if "planted" in what:
             check_planted()
     print("check: %d failure(s), %.0f s" % (len(fails), time.monotonic() - t0))

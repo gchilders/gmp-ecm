@@ -44,9 +44,12 @@ struct gpu_s1_kc {
 /* The curve constant a24 = d = (A+2)/4 enters the ladder once per step,
  * as dK.  The kernels for GMP-ECM's parametrization 3 (P = 3, the
  * default) have d = s / 2^32 for a 32-bit s (D here): one row, gm_mul_ui.
- * The generic ones (P = 12) take -param 2: d a full residue, read from DD
- * (this thread's limbs of the curve's d, Montgomery form, < N) each step:
- * one full product. */
+ * The generic ones (P = 12) take -param 1 and 2, chosen at run time
+ * (uniformly for the launch, so one compiled kernel serves both):
+ *   DD == NULL  -param 1: d = s^2 / 2^64 for a 32-bit s: two rows;
+ *   else        -param 2: d a full residue, read from DD (this thread's
+ *               limbs of the curve's d, Montgomery form, < N) each step:
+ *               one full product. */
 template<int L, bool SOLO, int P, class G>
 __device__ __forceinline__ void
 ladder_step (const G &g,
@@ -70,6 +73,11 @@ ladder_step (const G &g,
   gm_mul<L, SOLO> (g, bZ, bZ, bX, N, np0);     /* bZ = AA*BB = new aX */
   if constexpr (P == 3)
     gm_mul_ui<L, SOLO> (g, t2, aZ, d, N, np0);   /* t2 = dK */
+  else if (dd == NULL)
+    {
+      gm_mul_ui<L, SOLO> (g, t2, aZ, d, N, np0); /* -param 1 */
+      gm_mul_ui<L, SOLO> (g, t2, t2, d, N, np0);
+    }
   else
     {
 #pragma unroll
@@ -119,9 +127,10 @@ swap_limbs (uint32_t (&a)[L], uint32_t (&b)[L])
 
 /* Process bits [b_start, b_start + b_count) of s, most significant first.
  * data holds, per curve, aX, aZ, bX, bZ (n limbs each, Montgomery form).
- * P = 3 (see ladder_step): curve i has s = sigma0 + i, or dlist[i] when
- * dlist is not NULL.  P = 12: dlist holds every curve's d, n limbs each
- * (Montgomery form, laid out as x0g).  The
+ * P = 3, or P = 12 with kc.param = 1 (see ladder_step): curve i has
+ * s = sigma0 + i, or dlist[i] when dlist is not NULL.  P = 12 with
+ * kc.param = 2: dlist holds every curve's d, n limbs each (Montgomery
+ * form, laid out as x0g).  The
  * ladder runs from (P, 2P) with P = (2 : 1), or with P = (x0 : 1) for a
  * resumed curve when x0g (n limbs per curve, Montgomery form) is given.
  * Every thread of the grid owns a real (or padding) curve: no early exits,
@@ -156,7 +165,7 @@ gpu_stage1_body (const G &g, const uint32_t * __restrict__ s_bits,
     }
   gm_dbl<L, SOLO> (g, N2, N);
 
-  const bool full = P != 3;
+  const bool full = P != 3 && kc.param == 2;
   const uint32_t d = full ? 0 : dlist != NULL ? dlist[inst] : sigma0 + inst;
   const uint32_t *dd = full ? dlist + (size_t) inst * n + off : NULL;
   const uint32_t *xd = x0g != NULL ? x0g + (size_t) inst * n + off : NULL;
@@ -206,7 +215,7 @@ struct gpu_s1_minb {
 };
 
 /* TPI = 1 (SOLO) or 2..32 threads per curve, within a warp; P is 3 for
-   the default parametrization, 12 for -param 2 (see ladder_step) */
+   the default parametrization, 12 for -param 1 and 2 (see ladder_step) */
 template<int L, bool SOLO, int P = 3>
 __global__ void __launch_bounds__ (GPU_TPB, (gpu_s1_minb<L, SOLO>::value))
 gpu_stage1_kernel (const uint32_t * __restrict__ s_bits, uint64_t s_nbits,

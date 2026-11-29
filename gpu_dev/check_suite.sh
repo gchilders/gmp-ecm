@@ -4,12 +4,12 @@
 #
 #  residues  stage-1 residues of -gpu (fixed sigma, B1 = 2e4, several sizes
 #            60-300 digits and forced kernel shapes) equal to the CPU's
-#            ecm -param 3 residues; the same for -gpu -param 2, and
-#            resumed -param 2 batches                             (~2 min)
+#            ecm -param 3 residues; the same for -gpu -param 2 and 1,
+#            and resumed -param 2 / 1 batches                     (~2 min)
 #  planted   planted ~25-digit factors found by -gpu end to end in stage 1,
 #            in stage 2 (polynomial) and in stage 2 (-gpubsgs), as
-#            recorded in gpu_dev/check/planted.tsv, and for -param 2
-#            in planted_p2.tsv                                    (~1.5 min)
+#            recorded in gpu_dev/check/planted.tsv, and for -param 2 / 1
+#            in planted_p2.tsv / planted_p1.tsv                   (~1.5 min)
 #  gpuecm    the repository's test.gpuecm                     (~25 s)
 #
 # Default: all three (~4 min).  ECM=path overrides the binary (./ecm).

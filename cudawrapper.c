@@ -164,8 +164,8 @@ A_from_sigma (mpz_t A, unsigned int sigma, mpz_t n)
   mpz_clear (tmp);
 }
 
-/* Curve of GMP-ECM's parametrization PARAM (2 or 3) for SIGMA, as the
-   CPU's get_curve_from_param2/3 give it: A and a24 = (A+2)/4, both mod N
+/* Curve of GMP-ECM's parametrization PARAM (1, 2 or 3) for SIGMA, as the
+   CPU's get_curve_from_param1/2/3 give it: A and a24 = (A+2)/4, both mod N
    (for 3, A as A_from_sigma gives it and a24 is not set).  The starting
    point is x0 = 2 for all three.  Returns ECM_NO_FACTOR_FOUND, or
    ECM_FACTOR_FOUND_STEP1 with the factor in F when making the curve hits a
@@ -180,6 +180,22 @@ gpu_curve_from_param (mpz_t A, mpz_t a24, mpz_t f, int param, uint32_t sigma,
   if (param == ECM_PARAM_BATCH_32BITS_D)
     {
       A_from_sigma (A, sigma, modulus->orig_modulus);
+      return ret;
+    }
+  if (param == ECM_PARAM_BATCH_SQUARE)
+    {
+      /* d = sigma^2 / 2^64, A = 4d - 2 (get_curve_from_param1) */
+      mpz_set_ui (a24, 1);
+      mpz_mul_2exp (a24, a24, 64);
+      mpz_invert (a24, a24, N);
+      mpz_mul_ui (a24, a24, sigma);
+      mpz_mul_ui (a24, a24, sigma);
+      mpz_mod (a24, a24, N);
+      if (mpz_sgn (a24) == 0 || mpz_cmp_ui (a24, 1) == 0)
+        return ECM_ERROR;
+      mpz_mul_2exp (A, a24, 2);
+      mpz_sub_ui (A, A, 2);
+      mpz_mod (A, A, N);
       return ret;
     }
   /* ECM_PARAM_BATCH_2 */
@@ -247,9 +263,9 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
      here, through the GPU memory and the BSGS fallback) */
   unsigned long k = k_parm;
   mpz_t *As = NULL;           /* every curve's A (stage 2) */
-  mpz_t *a24s = NULL;         /* and a24 = (A+2)/4, for -param 2 */
+  mpz_t *a24s = NULL;         /* and a24 = (A+2)/4, for -param 1 and 2 */
   int *curve_found = NULL;    /* making curve i found a factor (-param 2) */
-  int param;                  /* the parametrization: 3 (default) or 2 */
+  int param;                  /* the parametrization: 3 (default), 1 or 2 */
   /* A resumed batch (B1done set): params->x holds the saved residues and
      params->y their sigmas, packed as main.c's gpu_resume_batch does. */
   int resume = !ECM_IS_DEFAULT_B1_DONE (params->B1done);
@@ -275,15 +291,17 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       return ECM_ERROR;
     }
 
-  /* The GPU takes the batch parametrizations ECM_PARAM_BATCH_32BITS_D
-     (3, the default) and ECM_PARAM_BATCH_2 (2), with 32-bit sigmas */
+  /* The GPU takes the batch parametrizations: ECM_PARAM_BATCH_32BITS_D
+     (3, the default), ECM_PARAM_BATCH_SQUARE (1) and ECM_PARAM_BATCH_2 (2),
+     with 32-bit sigmas */
   if (params->param == ECM_PARAM_DEFAULT)
       mutable_params->param = ECM_PARAM_BATCH_32BITS_D;
 
   if (params->param != ECM_PARAM_BATCH_32BITS_D
+      && params->param != ECM_PARAM_BATCH_SQUARE
       && params->param != ECM_PARAM_BATCH_2)
     {
-      outputf (OUTPUT_ERROR, "GPU: Error, only param = 2 or 3 "
+      outputf (OUTPUT_ERROR, "GPU: Error, only param = 1, 2 or 3 "
                              "is accepted on GPU.\n");
       return ECM_ERROR;
     }
@@ -590,7 +608,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       array_found[i] = ECM_NO_FACTOR_FOUND;
     }
 
-  /* every curve's A (and a24 for -param 2), as the CPU makes them */
+  /* every curve's A (and a24 for -param 1, 2), as the CPU makes them */
   As = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
   ASSERT_ALWAYS (As != NULL);
   if (param != ECM_PARAM_BATCH_32BITS_D)

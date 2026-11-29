@@ -83,9 +83,9 @@ checkcode $? 6
 # test default param
 echo "2^349-1" | $ECM 587 0
 
-# test param=1 (refused), param=2 (opt-in on the GPU), param=0 (refused)
-echo "2^349-1" | $ECM -param 1 587 0
-checkcode $? 1
+# test param=1 and param=2 (opt-in on the GPU), and that param=0 is refused
+echo "2^349-1" | $ECM -sigma 1:1000 587 0
+checkcode $? 0
 echo "2^349-1" | $ECM -sigma 2:1000 587 0
 checkcode $? 0
 echo "2^349-1" | $ECM -param 0 587 0

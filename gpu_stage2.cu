@@ -20,7 +20,7 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 
 /* For each curve, with Q the stage 1 point (x-only, Montgomery form of the
  * param 3 curve, a24 = sigma / 2^32 mod N, or of the curve with the given
- * a24 for -param 2):
+ * a24 for -param 1 and 2):
  *
  *   baby steps  j Q for 1 <= j <= D/2, gcd (j, D) = 1   (table in memory)
  *   giant steps G_k = k D Q, G_{k+1} = G_k + DQ (difference G_{k-1})
@@ -593,7 +593,7 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
 
   /* host data: x residues and constants in Montgomery form */
   uint32_t *xin = (uint32_t *) calloc ((size_t) padded * n, sizeof (uint32_t));
-  /* -param 2: every curve's a24, laid out as xin */
+  /* -param 1 and 2: every curve's a24, laid out as xin */
   uint32_t *dfull = a24s == NULL ? NULL
                     : (uint32_t *) calloc ((size_t) padded * n, sizeof (uint32_t));
   uint32_t *Nl = (uint32_t *) malloc (n * sizeof (uint32_t));
