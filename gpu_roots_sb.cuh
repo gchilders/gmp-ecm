@@ -719,12 +719,17 @@ rt_step_body (const G &g, uint32_t tpi, uint32_t ninst, uint32_t nr, uint32_t S,
               rt_stage_wait ();
               const bool more = s > 0 || it + 1 < it1;
               const size_t next = (size_t) (s > 0 ? s - 1 : S - 1) * 4;
+              /* the next point is fd[s] itself when S = 1: copied after
+                 this addition's result is stored */
+              const bool late = S == 1;
               rt_add_lean<L> (g, cur, rt_qs<L> { sq, state, (size_t) s * 4,
                                                  TT, t },
                               cc, n, off, N, N2, np0,
-                              [&] { if (more)
+                              [&] { if (more && !late)
                                       rt_stage<L> (sq, state, next, TT, t); });
               rt_istore_pt<L, true> (state, cur, (size_t) s * 4, TT, t);
+              if (more && late)
+                rt_stage<L> (sq, state, next, TT, t);
             }
         }
       else
