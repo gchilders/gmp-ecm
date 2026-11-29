@@ -107,7 +107,27 @@ continuation and the usual default B2), add "-cpustage2":
 
   $ echo "(2^835+1)/33" | ./ecm -gpu -cpustage2 1e4
 
-The only parametrization compatible with GPU code is "-param 3".
+The GPU code takes the batch parametrizations "-param 3" (the default with
+-gpu), "-param 2" and "-param 1", with sigmas below 2^32:
+
+  $ echo "(2^835+1)/33" | ./ecm -gpu -param 2 1e6
+  $ echo "(2^835+1)/33" | ./ecm -gpu -sigma 2:1000 1e6
+
+-param 3 has a 32-bit curve constant, so each step 1 ladder step multiplies
+by it with a single row; -param 2 (curves with a torsion point of order 6)
+has a full-size constant, one more full product per step (step 1 11-14%
+slower), but by GMP-ECM's own model ("ecm -v", expected number of curves)
+each curve is about 1.2 times as likely to find a factor: measured on an
+RTX 3070 for 60-300 digit inputs at B1 = 3e6..260e6, -param 2 finds about
+13% more factors per hour than -param 3, so it is the better choice for
+long runs.  -param 1 (d a square) costs two rows per step (step 1 about 2%
+slower) and is about 1.04 times as likely (+3% factors per hour).  See
+gpu_dev/PERF_LOG.md (entry D).  -param 1 and 2 run up to 24572 bits (no wide or
+NTT step 1 kernels for them); the residues are exactly those of the CPU's
+"ecm -param 2 -sigma 2:S" (or 1:S).  Save files record the parametrization
+(PARAM=2), and -resume puts lines of the same parametrization into one GPU
+batch.  Adding -DGPU_NO_PARAM12 to NVCCFLAGS in the Makefile leaves their
+kernels out (about a fifth of the kernel-set compile time).
 
 You can save the end of step 1 with "-save" and resume it later, on the GPU
 too:
@@ -115,7 +135,7 @@ too:
   $ ./ecm -gpu -resume saved.txt 1e4 1e6
 
 With "-gpu", consecutive lines for the same number that are ECM with
-"-param 3" and the same B1done are resumed together as one GPU batch (their
+the same "-param" (1, 2 or 3) and the same B1done are resumed together as one GPU batch (their
 sigmas need not be consecutive; "-gpucurves n" caps the batch size).  If B1 is
 larger than the saved B1done, step 1 is continued on the GPU from B1done to
 B1 (giving exactly the residue a run from scratch to B1 would), then step 2

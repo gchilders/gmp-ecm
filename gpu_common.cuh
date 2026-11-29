@@ -43,6 +43,8 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 struct gpu_s1_const {
   uint32_t N[GPU_SOLO_MAX_L];
   uint32_t N2[GPU_SOLO_MAX_L];
+  uint32_t param;   /* 1 or 2 for the generic (-param 1, 2) kernels, any
+                       shape; the -param 3 kernels ignore it */
 };
 
 /* Stage 2 state slots per curve (gpu_stage2.cu).  AUX holds 2Q during

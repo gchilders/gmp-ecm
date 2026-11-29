@@ -19,7 +19,8 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 */
 
 /* For each curve, with Q the stage 1 point (x-only, Montgomery form of the
- * param 3 curve, a24 = sigma / 2^32 mod N):
+ * param 3 curve, a24 = sigma / 2^32 mod N, or of the curve with the given
+ * a24 for -param 1 and 2):
  *
  *   baby steps  j Q for 1 <= j <= D/2, gcd (j, D) = 1   (table in memory)
  *   giant steps G_k = k D Q, G_{k+1} = G_k + DQ (difference G_{k-1})
@@ -185,19 +186,25 @@ s2_fill_masks (s2_sieve &sv, uint32_t *mask, uint64_t k0, uint32_t count,
 struct s2_cpu {
   const __mpz_struct *N;
   mpz_t d, t1, t2, t3, t4;
-  s2_cpu (const mpz_t n, uint32_t sigma) : N (n)
+  /* a24 = sigma / 2^32 mod N (-param 3), or A24 when not NULL */
+  s2_cpu (const mpz_t n, uint32_t sigma, const __mpz_struct *a24 = NULL)
+    : N (n)
   {
     mpz_init (d);
     mpz_init (t1);
     mpz_init (t2);
     mpz_init (t3);
     mpz_init (t4);
-    /* a24 = sigma / 2^32 mod N */
-    mpz_set_ui (d, 1);
-    mpz_mul_2exp (d, d, 32);
-    mpz_invert (d, d, N);
-    mpz_mul_ui (d, d, sigma);
-    mpz_mod (d, d, N);
+    if (a24 != NULL)
+      mpz_mod (d, a24, N);
+    else
+      {
+        mpz_set_ui (d, 1);
+        mpz_mul_2exp (d, d, 32);
+        mpz_invert (d, d, N);
+        mpz_mul_ui (d, d, sigma);
+        mpz_mod (d, d, N);
+      }
   }
   ~s2_cpu ()
   {
@@ -283,7 +290,8 @@ s2_proper (mpz_t g, const mpz_t a, const mpz_t N)
  * Rare, so plain GMP arithmetic.  X0 is the curve's stage 1 x.  Returns 1
  * with a proper factor of N in F. */
 static int
-s2_replay (mpz_t f, const mpz_t x0, uint32_t sigma, const mpz_t N,
+s2_replay (mpz_t f, const mpz_t x0, uint32_t sigma, const __mpz_struct *a24,
+           const mpz_t N,
            uint32_t D, const std::vector<uint32_t> &jlist,
            const std::vector<int> &slot, uint64_t start, uint64_t hi,
            uint64_t k0, uint64_t kend)
@@ -291,7 +299,7 @@ s2_replay (mpz_t f, const mpz_t x0, uint32_t sigma, const mpz_t N,
   const uint32_t nbaby = jlist.size ();
   const uint32_t mw = (nbaby + 31) / 32;
   const uint32_t chunk = 16;   /* giant steps per gcd */
-  s2_cpu e (N, sigma);
+  s2_cpu e (N, sigma, a24);
   std::vector<__mpz_struct> bX (nbaby), bZ (nbaby),
                             term ((size_t) chunk * nbaby);
   for (auto &z : bX) mpz_init (&z);
@@ -436,8 +444,8 @@ s2_wait (cudaEvent_t start, cudaEvent_t stop)
 static void
 s2_jump (uint32_t *g_state, bool ntt, uint32_t n, uint32_t tpi, uint32_t L,
          uint32_t T, uint32_t padded, uint32_t curves, mpz_t *xs,
-         uint32_t sigma, const uint32_t *sigmas, const mpz_t N, uint32_t D,
-         uint64_t k0)
+         uint32_t sigma, const uint32_t *sigmas, const mpz_t *a24s,
+         const mpz_t N, uint32_t D, uint64_t k0)
 {
   const size_t words = (size_t) padded * n * S_COUNT;
   std::vector<uint32_t> st (words), a (n);
@@ -464,7 +472,8 @@ s2_jump (uint32_t *g_state, bool ntt, uint32_t n, uint32_t tpi, uint32_t L,
     };
   for (uint32_t i = 0; i < curves; i++)
     {
-      s2_cpu e (N, sigmas != NULL ? sigmas[i] : sigma + i);
+      s2_cpu e (N, sigmas != NULL ? sigmas[i] : sigma + i,
+                a24s != NULL ? a24s[i] : NULL);
       e.ladder (DX, DZ, tX, tZ, D, xs[i], QZ);           /* DQ */
       e.ladder (pX, pZ, cX, cZ, k0 - 1, DX, DZ);        /* G_(k0-1), G_k0 */
       put (i, S_PREV_X, pX);
@@ -500,7 +509,8 @@ int
 gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
                 const mpz_t B2min, const mpz_t B2,
                 uint32_t curves, uint32_t sigma, const uint32_t *sigmas,
-                int config, float *gputime, int verbose)
+                const mpz_t *a24s, int param, int config, float *gputime,
+                int verbose)
 {
   uint32_t tpi, L;
   gpu_ecm_plan_shape (config, &tpi, &L);
@@ -515,6 +525,12 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
   assert (ntt != NULL || (ks != NULL && ks->s2_main != NULL));
 
   *gputime = 0;
+  if (a24s != NULL && ntt != NULL)
+    {
+      outputf (OUTPUT_ERROR, "GPU: Error, no NTT stage 2 for -param %d\n",
+               param);
+      return ECM_ERROR;
+    }
   if (mpz_sizeinbase (B2, 2) > 62)
     {
       outputf (OUTPUT_ERROR, "GPU: Error, B2 too large for GPU stage 2\n");
@@ -577,6 +593,9 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
 
   /* host data: x residues and constants in Montgomery form */
   uint32_t *xin = (uint32_t *) calloc ((size_t) padded * n, sizeof (uint32_t));
+  /* -param 1 and 2: every curve's a24, laid out as xin */
+  uint32_t *dfull = a24s == NULL ? NULL
+                    : (uint32_t *) calloc ((size_t) padded * n, sizeof (uint32_t));
   uint32_t *Nl = (uint32_t *) malloc (n * sizeof (uint32_t));
   uint32_t *onel = (uint32_t *) malloc (n * sizeof (uint32_t));
   {
@@ -592,6 +611,12 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
         mpz_mul (x, xs[i < curves ? i : 0], R);
         mpz_mod (x, x, N);
         gpu_to_limbs (xin + (size_t) i * n, n, x);
+        if (dfull != NULL)
+          {
+            mpz_mul (x, a24s[i < curves ? i : 0], R);
+            mpz_mod (x, x, N);
+            gpu_to_limbs (dfull + (size_t) i * n, n, x);
+          }
       }
     mpz_clear (R);
     mpz_clear (x);
@@ -614,7 +639,13 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
                           cudaMemcpyHostToDevice));
 
   /* per-curve sigmas of a resumed batch (padding curves repeat curve 0's) */
-  uint32_t *g_dl = NULL;
+  uint32_t *g_dl = NULL, *g_dfull = NULL;
+  if (dfull != NULL)
+    {
+      CUDA_CHECK (cudaMalloc ((void **) &g_dfull, (size_t) padded * n * 4));
+      CUDA_CHECK (cudaMemcpy (g_dfull, dfull, (size_t) padded * n * 4,
+                              cudaMemcpyHostToDevice));
+    }
   if (sigmas != NULL)
     {
       std::vector<uint32_t> dl (padded, sigmas[0]);
@@ -652,7 +683,8 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
       else
         ks->s2_setup<<<blocks, GPU_TPB>>> (g_xin, g_N, g_one, np0, sigma, tpi,
                                            D / 2, g_jl, nbaby, g_baby,
-                                           g_state, s, s + cnt, next0, g_dl);
+                                           g_state, s, s + cnt, next0, g_dl,
+                                           g_dfull);
       CUDA_CHECK (cudaGetLastError ());
       batch_ms = s2_wait (bstart, stop);
       max_ms = std::max (max_ms, batch_ms);
@@ -689,7 +721,7 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
   if (k0 > 2 + S2_JUMP_MIN && k0 < kend)
     {
       s2_jump (g_state, ntt != NULL, n, tpi, L, T, padded, curves, xs, sigma,
-               sigmas, N, D, k0);
+               sigmas, a24s, N, D, k0);
       kstart = k0;
     }
 
@@ -771,11 +803,11 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
         mpz_gcd (f, v, N);
         if (mpz_cmp (f, N) == 0)
           {
-            outputf (OUTPUT_VERBOSE, "GPU stage 2: curve %u (-sigma 3:%u) "
-                     "has gcd N, redoing it on the CPU\n", i,
+            outputf (OUTPUT_VERBOSE, "GPU stage 2: curve %u (-sigma %d:%u) "
+                     "has gcd N, redoing it on the CPU\n", i, param,
                      sigmas != NULL ? sigmas[i] : sigma + i);
             if (s2_replay (v, xs[i], sigmas != NULL ? sigmas[i] : sigma + i,
-                           N, D, jlist, sv.slot, pstart, hi, k0,
+                           a24s != NULL ? a24s[i] : NULL, N, D, jlist, sv.slot, pstart, hi, k0,
                            kend))
               mpz_set (f, v);
           }
@@ -797,6 +829,9 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
   CUDA_CHECK (cudaFree (g_jl));
   if (g_dl != NULL)
     CUDA_CHECK (cudaFree (g_dl));
+  if (g_dfull != NULL)
+    CUDA_CHECK (cudaFree (g_dfull));
+  free (dfull);
   CUDA_CHECK (cudaFree (g_baby));
   CUDA_CHECK (cudaFree (g_state));
   CUDA_CHECK (cudaFree (g_mask));

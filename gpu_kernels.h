@@ -39,7 +39,7 @@ typedef void (*gpu_s2_setup_fn) (const uint32_t *, const uint32_t *,
                                  uint32_t, uint32_t, const uint32_t *,
                                  uint32_t, uint32_t *, uint32_t *,
                                  uint32_t, uint32_t, uint32_t,
-                                 const uint32_t *);
+                                 const uint32_t *, const uint32_t *);
 typedef void (*gpu_s2_main_fn) (const uint32_t *, uint32_t, uint32_t,
                                 const uint32_t *, uint32_t *,
                                 const uint32_t *, uint32_t, uint32_t);
@@ -48,7 +48,9 @@ typedef void (*gpu_s2_norm_fn) (uint32_t *, uint32_t, uint32_t *,
                                 uint32_t, uint32_t);
 
 struct gpu_kernel_set {
-  gpu_s1_fn s1;
+  gpu_s1_fn s1;          /* -param 3 (the default) */
+  gpu_s1_fn s1_gen;      /* -param 1 and 2: solo and distributed shapes
+                            only (NULL for the wide ones) */
   gpu_s2_setup_fn s2_setup;
   gpu_s2_norm_fn s2_norm;
   gpu_s2_main_fn s2_main;

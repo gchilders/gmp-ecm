@@ -103,6 +103,51 @@ Brent-Suyama degree.  A change that alters B2, dF/k or S (e.g. choose_S,
 ecm.c:1532) changes the success probability per curve and must be judged by
 expected time to find a factor (-v prints it), not by this headline.
 
+### Secondary metric: factors per hour (gpu_dev/bench/tlevel.py)
+
+    gpu_dev/bench/tlevel.py gpu_dev/bench/results/A.tsv [B.tsv ...]
+    gpu_dev/bench/tlevel.py --measure LABEL --param 2 [--extra "-k 4"] [--b2 "100*b1"]
+    gpu_dev/bench/tlevel.py --validate      # model vs ecm -v, CPU only, ~10 s
+
+For alternatives that change the success probability per curve (another
+-param, B2, dF/k, S): each cell (size, B1) gets the target factor size of
+its B1 level, 40/45/50/55/60 digits for B1 = 3e6/11e6/43e6/110e6/260e6, and
+the probability p that one curve finds such a factor from GMP-ECM's own
+model, exactly the "Expected number of curves" (= 1/p) that ecm -v prints:
+ecmprob (B1, B2, 10^(digits-0.5)/c, dF^2 k, S) (rho.c, through
+gpu_dev/bench/tlevel_prob.c linked with .libs/libecm.a), c = 0.3305 for
+param 3, 0.4164 for param 1, 1 for param 2 (print_expcurves, ecm.c), with
+the param, B2, dF, k and S of the GPU run itself (bench.py records param,
+B2, dF, k and the flags per cell, and the GPU run's own printed expected
+curves at the cell's level, which tlevel.py checks its model against; S is
+derived as ecm does: -power/-dickson if given, else choose_S (B2 - B1);
+1 for BSGS).
+With t = measured seconds per curve (s1 + s2 of the cell):
+
+    expected time per factor = t / p,   factors per hour = 3600 p / t
+
+Secondary headline = weighted geometric mean of factors per hour, same
+weights as the primary.  It is the metric for "-param 2 vs 3" or "-k 4"
+kinds of changes; for a change that keeps p (any pure speedup) it moves
+exactly with the primary curves/s.  bench.py takes PARAM (1/2/3, sigma
+PARAM:1000, stage 2 from a -param PARAM save file), EXTRA (ecm flags for
+every run) and B2 (Python expression of b1) for such alternatives; with none
+of them set it measures exactly as before (primary headline unchanged).
+GPU_LOCK=FILE (bench.py, check.py, check_suite.sh) holds flock on FILE for
+each ecm run, for a GPU shared with other jobs.
+
+Validation (`--validate`): for c155 3e6, c200 11e6, c300 43e6 (param 3),
+c200 110e6 and c100 260e6 (param 2), c250 43e6 (param 1), the model gives
+the CPU ecm -v table at 35..80 digits to within its rounding (worst
+0.96 of the rounding step), with the dF, k, B2 and S that run printed (the
+CPU's defaults equal the GPU's here: same B2, dF 2^14..2^18, k 2,3,5,4,4).
+At the default (param 3) cells p is 1/2872, 1/5429, 1/9009, 1/21207,
+1/49588 for the five levels (the same for every size: the model does not
+depend on N); `tlevel.py results/C2_final.tsv` (an older file without
+the new columns: param 3, S from choose_S) gives **1.1784 factors per
+hour** weighted
+(c200: 53.1, 7.58, 1.37, 0.186, 0.036 per hour at 3e6 .. 260e6).
+
 ## Baseline
 
 Label `baseline` (git 15188ce + the build fix and kset mechanism; 621 s).
@@ -1381,3 +1426,134 @@ Remaining ideas (estimates for stage 2 at -dickson 3):
 
 Correctness of the final tree: full kernel-set build (plain make) check_suite PASS
 (residues, planted, test.gpuecm incl. its 24571-bit case).
+### D. -gpu -param 2 and -param 1 (opt-in), judged by factors per hour
+
+What: the GPU now also runs GMP-ECM's parametrizations 2 (curves with a
+torsion point of order 6, full-size a24) and 1 (a24 = s^2/2^64); -param 3
+stays the default with bit-identical results (SASS of every -param 3
+stage-1 kernel checked identical before/after for solo L 21, 22, 31, 32;
+s2_setup gained a run-time branch, the other stage-2 kernels identical).
+
+* stage 1: one generic kernel per (L, solo/distributed shape),
+  gpu_stage1_kernel<L, SOLO, 12>: for -param 2 dK = K * d, d per curve
+  (Montgomery form) read from global memory each step like x0 of a
+  resumed curve (one full product instead of the one-row gm_mul_ui);
+  -param 1 two one-row products by s, chosen at run time
+  (gpu_s1_const.param, uniform per launch) so it costs no extra compile.
+  No wide / NTT kernels: -param 1/2 take inputs up to 24572 bits.  The
+  planner times the generic kernels themselves (plans keyed by param).
+  Bounds: gpu_dev/ladder_bounds.py (comment at the top of gpu_stage1.cu).
+* curves: A and a24 from the CPU's own get_curve_from_param2 / the
+  param-1 formula, sigma0 + i or the resumed sigmas; a curve whose making
+  hits a non-invertible element reports that factor in step 1 (as
+  ecm () does); messages print -sigma 2:S / 1:S.
+* stage 2: the polynomial path takes the curves' A (unchanged code); BSGS
+  s2_setup takes a full a24 per curve, s2_replay / s2_jump too.
+* save / resume: PARAM=2 / PARAM=1 written; -resume batches lines of the
+  same param on the GPU (stage 1 continued from B1done as before).
+
+Why: GMP-ECM's model (rho.c with the smoothness corrections of ecm.c: 1
+for param 2, 0.4164 for 1, 0.3305 for 3) gives a curve of -param 2 a
+1.18-1.22x higher chance of finding a factor at these levels, -param 1
+1.035-1.043x, for a slower ladder step.
+
+Compile time (nvcc of one kernel set, side by side): gpu_kset_16 (solo
+21-22) 61 -> 77 s, gpu_kset_21 (solo 31-32) 176 -> 219 s (+24-26 %; with
+separate -param 1 and -param 2 kernels it was 102 s / 307 s, hence the
+merged kernel).  Rebuilding everything (make -j16 GPU_KSETS=dev after a
+gpu_common.cuh change) took 10:49 here under a load of other builds, with
+gpu_kset_21 last; the other 8 sets then 3:42.  Adding -DGPU_NO_PARAM12 to
+NVCCFLAGS (Makefile) leaves the generic kernels out (-param 1/2 then report
+"no kernel").
+
+Bench (full suite, this binary, GPU shared with other agents but every ecm
+run holding the GPU lock; labels D_p3, D_p2, D_p1 = PARAM=3/2/1 bench.py):
+
+| | curves/s headline | factors/hour (tlevel.py) | stage 1 vs -param 3 |
+|---|---|---|---|
+| -param 3 (default) | 3.3890 (C2_final 3.4046: -0.46 %, noise) | 1.1730 | 1 |
+| -param 2 | 3.1914 (x0.942) | **1.3222 (x1.127, +12.7 %)** | x1.106 (c60) .. 1.136 (c200) |
+| -param 1 | 3.3663 (x0.993) | 1.2093 (x1.031, +3.1 %) | x1.013 .. 1.025 |
+
+Stage 2 does the same work for the three (A only changes the numbers);
+its measured per-curve times differ by 0.95-1.05x between the runs, which
+were hours apart on the shared GPU (noise; no cell-wise pattern).  Per cell (f/h = factors per hour; p2/p3, p1/p3:
+ratios of f/h; s1: stage-1 time ratios; expected curves are the same at
+every size):
+
+| digits | B1 | exp curves p3 / p2 / p1 | f/h p3 | f/h p2 | f/h p1 | p2/p3 | p1/p3 | s1 p2/p3 | s1 p1/p3 |
+|---|---|---|---|---|---|---|---|---|---|
+| 60 | 3e+06 | 2872 / 2351 / 2753 | 252.7 | 303.5 | 265.3 | 1.201 | 1.050 | 1.113 | 1.023 |
+|  | 1.1e+07 | 5429 / 4482 / 5208 | 38.04 | 44.61 | 39.55 | 1.173 | 1.040 | 1.108 | 1.024 |
+|  | 4.3e+07 | 9009 / 7557 / 8704 | 7.135 | 8.271 | 7.344 | 1.159 | 1.029 | 1.106 | 1.024 |
+|  | 1.1e+08 | 21207 / 17884 / 20479 | 0.9614 | 1.112 | 0.9921 | 1.156 | 1.032 | 1.106 | 1.024 |
+|  | 2.6e+08 | 49588 / 42057 / 47888 | 0.1916 | 0.218 | 0.1973 | 1.137 | 1.030 | 1.106 | 1.024 |
+| 100 | 3e+06 |  | 145.1 | 171.4 | 150 | 1.182 | 1.034 | 1.117 | 1.024 |
+|  | 1.1e+07 |  | 21.56 | 25.34 | 22.56 | 1.175 | 1.046 | 1.114 | 1.025 |
+|  | 4.3e+07 |  | 3.973 | 4.518 | 4.045 | 1.137 | 1.018 | 1.113 | 1.025 |
+|  | 1.1e+08 |  | 0.5496 | 0.626 | 0.5611 | 1.139 | 1.021 | 1.113 | 1.025 |
+|  | 2.6e+08 |  | 0.109 | 0.1218 | 0.1114 | 1.118 | 1.023 | 1.113 | 1.025 |
+| 155 | 3e+06 |  | 77.07 | 89.32 | 79.88 | 1.159 | 1.037 | 1.124 | 1.015 |
+|  | 1.1e+07 |  | 11.28 | 12.98 | 11.72 | 1.150 | 1.039 | 1.122 | 1.015 |
+|  | 4.3e+07 |  | 2.021 | 2.278 | 2.089 | 1.127 | 1.034 | 1.122 | 1.015 |
+|  | 1.1e+08 |  | 0.2854 | 0.3215 | 0.2982 | 1.127 | 1.045 | 1.122 | 1.015 |
+|  | 2.6e+08 |  | 0.05552 | 0.06027 | 0.05764 | 1.086 | 1.038 | 1.122 | 1.015 |
+| 200 | 3e+06 |  | 52.84 | 59.99 | 54.43 | 1.135 | 1.030 | 1.136 | 1.022 |
+|  | 1.1e+07 |  | 7.56 | 8.748 | 7.789 | 1.157 | 1.030 | 1.134 | 1.022 |
+|  | 4.3e+07 |  | 1.368 | 1.528 | 1.401 | 1.117 | 1.024 | 1.134 | 1.022 |
+|  | 1.1e+08 |  | 0.1847 | 0.2074 | 0.1895 | 1.123 | 1.026 | 1.134 | 1.022 |
+|  | 2.6e+08 |  | 0.03595 | 0.03983 | 0.03685 | 1.108 | 1.025 | 1.134 | 1.022 |
+| 250 | 3e+06 |  | 36.05 | 41.49 | 37.06 | 1.151 | 1.028 | 1.120 | 1.024 |
+|  | 1.1e+07 |  | 5.174 | 5.911 | 5.346 | 1.143 | 1.033 | 1.118 | 1.024 |
+|  | 4.3e+07 |  | 0.9161 | 1.024 | 0.9326 | 1.118 | 1.018 | 1.118 | 1.024 |
+|  | 1.1e+08 |  | 0.1275 | 0.1431 | 0.1326 | 1.123 | 1.040 | 1.118 | 1.024 |
+|  | 2.6e+08 |  | 0.02457 | 0.02794 | 0.0248 | 1.137 | 1.009 | 1.118 | 1.024 |
+| 270 | 3e+06 |  | 32.82 | 37.51 | 33.87 | 1.143 | 1.032 | 1.135 | 1.013 |
+|  | 1.1e+07 |  | 4.745 | 5.379 | 4.929 | 1.134 | 1.039 | 1.134 | 1.013 |
+|  | 4.3e+07 |  | 0.8321 | 0.9219 | 0.8577 | 1.108 | 1.031 | 1.133 | 1.013 |
+|  | 1.1e+08 |  | 0.1184 | 0.1313 | 0.122 | 1.109 | 1.030 | 1.133 | 1.013 |
+|  | 2.6e+08 |  | 0.02272 | 0.02506 | 0.02326 | 1.103 | 1.024 | 1.133 | 1.013 |
+| 300 | 3e+06 |  | 28.78 | 32.69 | 29.72 | 1.136 | 1.033 | 1.134 | 1.017 |
+|  | 1.1e+07 |  | 4.183 | 4.723 | 4.33 | 1.129 | 1.035 | 1.133 | 1.017 |
+|  | 4.3e+07 |  | 0.7251 | 0.7986 | 0.7451 | 1.101 | 1.028 | 1.133 | 1.017 |
+|  | 1.1e+08 |  | 0.1051 | 0.1167 | 0.1093 | 1.110 | 1.040 | 1.133 | 1.017 |
+|  | 2.6e+08 |  | 0.02027 | 0.02208 | 0.02069 | 1.089 | 1.021 | 1.133 | 1.017 |
+
+Every cell gains with -param 2 (x1.086 at c155 260e6 .. x1.201 at c60
+3e6): the probability gain (x1.18-1.22, smaller at the higher levels)
+outweighs the stage-1 cost (x1.11-1.14, a larger share of the time at
+large sizes), less so where stage 1 dominates.  -param 1 gains 1-5 % per
+cell; its stage 1 costs 1.3-2.5 %, more than the ~0.6 % one extra row
+should (the run-time branch in the shared kernel; a separate -param 1
+kernel was not timed, it would add ~25 % more kernel-set compile time).
+
+Model check: the GPU runs' own -v tables equal tlevel.py's model
+(c200 110e6 -param 2: 17884 curves for 55 digits; c300 260e6 -param 1:
+47888 for 60; c155 43e6 -param 2: 7557 for 50; c100 11e6 -param 1: 5208
+for 45; c250 3e6 -param 3: 2872 for 40), besides the CPU --validate.
+The comparison rests on GMP-ECM's smoothness corrections for the three
+families (averages derived for those families, ecm.c:46-56); nothing here
+re-derives them.
+
+**Recommendation: run production -gpu work with -param 2** (+12.7 %
+factors per hour weighted, better in every cell; curves/s drops 5.8 %,
+which is the wrong metric for this change).  -param 1 is a smaller gain
+(+3.1 %).  The default stays -param 3 (bit-identical results, same
+speed).  To switch: `ecm -gpu -param 2 B1 [B2]` or `-sigma 2:S`;
+-save writes PARAM=2 lines and -gpu -resume takes them back as GPU
+batches; a CPU run reproduces any curve with `ecm -param 2 -sigma 2:S`.
+Limits: -param 1/2 only up to 24572 bits (no wide/NTT kernels).
+
+Correctness: check_suite PASS (full build, 101 s + test.gpuecm): the 22
+-param 3 residue comparisons as before; -param 2 residues = CPU ecm
+-param 2 for c60/c155/c300 default batches (1x7, 1x17, 1x32), 32-curve
+plans (1x7, 8x3, 8x4) and forced 1x13, 1x18, 1x22, 2x4, 4x6, 8x4, 32x2,
+and two resumed batches (B1done 1e4 -> 2e4, c155 and c300); -param 1 the
+same at c100/c155/c250 and forced 1x22, 4x8, plus a resumed batch; planted
+factors through stage 1, polynomial and BSGS stage 2 for -param 2 (c60,
+c155, c300: planted_p2.tsv) and -param 1 (c155, c270: planted_p1.tsv),
+each confirmed by the CPU when generated; test.gpuecm (now runs -param
+1/2 and refuses -param 0).  Curve making that hits a factor (-param 2,
+N = 10007 * c60, sigma 2:9990..10021, B1 = 10): the GPU reports exactly
+the CPU's finders 9992 9998 10007 10008 10009 10017, 10008 being the one
+whose curve construction itself fails mod 10007.
