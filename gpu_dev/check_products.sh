@@ -11,6 +11,8 @@
 set -e
 cd "$(dirname "$0")/.."
 ECM=${ECM:-./ecm}
+# EXTRA: more ecm options for both runs (e.g. "-dickson 3")
+EXTRA=${EXTRA:-}
 W=gpu_dev/bench/work
 cells="$*"
 [ -z "$cells" ] && cells="60:3e6:4 100:3e6:4 155:3e6:4 200:3e6:4 250:3e6:4 270:3e6:4 300:3e6:4 60:11e6:4 100:11e6:4 155:11e6:4 200:11e6:4 250:11e6:4 270:11e6:4 300:11e6:4 155:110e6:2 200:110e6:2 300:110e6:2"
@@ -28,11 +30,11 @@ with open(src) as fi, open('$f', 'w') as fo:
         fo.write(rebase_save.rebase(line, $B1))
 "
   if [ -n "$LOCK" ]; then
-    flock "$LOCK" $ECM -gpu -v -v -v -resume $f $B1 | grep "Product of G" > $tmp/g || true
+    flock "$LOCK" $ECM -gpu $EXTRA -v -v -v -resume $f $B1 | grep "Product of G" > $tmp/g || true
   else
-    $ECM -gpu -v -v -v -resume $f $B1 | grep "Product of G" > $tmp/g || true
+    $ECM -gpu $EXTRA -v -v -v -resume $f $B1 | grep "Product of G" > $tmp/g || true
   fi
-  $ECM -cpustage2 -v -v -v -v -resume $f $B1 | grep "Product of G" > $tmp/c || true
+  $ECM -cpustage2 $EXTRA -v -v -v -v -resume $f $B1 | grep "Product of G" > $tmp/c || true
   if [ "$(grep -c . $tmp/g)" = "$n" ] && cmp -s $tmp/g $tmp/c; then
     echo "ok   c$d B1=$b1 ($n curves)"
   else

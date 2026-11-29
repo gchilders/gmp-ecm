@@ -784,9 +784,12 @@ k_to_z_t (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
    thread per coefficient adds them, low to high, into its digits with the
    carry, alpha B, m N (m from columns 0 and 1) as k_to_z_t does; the
    digits go out through shared memory (coalesced).  TOTAL = C B < 2^32
-   coefficients. */
+   coefficients.  RN = 3 at five blocks per SM (48 registers, a few
+   spills): its phases (loads, products, digit pass) overlap better across
+   blocks, 1.69 -> 1.35 ms for 2^20 coefficients at 664 bits; RN = 5 loses
+   with four. */
 template<int RN>
-__global__ void __launch_bounds__ (256, RN <= 5 ? 3 : 2)
+__global__ void __launch_bounds__ (256, RN <= 3 ? 5 : RN <= 5 ? 3 : 2)
 k_to_z_mm (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
            uint32_t C, uint32_t total, int nl, int P, const uint32_t *pr,
            const uint2 *minv, const unsigned long long *ip,
