@@ -1557,3 +1557,111 @@ each confirmed by the CPU when generated; test.gpuecm (now runs -param
 N = 10007 * c60, sigma 2:9990..10021, B1 = 10): the GPU reports exactly
 the CPU's finders 9992 9998 10007 10008 10009 10017, 10008 being the one
 whose curve construction itself fails mod 10007.
+
+### S4. RNS/NTT engine, round 3 (target: -param 2 -dickson 3)
+
+Measured at the coming GPU default, -param 2 (sigma 2:1000 resume files,
+bench.py's c200 / c300 `.p2` stage-1 saves) with `-dickson 3`, and
+secondarily at the default S.  Stage 2 per curve: marginal (T(2C) - T(C)) /
+C and T(2C) / 2C, C = two full sub-batches, one run each
+(gpu_dev/bench/work/s2m.py, not committed); run-to-run noise of these is
+about 1-2 %, so kernel-level effects are also given from nsys (kernel sums
+of one run of C curves, same binary pair back to back).
+
+Fresh profile (git e4b5c96 + nothing, dev ksets).  Phases (GMPECM_S2POLY_PROF,
+synchronising; ms per curve at C curves):
+
+| cell | roots setup | roots F | F, tree | 1/F, prep | roots G | G | G H mod F | eval | gcd | total |
+|---|---|---|---|---|---|---|---|---|---|---|
+| c200 11e6 d3 (B 40) | 0.46 | 1.12 | 2.26 | 1.23 | 3.16 | 6.71 | 2.66 | 4.32 | 0.20 | 22.11 |
+| c200 110e6 d3 (B 9) | 2.08 | 4.93 | 11.37 | 5.17 | 16.98 | 45.09 | 15.67 | 21.34 | 0.78 | 123.40 |
+| c300 11e6 d3 (B 27) | 0.47 | 1.93 | 4.03 | 2.01 | 4.99 | 12.05 | 4.60 | 7.68 | 0.78 | 38.55 |
+| c300 110e6 d3 (B 6) | 2.13 | 10.73 | 19.95 | 8.50 | 24.97 | 79.79 | 27.13 | 37.59 | 3.00 | 213.79 |
+
+("G" is G's product tree, i.e. RNS convolutions plus the Z/N low levels.)
+Kernel shares of the stage-2 kernels (nsys, C curves; the stage-1 planner's
+timing kernels left out):
+
+| cell | kernels ms | roots step | roots setup/vec | Z/N tree+eval | k_ntt_rad | k_conv_fused | k_ntt_cols | to_z | from_z | Z/N lin/rev/prod | mul_corr |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| c200 11e6 | 2015 | 14.9 | 4.4 | 23.6 | 15.1 | 15.2 | 6.2 | 8.8 | 7.6 | 3.5 | 0.7 |
+| c200 110e6 | 2232 | 15.3 | 4.4 | 14.0 | 20.1 | 13.8 | 9.5 | 10.3 | 8.2 | 3.5 | 0.9 |
+| c300 11e6 | 2326 | 18.3 | 2.7 | 17.1 | 12.6 | 15.8 | 5.0 | 12.2 | 10.2 | 5.6 | 0.6 |
+| c300 110e6 | 2847 | 17.3 | 2.4 | 15.7 | 16.0 | 13.2 | 7.5 | 12.7 | 9.6 | 4.8 | 0.7 |
+
+So the RNS engine (transforms, conversions, products) is 54-63 % of the
+stage-2 kernels at -dickson 3; the transforms (k_ntt_rad + k_conv_fused +
+k_ntt_cols) 36-43 %, the conversions 16-23 %.  In-block 2^14 rows (1024
+threads, 64 KB): c200 11e6 96 ms (4.3 %), c300 110e6 101 ms (3.3 %), at
+173 GB/s; the 2^13 rows passes of the four-step transforms run at
+226-232 GB/s.
+
+Baseline stage 2, ms per curve (marginal / at 2C):
+
+| cell | -dickson 3 | default S |
+|---|---|---|
+| c200 11e6 | 22.15 / 22.27 | 30.59 / 30.97 |
+| c200 110e6 | 123.56 / 124.28 | 278.44 / 278.53 |
+| c300 11e6 | 38.13 / 38.52 | 57.23 / 57.44 |
+| c300 110e6 | 211.17 / 212.75 | 518.83 / 519.21 |
+
+#### S4-1. to_z: the CRT's t_i from the inverse transforms, parallel column pass, RN 4
+
+Where the time went (gpu_dev/bench/work/cvb.cu-style microbench, 2^19
+coefficients at 997 bits, a version of k_to_z_mm with switches): of 1.42 ms,
+the products 0.64 ms (1.8e12 MAC/s, at the IMAD.WIDE roofline), the
+conversion y -> t_i = y M_i^-1 mod p_i (three loads of per-prime constants
+and a Shoup product per residue) 0.20-0.25 ms, the tile skeleton
+(barriers, tile stores) 0.25 ms, the one-thread-per-coefficient column
+pass 0.17-0.25 ms, DRAM traffic mostly hidden (0.07 ms on top).  The memory
+alone runs at 338 GB/s.  So the kernel is instruction/latency bound, not
+memory bound, and the "parallel digit pass" alone is worth only ~5 %.
+
+What (gpu_rns.cu):
+* d_sct: the inverse transforms whose results go to to_z (conv,
+  conv_prep, conv_monic, corr_kept: k_conv_fused's scaling, ntt_ex's
+  last-pass / k_scale scaling) use a second scaling table, 2^-lg (2^32)
+  times M_i^-1 mod p_i, so they leave t_i itself (canonical); to_z then
+  skips the conversion (rns_tval: with PRE, t_i = y, or y - M_i^-1 for
+  conv_monic's -1 at x^0).  The public gpu_rns_to_z still takes plain
+  residues (tests).
+* k_to_z_mm rewritten: column blocks only where A4 has columns (w0 <
+  NL4; the at most two columns above, m N's top limb and the carry, in the
+  last block's tail), so 32 limbs (c300) run RN 4 in one block of 32
+  columns instead of RN 5 (40 columns, 8 of them zero products); RN from
+  3..7 (tz_rn).  The column pass by four threads per coefficient (lanes 4c
+  + k, segments of TN / 4 columns, each with carry-in 0, then three rounds
+  of shuffles: a segment's carry-out for carry-in CIN < 2^64 is its own
+  carry plus 1 iff the low two words plus CIN overflow and the other words
+  are all ones; columns 0 and 1 are not written back since every lane
+  reads them for m).  Three blocks per SM (80 registers).
+* Not kept: a register prefetch of the next tile's residues and A4 words
+  (needs ~125 registers, 2 blocks per SM: 1.16 vs 1.15 ms at 997 bits,
+  worse at 664 bits); 4 or 5 blocks per SM for RN 3 (spills: 1.37 / 2.6 ms
+  vs 1.31).
+
+Microbench (2^19 coefficients at 997 bits, 2^20 at 664 bits, same
+process, warm): 997 bits 1.47 -> 1.15 ms (raw residues) -> 1.10 ms (PRE);
+664 bits 1.40-1.42 -> 1.37-1.40 ms raw, 1.33 ms PRE.  In stage 2 (nsys,
+k_to_z_mm total): c300 11e6 283.0 -> 226.4 ms (-20 %, stage-2 kernels
+-2.8 %), c300 110e6 362.3 -> 278.1 ms (-23 %, -2.5 %), c200 11e6 177.9 ->
+177.9 ms (RN 3: no change; its products are the larger part and the
+old kernel ran 5 blocks per SM).
+
+Stage 2, ms per curve (marginal / at 2C), base -> S4-1:
+
+| cell | -dickson 3 | default S |
+|---|---|---|
+| c200 11e6 | 22.15 / 22.27 -> 22.39 / 22.52 | 30.59 / 30.97 -> 31.29 / 31.49 |
+| c200 110e6 | 123.56 / 124.28 -> 124.56 / 125.47 | 278.44 / 278.53 -> 281.06 / 281.67 |
+| c300 11e6 | 38.13 / 38.52 -> 37.50 / 37.81 | 57.23 / 57.44 -> 56.44 / 56.65 |
+| c300 110e6 | 211.17 / 212.75 -> 208.58 / 210.12 | 518.83 / 519.21 -> 512.00 / 515.88 |
+
+c300 -1.2..-1.8 % (kernels -2.5..-2.8 %), c200 within noise (+0.8..+1.1 %;
+kernel time identical).  Well short of the expected -3..-5 %: the
+conversion's products are at the multiply roofline (0.55-0.64 ms of the
+1.1 ms at c300), and what was overhead is now mostly gone.  Kept for c300.
+
+Correctness: rns_test 16 / 18 and polyalg_test ALL OK; check_suite:
+residues and planted ok, test.gpuecm only its 24571-bit case (dev ksets,
+known); check_products PASS (17 cells) and PASS with EXTRA="-dickson 3".

@@ -163,6 +163,9 @@ struct gpu_rns {
                                        c - 1 w_(split+c)^(+-j) (w_l of order
                                        2^l) times 2^32 mod p */
   uint2 *d_sc;                      /* [P][K+1][2]: 2^-lg (2^32 if nmul) */
+  uint2 *d_sct;                     /* the same times M_i^-1 mod p_i: the
+                                       inverse transforms whose results go
+                                       to to_z leave the CRT's t_i */
   uint32_t *d_pow;                  /* [NL][P]: 2^(32 j) mod p */
   uint32_t *d_pow64;                /* [NL][P]: 2^(32 j + 64) mod p */
   uint32_t *d_r64;                  /* [P]: 2^64 mod p */
@@ -565,13 +568,25 @@ k_from_z_pad (uint32_t *res, size_t rowlen, size_t C, size_t rows,
     }
 }
 
+/* t_i = y M_i^-1 mod p (canonical), of y - 1 if SUB; with PRE, y is
+   already y' M_i^-1 (see d_sct) and t_i = y - SUB M_i^-1 */
+static __device__ __forceinline__ uint32_t
+rns_tval (uint32_t y, bool sub, int pre, uint2 mi, uint32_t p)
+{
+  if (pre)
+    return !sub ? y : y >= mi.x ? y - mi.x : y + p - mi.x;
+  if (sub)
+    y = y == 0 ? p - 1 : y - 1;
+  return rns_red (rns_shoup (y, mi.x, mi.y, p), p);
+}
+
 /* one block per (coefficient, polynomial); shared: col_lo[NL] (u64),
    col_hi[NL], s[NL + 3], t[P] */
 __global__ void
 k_to_z (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen, int B,
         int nl, int P, const uint32_t *pr, const uint2 *minv,
         const unsigned long long *ip, const uint32_t *A, const uint32_t *Bm,
-        const uint32_t *N, unsigned long long ninv, int sub1)
+        const uint32_t *N, unsigned long long ninv, int sub1, int pre)
 {
   extern __shared__ unsigned long long shq[];
   __shared__ unsigned long long asum;
@@ -589,10 +604,8 @@ k_to_z (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen, int B,
   for (int i = threadIdx.x; i < P; i += blockDim.x)
     {
       const uint32_t p = pr[i];
-      uint32_t y = res[((size_t) b * P + i) * rowlen + c];
-      if (sub1 && c == 0)
-        y = y == 0 ? p - 1 : y - 1;
-      const uint32_t ti = rns_red (rns_shoup (y, minv[i].x, minv[i].y, p), p);
+      const uint32_t y = res[((size_t) b * P + i) * rowlen + c];
+      const uint32_t ti = rns_tval (y, sub1 && c == 0, pre, minv[i], p);
       t[i] = ti;
       part += ((unsigned long long) ti * ip[i]) >> 15;
     }
@@ -667,7 +680,7 @@ k_to_z_t (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
           size_t C, int B, int nl, int P, const uint32_t *pr,
           const uint2 *minv, const unsigned long long *ip, const uint32_t *A4,
           const uint32_t *B4, const uint32_t *N4, unsigned long long ninv,
-          int sub1)
+          int sub1, int pre)
 {
   extern __shared__ uint32_t tsh[];
   const int T = blockDim.x, tid = threadIdx.x;
@@ -681,10 +694,8 @@ k_to_z_t (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
   for (int i = 0; i < P; i++)
     {
       const uint32_t p = pr[i];
-      uint32_t y = res[((size_t) b * P + i) * rowlen + c];
-      if (sub1 && c == 0)
-        y = y == 0 ? p - 1 : y - 1;
-      const uint32_t ti = rns_red (rns_shoup (y, minv[i].x, minv[i].y, p), p);
+      const uint32_t y = res[((size_t) b * P + i) * rowlen + c];
+      const uint32_t ti = rns_tval (y, sub1 && c == 0, pre, minv[i], p);
       tsh[i * T + tid] = ti;
       asum += ((unsigned long long) ti * ip[i]) >> 15;
     }
@@ -781,96 +792,118 @@ k_to_z_t (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
 
 /* The same as a matrix product: [coefficients x P] (t) times [P x NL4]
    (A4), CV_TM coefficients by TN = 8 RN limb columns at a time (cv_mac),
-   the t_i of CV_TK primes at a time made from the residues in the block
-   (and alpha with the first columns).  After each block of columns, one
-   thread per coefficient adds them, low to high, into its digits with the
-   carry, alpha B, m N (m from columns 0 and 1) as k_to_z_t does; the
-   digits go out through shared memory (coalesced).  TOTAL = C B < 2^32
-   coefficients.  RN = 3 at five blocks per SM (48 registers, a few
-   spills): its phases (loads, products, digit pass) overlap better across
-   blocks, 1.69 -> 1.35 ms for 2^20 coefficients at 664 bits; RN = 5 loses
-   with four. */
+   the t_i of CV_TK primes at a time (from the residues in the block, or
+   the residues themselves with PRE: the inverse transforms' last pass
+   already multiplied them by M_i^-1, see d_sct) and alpha with the first
+   column block.  Column blocks only where A4 has columns (w0 < NL4); the
+   at most two columns above (m N's top and the carry) in the last
+   block's tail.  After each block the columns are added, low to high,
+   into the words of S + alpha B + m N (m from columns 0 and 1) by four
+   threads per coefficient (lanes 4c + k, segment k = columns k SEG ..
+   k SEG + SEG - 1, SEG = TN / 4), each with a carry in of 0; then the
+   carry into each segment: segment k's carry out for a carry in CIN <
+   2^64 is its own carry plus 1 when its words D and CIN overflow, i.e.
+   when the low two words of D plus CIN do and the others are all ones
+   (three rounds of shuffles).  The words go out through shared memory
+   (coalesced).  TOTAL = C B < 2^32 coefficients.  Before: one thread per
+   coefficient for the whole column block, the conversion in the kernel
+   and columns up to NL + 2 (RN 5 at 32 limbs): 1.47 -> 1.00 ms at 997
+   bits, 1.42 -> 1.14 ms at 664 bits (2^19 / 2^20 coefficients). */
+#define TZ_MINB(RN) ((RN) <= 5 ? 3 : 2)
 template<int RN>
-__global__ void __launch_bounds__ (256, RN <= 3 ? 5 : RN <= 5 ? 3 : 2)
+__global__ void __launch_bounds__ (256, TZ_MINB (RN))
 k_to_z_mm (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
            uint32_t C, uint32_t total, int nl, int P, const uint32_t *pr,
            const uint2 *minv, const unsigned long long *ip,
            const uint32_t *A4, const uint32_t *B4, const uint32_t *N4,
-           unsigned long long ninv, int sub1)
+           unsigned long long ninv, int sub1, int pre)
 {
-  constexpr int TN = 8 * RN, RNP = CV_RNP (RN);
-  /* the products' tiles Ts, Ws, then the column sums lo + 2^32 (Cm + 2^32
-     Ch) (Ch < 2^16: P < 2^18 four-term groups, each below 2^32) */
+  constexpr int TN = 8 * RN, RNP = CV_RNP (RN), SEG = TN / 4, CS = TN + 3;
+  /* the products' tiles Ts, Ws, then the column sums lo + 2^32 (Cm +
+     2^32 Ch) (Ch < 2^16: P < 2^18 four-term groups, each below 2^32), CS
+     columns per coefficient (TN, the tail, odd: no bank conflicts) */
   constexpr int MW = CV_TK * (CV_TM + 1) + CV_TK * 8 * RNP;
-  constexpr int DW = 2 * CV_TM * (TN + 1) + (CV_TM * (TN + 1) + 1) / 2;
+  constexpr int DW = 2 * CV_TM * CS + (CV_TM * CS + 1) / 2;
+  constexpr int NW = (CV_TK * TN + 255) / 256;
   __shared__ __align__ (16) uint32_t sh[MW > DW ? MW : DW];
-  __shared__ size_t roff[CV_TM], ooff[CV_TM];
+  __shared__ size_t ooff[CV_TM];
   __shared__ unsigned long long asum[4][CV_TM];
-  __shared__ bool cz[CV_TM];
   uint32_t (*Ts)[CV_TM + 1] = (uint32_t (*)[CV_TM + 1]) sh;
   uint32_t (*Ws)[8][RNP] = (uint32_t (*)[8][RNP]) (sh + CV_TK * (CV_TM + 1));
-  uint32_t (*Cl)[TN + 1] = (uint32_t (*)[TN + 1]) sh;
-  uint32_t (*Cm)[TN + 1] = Cl + CV_TM;
-  uint16_t (*Ch)[TN + 1] = (uint16_t (*)[TN + 1]) (Cm + CV_TM);
+  uint32_t (*Cl)[CS] = (uint32_t (*)[CS]) sh;
+  uint32_t (*Cm)[CS] = Cl + CV_TM;
+  uint16_t (*Ch)[CS] = (uint16_t (*)[CS]) (Cm + CV_TM);
   const int tid = threadIdx.x, tx = tid & 31, ty = tid >> 5;
   const int nl4 = (nl + 3) & ~3;
   const uint32_t x0 = blockIdx.x * CV_TM;
   const int nv = (int) min ((uint32_t) CV_TM, total - x0);
-  if (tid < nv)
-    {
-      const uint32_t x = x0 + tid, b = x / C, c = x - b * C;
-      roff[tid] = (size_t) b * P * rowlen + c;
-      ooff[tid] = ((size_t) b * sc + c) * nl;
-      cz[tid] = sub1 && c == 0;
-    }
   /* T tiles: thread does coefficient tm, primes tk + 4 u */
   const int tm = tid % CV_TM, tk = tid / CV_TM;
-  unsigned long long apart = 0;
-  /* the digit pass: thread tid < nv does coefficient tid */
-  uint32_t alpha = 0, mlo = 0, mhi = 0;
-  uint64_t carry = 0, l0 = 0, h0 = 0;
-  for (int w0 = 0; w0 < nl + 2; w0 += TN)
+  size_t roff = 0;
+  bool cz = false;
+  if (tm < nv)
     {
+      const uint32_t x = x0 + tm, b = x / C, c = x - b * C;
+      roff = (size_t) b * P * rowlen + c;
+      cz = sub1 && c == 0;
+      if (tk == 0)
+        ooff[tm] = ((size_t) b * sc + c) * nl;
+    }
+  unsigned long long apart = 0;
+  /* the column pass: coefficient c, segment sk */
+  const int c = tid >> 2, sk = tid & 3, n0 = sk * SEG;
+  uint32_t alpha = 0, mlo = 0, mhi = 0;
+  uint64_t bc = 0;              /* carry into the column block (sk 0) */
+  for (int w0 = 0; w0 < nl4; w0 += TN)
+    {
+      const bool last = w0 + TN >= nl4;
       uint64_t lo[CV_QM][RN], hi[CV_QM][RN];
 #pragma unroll
       for (int q = 0; q < CV_QM; q++)
 #pragma unroll
         for (int r = 0; r < RN; r++)
           lo[q][r] = hi[q][r] = 0;
-      if (w0 < nl4)
-        for (int i0 = 0; i0 < P; i0 += CV_TK)
-          {
-            __syncthreads ();
+      for (int i0 = 0; i0 < P; i0 += CV_TK)
+        {
+          uint32_t yv[CV_TK / 4], wv[NW];
 #pragma unroll
-            for (int u = 0; u < CV_TK / 4; u++)
-              {
-                const int k = tk + 4 * u, i = i0 + k;
-                uint32_t t = 0;
-                if (tm < nv && i < P)
-                  {
-                    const uint32_t p = pr[i];
-                    uint32_t y = res[roff[tm] + (size_t) i * rowlen];
-                    if (cz[tm])
-                      y = y == 0 ? p - 1 : y - 1;
-                    const uint2 mi = minv[i];
-                    t = rns_red (rns_shoup (y, mi.x, mi.y, p), p);
-                    if (w0 == 0)
-                      apart += ((unsigned long long) t * ip[i]) >> 15;
-                  }
-                Ts[k][tm] = t;
-              }
+          for (int u = 0; u < CV_TK / 4; u++)
+            {
+              const int i = i0 + tk + 4 * u;
+              yv[u] = tm < nv && i < P ? res[roff + (size_t) i * rowlen] : 0;
+            }
 #pragma unroll
-            for (int u = 0; u < (CV_TK * TN + 255) / 256; u++)
-              {
-                const int e = tid + 256 * u, k = e / TN, n = e % TN;
-                if (CV_TK * TN % 256 == 0 || e < CV_TK * TN)
-                  Ws[k][n % 8][n / 8] = i0 + k < P && w0 + n < nl4
-                                        ? A4[(size_t) (i0 + k) * nl4 + w0 + n]
-                                        : 0;
-              }
-            __syncthreads ();
-            cv_mac<RN> (Ts, Ws, min (CV_TK, P - i0), tx, ty, lo, hi);
-          }
+          for (int u = 0; u < NW; u++)
+            {
+              const int e = tid + 256 * u, k = e / TN, n = e % TN;
+              wv[u] = (CV_TK * TN % 256 == 0 || e < CV_TK * TN)
+                      && i0 + k < P && w0 + n < nl4
+                      ? A4[(size_t) (i0 + k) * nl4 + w0 + n] : 0;
+            }
+          __syncthreads ();
+#pragma unroll
+          for (int u = 0; u < CV_TK / 4; u++)
+            {
+              const int k = tk + 4 * u, i = i0 + k;
+              uint32_t t = 0;
+              if (tm < nv && i < P)
+                {
+                  t = rns_tval (yv[u], cz, pre, minv[i], pr[i]);
+                  if (w0 == 0)
+                    apart += ((unsigned long long) t * ip[i]) >> 15;
+                }
+              Ts[k][tm] = t;
+            }
+#pragma unroll
+          for (int u = 0; u < NW; u++)
+            {
+              const int e = tid + 256 * u, k = e / TN, n = e % TN;
+              if (CV_TK * TN % 256 == 0 || e < CV_TK * TN)
+                Ws[k][n % 8][n / 8] = wv[u];
+            }
+          __syncthreads ();
+          cv_mac<RN> (Ts, Ws, min (CV_TK, P - i0), tx, ty, lo, hi);
+        }
       __syncthreads ();
       if (w0 == 0)
         asum[tk][tm] = apart;
@@ -884,82 +917,110 @@ k_to_z_mm (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
             Ch[tx + 32 * q][ty + 8 * r] = (uint16_t) (hi[q][r] >> 32);
           }
       __syncthreads ();
-      if (tid < nv)
+      if (w0 == 0)
         {
-          if (w0 == 0)
-            alpha = (uint32_t) ((asum[0][tid] + asum[1][tid] + asum[2][tid]
-                                 + asum[3][tid] + (1ull << 47)) >> 48);
+          alpha = (uint32_t) ((asum[0][c] + asum[1][c] + asum[2][c]
+                               + asum[3][c] + (1ull << 47)) >> 48);
+          /* m from the two low words of S + alpha B */
+          uint64_t v0 = Cl[c][0] | ((uint64_t) Cm[c][0] << 32);
+          uint64_t h0 = Ch[c][0];
+          uint64_t t = (uint64_t) alpha * B4[0];
+          v0 += t;
+          h0 += v0 < t;
+          uint64_t v1 = Cl[c][1] | ((uint64_t) Cm[c][1] << 32);
+          v1 += (uint64_t) alpha * B4[1];
+          const uint64_t cy = (v0 >> 32) | (h0 << 32);
+          const uint64_t slo = (uint32_t) v0
+                               | ((uint64_t) (uint32_t) (v1 + cy) << 32);
+          const uint64_t m = slo * ninv;
+          mlo = (uint32_t) m;
+          mhi = (uint32_t) (m >> 32);
+        }
+      uint64_t carry = 0, dlo = 0;
+      bool ones = true;
 #pragma unroll
-          for (int n = 0; n < TN; n++)
+      for (int j = 0; j < SEG; j++)
+        {
+          const int n = n0 + j, w = w0 + n;
+          uint64_t v = Cl[c][n] | ((uint64_t) Cm[c][n] << 32);
+          uint64_t vh = Ch[c][n];
+          uint64_t t;
+          if (w < nl4)
             {
-              const int w = w0 + n;
-              if (w >= nl + 2)
-                break;
-              /* column w of S plus alpha B[w], as lo + 2^64 hi */
-              uint64_t v = Cl[tid][n] | ((uint64_t) Cm[tid][n] << 32);
-              uint64_t vh = Ch[tid][n];
-              uint64_t t;
-              if (w < nl4)
-                {
-                  t = (uint64_t) alpha * B4[w];
-                  v += t;
-                  vh += v < t;
-                }
-              if (w == 0)
-                {
-                  l0 = v;
-                  h0 = vh;
-                  continue;
-                }
-              if (w == 1)
-                {
-                  const uint64_t cy = (l0 >> 32) | (h0 << 32);
-                  const uint64_t slo = (uint32_t) l0
-                                       | ((uint64_t) (uint32_t) (v + cy)
-                                          << 32);
-                  const uint64_t m = slo * ninv;
-                  mlo = (uint32_t) m;
-                  mhi = (uint32_t) (m >> 32);
-                  t = (uint64_t) mlo * N4[0];
-                  l0 += t;
-                  h0 += l0 < t;
-                  carry = (l0 >> 32) | (h0 << 32);
-                  t = (uint64_t) mlo * N4[1];
-                  v += t;
-                  vh += v < t;
-                  t = (uint64_t) mhi * N4[0];
-                  v += t;
-                  vh += v < t;
-                  v += carry;
-                  vh += v < carry;
-                  carry = (v >> 32) | (vh << 32);
-                  continue;
-                }
-              if (w < nl4)
-                {
-                  t = (uint64_t) mlo * N4[w];
-                  v += t;
-                  vh += v < t;
-                }
-              if (w - 1 < nl4)
-                {
-                  t = (uint64_t) mhi * N4[w - 1];
-                  v += t;
-                  vh += v < t;
-                }
-              v += carry;
-              vh += v < carry;
-              Cl[tid][n] = (uint32_t) v;           /* digit w - 2 */
-              carry = (v >> 32) | (vh << 32);
+              t = (uint64_t) alpha * B4[w];
+              v += t;
+              vh += v < t;
+              t = (uint64_t) mlo * N4[w];
+              v += t;
+              vh += v < t;
+            }
+          if (w >= 1 && w - 1 < nl4)
+            {
+              t = (uint64_t) mhi * N4[w - 1];
+              v += t;
+              vh += v < t;
+            }
+          v += carry;
+          vh += v < carry;
+          const uint32_t d = (uint32_t) v;
+          if (w >= 2)       /* columns 0 and 1 (words 0) are m's input */
+            Cl[c][n] = d;
+          if (j == 0)
+            dlo = d;
+          else if (j == 1)
+            dlo |= (uint64_t) d << 32;
+          else
+            ones &= d == 0xffffffffu;
+          carry = (v >> 32) | (vh << 32);
+        }
+      /* the carry into each segment: round r makes segment r + 1's */
+      uint64_t cin = sk == 0 ? bc : 0;
+#pragma unroll
+      for (int r = 0; r < 3; r++)
+        {
+          const uint64_t co = carry + (dlo + cin < cin && ones);
+          const uint64_t up = __shfl_up_sync (0xffffffffu, co, 1, 4);
+          if (sk > 0)
+            cin = up;
+        }
+      if (cin != 0)
+        {
+          uint64_t s = (uint64_t) Cl[c][n0] + (uint32_t) cin;
+          Cl[c][n0] = (uint32_t) s;
+          s = (s >> 32) + (uint64_t) Cl[c][n0 + 1] + (uint32_t) (cin >> 32);
+          Cl[c][n0 + 1] = (uint32_t) s;
+          uint32_t cy = (uint32_t) (s >> 32);
+#pragma unroll
+          for (int j = 2; j < SEG; j++)
+            {
+              const uint32_t d = Cl[c][n0 + j] + cy;
+              cy = cy && d == 0;
+              Cl[c][n0 + j] = d;
             }
         }
+      uint64_t co = carry + (dlo + cin < cin && ones);
+      if (last && sk == 3)
+        /* the columns above A4's (at most two: NL + 2 <= NL4 + 2) */
+        for (int w = w0 + TN; w < nl + 2; w++)
+          {
+            uint64_t v = co, vh = 0, t;
+            if (w - 1 < nl4)
+              {
+                t = (uint64_t) mhi * N4[w - 1];
+                v += t;
+                vh += v < t;
+              }
+            Cl[c][w - w0] = (uint32_t) v;
+            co = (v >> 32) | (vh << 32);
+          }
+      bc = __shfl_sync (0xffffffffu, co, (tid & 31) | 3);
       __syncthreads ();
-      /* digits w - 2 of the columns w0 <= w < w0 + TN */
-      const int n0 = max (0, 2 - w0), n1 = min (TN, nl + 2 - w0);
+      /* words w - 2 of the columns w0 <= w < w0 + TN (+ 2) */
+      const int s0 = max (0, 2 - w0);
+      const int s1 = min (last ? TN + 2 : TN, nl + 2 - w0);
       for (int m = ty; m < nv; m += 8)
-        for (int n = n0 + tx; n < n1; n += 32)
+        for (int n = s0 + tx; n < s1; n += 32)
           a[ooff[m] + w0 + n - 2] = Cl[m][n];
-      __syncthreads ();
     }
 }
 
@@ -2006,6 +2067,17 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   R->d_tc = ntc > 0 ? upload (R, tc) : NULL;
   R->d_tci = ntc > 0 ? upload (R, tci) : NULL;
   R->d_sc = upload (R, sc);
+  {
+    std::vector<uint2> sct (sc.size ());
+    for (int i = 0; i < P; i++)
+      for (size_t j = 0; j < (size_t) (K + 1) * 2; j++)
+        {
+          const size_t e = (size_t) i * (K + 1) * 2 + j;
+          sct[e] = shoup_pair ((uint32_t) mulmod64 (sc[e].x, minv[i].x,
+                                                    R->p[i]), R->p[i]);
+        }
+    R->d_sct = upload (R, sct);
+  }
   R->d_pow = upload (R, pw);
   R->d_pow64 = upload (R, pw64);
   R->d_r64 = upload (R, r64);
@@ -2188,34 +2260,47 @@ gpu_rns_from_z (gpu_rns *R, uint32_t *res, size_t rowlen, const uint32_t *a,
   from_z (R, res, rowlen, a, sa, C, B, ~(size_t) 0);
 }
 
+/* RN for k_to_z_mm's N4 columns: the fewest column slots
+   ceil (N4 / 8 RN) 8 RN, the larger RN on a tie */
+static int
+tz_rn (int n4)
+{
+  int best = 7;
+  for (int rn = 6; rn >= 3; rn--)
+    if ((n4 + 8 * rn - 1) / (8 * rn) * rn
+        < (n4 + 8 * best - 1) / (8 * best) * best)
+      best = rn;
+  return best;
+}
+
 /* to_z by k_to_z_mm */
 static void
 to_z_mm (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res,
-         size_t rowlen, size_t C, int B, int sub1)
+         size_t rowlen, size_t C, int B, int sub1, int pre)
 {
   const size_t total = C * (size_t) B;
   assert (total < ((size_t) 1 << 32) && R->P < (1 << 18));
   if (total == 0)
     return;
-  const int rn = cv_rn (std::min ((R->nl + 3) & ~3, R->nl + 2), 7);
+  const int rn = tz_rn ((R->nl + 3) & ~3);
   const unsigned blocks = (unsigned) ((total + CV_TM - 1) / CV_TM);
 #define TO_Z_MM(RN) \
-  k_to_z_mm<RN><<<blocks, 256>>> (a, sc, res, rowlen, (uint32_t) C,          \
-                                  (uint32_t) total, R->nl, R->P, R->d_p,     \
-                                  R->d_minv, R->d_ip, R->d_A4, R->d_B4,      \
-                                  R->d_N4, R->ninv, sub1)
-  if (rn == 3)
-    TO_Z_MM (3);
-  else if (rn == 5)
-    TO_Z_MM (5);
-  else
-    TO_Z_MM (7);
+  case RN:                                                                   \
+    k_to_z_mm<RN><<<blocks, 256>>> (a, sc, res, rowlen, (uint32_t) C,        \
+                                    (uint32_t) total, R->nl, R->P, R->d_p,   \
+                                    R->d_minv, R->d_ip, R->d_A4, R->d_B4,    \
+                                    R->d_N4, R->ninv, sub1, pre);            \
+    break
+  switch (rn)
+    {
+    TO_Z_MM (3); TO_Z_MM (4); TO_Z_MM (5); TO_Z_MM (6); TO_Z_MM (7);
+    }
 #undef TO_Z_MM
 }
 
 static void
 to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
-      size_t C, int B, int sub1)
+      size_t C, int B, int sub1, int pre)
 {
   const size_t smem = (size_t) R->nl * 8 + (size_t) R->nl * 4
                       + (size_t) (R->nl + 3) * 4 + (size_t) R->P * 4;
@@ -2232,7 +2317,7 @@ to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
       while (((size_t) 1 << rns_prof.lg) < rowlen)
         rns_prof.lg++;
       rp_begin ();
-      to_z_mm (R, a, sc, res, rowlen, C, B, sub1);
+      to_z_mm (R, a, sc, res, rowlen, C, B, sub1, pre);
       CUDA_CHECK (cudaGetLastError ());
       rp_end (RP_TO_Z);
       return;
@@ -2260,7 +2345,7 @@ to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
       rp_begin ();
       k_to_z_t<<<(unsigned) ((total + tb - 1) / tb), tb, tsmem>>> (
           a, sc, res, rowlen, C, B, R->nl, R->P, R->d_p, R->d_minv, R->d_ip,
-          R->d_A4, R->d_B4, R->d_N4, R->ninv, sub1);
+          R->d_A4, R->d_B4, R->d_N4, R->ninv, sub1, pre);
       CUDA_CHECK (cudaGetLastError ());
       rp_end (RP_TO_Z);
       return;
@@ -2269,7 +2354,7 @@ to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
   rp_begin ();
   k_to_z<<<grid, 128, smem>>> (a, sc, res, rowlen, B, R->nl, R->P, R->d_p,
                                R->d_minv, R->d_ip, R->d_A, R->d_B, R->d_N,
-                               R->ninv, sub1);
+                               R->ninv, sub1, pre);
   CUDA_CHECK (cudaGetLastError ());
   rp_end (RP_TO_Z);
 }
@@ -2278,7 +2363,15 @@ void
 gpu_rns_to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res,
               size_t rowlen, size_t C, int B)
 {
-  to_z (R, a, sc, res, rowlen, C, B, 0);
+  to_z (R, a, sc, res, rowlen, C, B, 0, 0);
+}
+
+/* to_z of the result of an inverse transform scaled by d_sct (the t_i) */
+static void
+to_z_t (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res,
+        size_t rowlen, size_t C, int B, int sub1 = 0)
+{
+  to_z (R, a, sc, res, rowlen, C, B, sub1, 1);
 }
 
 static void
@@ -2403,8 +2496,11 @@ ntt_first_ok ()
 
 static void
 ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
-        int inv, int nmul, const ntt_fuse *first, bool cols_only = false)
+        int inv, int nmul, const ntt_fuse *first, bool cols_only = false,
+        const uint2 *sct = NULL)
 {
+  if (sct == NULL)
+    sct = R->d_sc;
   assert (lg <= R->K && rows % R->P == 0);
   assert (first == NULL || ntt_first_ok ());
   ntt_fuse fx = ntt_fuse ();
@@ -2430,7 +2526,7 @@ ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
   fs.lg = lg;
   fs.nmul = nmul;
   if (inv && fuse && lg >= 1)
-    fs.sc = R->d_sc;
+    fs.sc = sct;
   if (lg <= base)
     {
       ntt_fuse f1 = fs;
@@ -2494,7 +2590,7 @@ ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
   if (inv && fs.sc == NULL)
     {
       k_scale<<<flat_blocks ((size_t) rows << lg), 256>>> (
-          res, rowlen, rows, R->P, lg, R->K, nmul, R->d_p, R->d_sc);
+          res, rowlen, rows, R->P, lg, R->K, nmul, R->d_p, sct);
       CUDA_CHECK (cudaGetLastError ());
     }
   rp_end (RP_NTT);
@@ -2567,7 +2663,7 @@ conv_fused (gpu_rns *R, int mode, int lg, int rows, cf_args g)
   const int rpb = th >= 128 ? 1 : 128 / th;
   const size_t smem = (size_t) m * 4 * rpb;
   assert (smem <= 48 * 1024);
-  g.sc = R->d_sc;
+  g.sc = R->d_sct;
   g.K = R->K;
   if (g.segs == 0)
     {
@@ -2635,12 +2731,12 @@ mul_inv (gpu_rns *R, uint32_t *res, const uint32_t *src, const uint32_t *mulb,
       f.src = src;
       f.mulb = mulb;
       f.mshare = share;
-      ntt_ex (R, res, len, rows, lg, 1, 1, &f);
+      ntt_ex (R, res, len, rows, lg, 1, 1, &f, false, R->d_sct);
     }
   else
     {
       rns_mul (R, res, src != NULL ? src : res, mulb, len, rows, len, share);
-      gpu_rns_ntt (R, res, len, rows, lg, 1, 1);
+      ntt_ex (R, res, len, rows, lg, 1, 1, NULL, false, R->d_sct);
     }
 }
 
@@ -2686,7 +2782,7 @@ seg_conv (gpu_rns *R, int mode, int lg, int rows, cf_args g)
   if (g.yrl == 0)
     g.yrl = len;
   conv_fused (R, mode, 13, rows, g);
-  ntt_ex (R, g.out, len, rows, lg, 1, 1, NULL, true);
+  ntt_ex (R, g.out, len, rows, lg, 1, 1, NULL, true, R->d_sct);
 }
 
 void
@@ -2729,7 +2825,7 @@ gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       g.y = bprep;
       g.share = share;
       conv_fused (R, CF_PRE, lg, rows, g);
-      gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
+      to_z_t (R, c, sc, X + o0, len, oc, batch);
       return;
     }
   if (seg_ok (R, lg))
@@ -2741,12 +2837,12 @@ gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       g.y = bprep;
       g.share = share;
       seg_conv (R, CF_PRE, lg, rows, g);
-      gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
+      to_z_t (R, c, sc, X + o0, len, oc, batch);
       return;
     }
   from_z_fwd (R, X, a, sa, na, batch, lg, ~(size_t) 0);
   mul_inv (R, X, NULL, bprep, share, rows, lg);
-  gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
+  to_z_t (R, c, sc, X + o0, len, oc, batch);
 }
 
 void
@@ -2791,7 +2887,7 @@ gpu_rns_conv (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
           g.ny = (int) nb;
           conv_fused (R, CF_TWO, lg, rows, g);
         }
-      gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
+      to_z_t (R, c, sc, X + o0, len, oc, batch);
       return;
     }
   if (seg_ok (R, lg) && brows == rows)
@@ -2803,13 +2899,13 @@ gpu_rns_conv (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       g.x = X;
       g.y = Y;
       seg_conv (R, CF_TWO, lg, rows, g);
-      gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
+      to_z_t (R, c, sc, X + o0, len, oc, batch);
       return;
     }
   from_z_fwd (R, X, a, sa, na, batch, lg, ~(size_t) 0);
   from_z_fwd (R, Y, b, sb, nb, brows / R->P, lg, ~(size_t) 0);
   mul_inv (R, X, NULL, Y, brows != rows ? batch : 1, rows, lg);
-  gpu_rns_to_z (R, c, sc, X + o0, len, oc, batch);
+  to_z_t (R, c, sc, X + o0, len, oc, batch);
 }
 
 void
@@ -2840,7 +2936,7 @@ gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc, const uint32_t *a,
       g.kx = keepx;
       g.ky = keepy;
       conv_fused (R, CF_TWO, lg, rows, g);
-      to_z (R, c, sc, W, len, len, batch, 1);
+      to_z_t (R, c, sc, W, len, len, batch, 1);
       return;
     }
   uint32_t *Z = scratch (R, (size_t) (keepx ? 1 : 2) * rows * len);
@@ -2858,13 +2954,13 @@ gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc, const uint32_t *a,
       g.kx = keepx;
       g.ky = keepy;
       seg_conv (R, CF_TWO, lg, rows, g);
-      to_z (R, c, sc, Z, len, len, batch, 1);
+      to_z_t (R, c, sc, Z, len, len, batch, 1);
       return;
     }
   from_z_fwd (R, X, a, sa, d, batch, lg, d);
   from_z_fwd (R, Y, b, sb, d, batch, lg, d);
   mul_inv (R, Z, Z == X ? NULL : X, Y, 1, rows, lg);
-  to_z (R, c, sc, Z, len, len, batch, 1);
+  to_z_t (R, c, sc, Z, len, len, batch, 1);
 }
 
 /* For transforms of length 2^LG: entry e of the result is the position of
@@ -3030,7 +3126,7 @@ gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
       g.kx = (uint32_t *) bprep;
       g.map = map;
       conv_fused (R, CF_CORR, lg, rows, g);
-      gpu_rns_to_z (R, c, sc, X, len, oc, 2 * nodes);
+      to_z_t (R, c, sc, X, len, oc, 2 * nodes);
       return;
     }
   if (seg_ok (R, lg))
@@ -3042,7 +3138,7 @@ gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
       g.kx = (uint32_t *) bprep;
       g.map = map;
       seg_conv (R, CF_CORR, lg, rows, g);
-      gpu_rns_to_z (R, c, sc, X, len, oc, 2 * nodes);
+      to_z_t (R, c, sc, X, len, oc, 2 * nodes);
       return;
     }
   rns_prof.lg = lg;
@@ -3052,8 +3148,8 @@ gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
       R->d_pinv);
   CUDA_CHECK (cudaGetLastError ());
   rp_end (RP_MUL);
-  gpu_rns_ntt (R, X, len, rows, lg, 1, 1);
-  gpu_rns_to_z (R, c, sc, X, len, oc, 2 * nodes);
+  ntt_ex (R, X, len, rows, lg, 1, 1, NULL, false, R->d_sct);
+  to_z_t (R, c, sc, X, len, oc, 2 * nodes);
 }
 
 void
