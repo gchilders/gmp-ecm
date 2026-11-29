@@ -103,6 +103,47 @@ Brent-Suyama degree.  A change that alters B2, dF/k or S (e.g. choose_S,
 ecm.c:1532) changes the success probability per curve and must be judged by
 expected time to find a factor (-v prints it), not by this headline.
 
+### Secondary metric: factors per hour (gpu_dev/bench/tlevel.py)
+
+    gpu_dev/bench/tlevel.py gpu_dev/bench/results/A.tsv [B.tsv ...]
+    gpu_dev/bench/tlevel.py --measure LABEL --param 2 [--extra "-k 4"] [--b2 "100*b1"]
+    gpu_dev/bench/tlevel.py --validate      # model vs ecm -v, CPU only, ~10 s
+
+For alternatives that change the success probability per curve (another
+-param, B2, dF/k, S): each cell (size, B1) gets the target factor size of
+its B1 level, 40/45/50/55/60 digits for B1 = 3e6/11e6/43e6/110e6/260e6, and
+the probability p that one curve finds such a factor from GMP-ECM's own
+model, exactly the "Expected number of curves" (= 1/p) that ecm -v prints:
+ecmprob (B1, B2, 10^(digits-0.5)/c, dF^2 k, S) (rho.c, through
+gpu_dev/bench/tlevel_prob.c linked with .libs/libecm.a), c = 0.3305 for
+param 3, 0.4164 for param 1, 1 for param 2 (print_expcurves, ecm.c), with
+the param, B2, dF, k and S of the GPU run itself (bench.py now records the
+S of the "Using B1=..., polynomial Dickson(n)" line and the param per cell).
+With t = measured seconds per curve (s1 + s2 of the cell):
+
+    expected time per factor = t / p,   factors per hour = 3600 p / t
+
+Secondary headline = weighted geometric mean of factors per hour, same
+weights as the primary.  It is the metric for "-param 2 vs 3" or "-k 4"
+kinds of changes; for a change that keeps p (any pure speedup) it moves
+exactly with the primary curves/s.  bench.py takes PARAM (1/2/3, sigma
+PARAM:1000, stage 2 from a -param PARAM save file), EXTRA (ecm flags for
+every run) and B2 (Python expression of b1) for such alternatives; with none
+of them set it measures exactly as before (primary headline unchanged).
+GPU_LOCK=FILE (bench.py, check.py, check_suite.sh) holds flock on FILE for
+each ecm run, for a GPU shared with other jobs.
+
+Validation (`--validate`): for c155 3e6, c200 11e6, c300 43e6 (param 3),
+c200 110e6 and c100 260e6 (param 2), c250 43e6 (param 1), the model gives
+the CPU ecm -v table at 35..80 digits to within its rounding (worst
+0.96 of the rounding step), with the dF, k, B2 and S that run printed (the
+CPU's defaults equal the GPU's here: same B2, dF 2^14..2^18, k 2,3,5,4,4).
+At the default (param 3) cells p is 1/2872, 1/5429, 1/9009, 1/21207,
+1/49588 for the five levels (the same for every size: the model does not
+depend on N); `tlevel.py results/C2_final.tsv` (old file: S assumed as
+listed above, with a warning) gives **1.1784 factors per hour** weighted
+(c200: 53.1, 7.58, 1.37, 0.186, 0.036 per hour at 3e6 .. 260e6).
+
 ## Baseline
 
 Label `baseline` (git 15188ce + the build fix and kset mechanism; 621 s).

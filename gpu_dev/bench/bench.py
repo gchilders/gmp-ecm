@@ -27,9 +27,19 @@ each (input size, B1) cell from short measurements:
 Each measurement is the median of REPS runs.
 
 Usage: bench.py LABEL  (environment: ECM, QUICK, SIZES, LEVELS, REPS,
-                        S2REPS, OUT)
+                        S2REPS, OUT, and for comparing alternatives:
+                        PARAM, EXTRA, B2)
+  PARAM  parametrization of the curves (default 3, sigma 3:1000; 1 or 2:
+         sigma PARAM:1000, and stage 2 resumes a -param PARAM save file)
+  EXTRA  extra ecm flags for every run, e.g. "-k 4 -dickson 6"
+  B2     stage-2 bound as a Python expression of b1, e.g. "100*b1"
+         (default: ecm's own default B2)
+The default (none of the three set) is the primary benchmark.  The
+per-cell parameters that set the success probability (param, B2, dF, k,
+Brent-Suyama S) are recorded in the .tsv for gpu_dev/bench/tlevel.py.
 """
-import json, math, os, re, statistics, subprocess, sys, time
+import contextlib, fcntl, json, math, os, re, statistics, subprocess, sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -41,7 +51,12 @@ QUICK = os.environ.get("QUICK", "0") not in ("", "0")
 SIZE_W = {60: 0.03, 100: 0.07, 155: 0.15, 200: 0.20, 250: 0.20, 270: 0.15,
           300: 0.20}
 LEVEL_W = {3e6: 0.1, 11e6: 0.25, 43e6: 0.3, 110e6: 0.25, 260e6: 0.1}
-SIGMA = "3:1000"
+PARAM = int(os.environ.get("PARAM", "3"))
+SIGMA = "%d:1000" % PARAM
+EXTRA = os.environ.get("EXTRA", "").split()
+B2EXPR = os.environ.get("B2", "")
+# save files of other parametrizations or flags get their own names
+TAG = "" if PARAM == 3 else ".p%d" % PARAM
 
 SIZES = [int(x) for x in os.environ.get(
     "SIZES", "155 200 300" if QUICK else "60 100 155 200 250 270 300").split()]
@@ -59,9 +74,31 @@ def inp(d):
     return os.path.join(HERE, "c%d" % d)
 
 
+@contextlib.contextmanager
+def gpu_lock():
+    """GPU_LOCK=FILE: hold flock(2) on FILE (as flock(1) does) for one ecm
+    run, so that a GPU shared with other jobs is ours alone while it runs
+    and they can use it in between.  Not set: no locking."""
+    path = os.environ.get("GPU_LOCK")
+    if not path:
+        yield
+        return
+    with open(path, "a") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
 def run(args, stdin_path=None, timeout=3600):
-    t0 = time.monotonic()
+    with gpu_lock():
+        return run_unlocked(args, stdin_path, timeout)
+
+
+def run_unlocked(args, stdin_path=None, timeout=3600):
     fi = open(stdin_path) if stdin_path else subprocess.DEVNULL
+    t0 = time.monotonic()
     try:
         p = subprocess.run([ECM] + args, stdin=fi, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, text=True,
@@ -94,9 +131,9 @@ def stats(xs):
 def measure_prep(b1):
     """bits of s(B1) and the time to compute it (from a GPU run killed
     right after it prints the line)."""
-    cmd = ["stdbuf", "-oL", ECM, "-gpu", "-v", "-sigma", SIGMA,
-           b1_str(b1), "0"]
-    with open(inp(60)) as fi:
+    cmd = (["stdbuf", "-oL", ECM, "-gpu", "-v", "-sigma", SIGMA]
+           + EXTRA + [b1_str(b1), "0"])
+    with open(inp(60)) as fi, gpu_lock():
         p = subprocess.Popen(cmd, stdin=fi, stdout=subprocess.PIPE,
                              stderr=subprocess.STDOUT, text=True)
         bits = ms = None
@@ -126,7 +163,8 @@ def measure_s1(d):
     gpu, wall, cpu = [], [], []
     curves = bits = shape = None
     for _ in range(REPS):
-        out, w = run(["-gpu", "-v", "-sigma", SIGMA, b1_str(b1), "0"], inp(d))
+        out, w = run(["-gpu", "-v", "-sigma", SIGMA] + EXTRA
+                     + [b1_str(b1), "0"], inp(d))
         m = RE_S1.search(out)
         if not m:
             raise RuntimeError("no Step 1 line for c%d:\n%s" % (d, out[-2000:]))
@@ -154,13 +192,15 @@ RE_DF = re.compile(r"polynomial continuation, dF=(\d+), k=(\d+), (\d+) NTT "
                    r"primes, (\d+) curves at a time")
 RE_B2 = re.compile(r"Using B1=\S+, B2=(\d+)")
 RE_PEAK = re.compile(r"Peak memory usage: (\d+)MB")
+RE_POLY = re.compile(r"Using B1=\S+, B2=\d+, polynomial (x\^(\d+)|Dickson\((\d+)\))")
+RE_PARAM = re.compile(r"sigma=(\d):")
 C_DEFAULT = {3e6: 32, 11e6: 16, 43e6: 8, 110e6: 4, 260e6: 2}
 
 
 def s1_save(d):
     """a stage-1 save file for c<d> at B1 = 1e4 (all the curves of one
     default batch); made once and kept in work/"""
-    f = os.path.join(WORK, "c%d.b1e4.save" % d)
+    f = os.path.join(WORK, "c%d.b1e4%s.save" % (d, TAG))
     if not os.path.exists(f) or os.path.getsize(f) == 0:
         tmp = f + ".tmp"
         if os.path.exists(tmp):
@@ -172,7 +212,7 @@ def s1_save(d):
 
 def s2_file(d, b1, c):
     src = s1_save(d)
-    f = os.path.join(WORK, "c%d.%s.%d.save" % (d, b1_str(b1), c))
+    f = os.path.join(WORK, "c%d.%s.%d%s.save" % (d, b1_str(b1), c, TAG))
     if not os.path.exists(f):
         with open(src) as fi:
             lines = [next(fi) for _ in range(c)]
@@ -185,7 +225,9 @@ def s2_file(d, b1, c):
 
 
 def s2_run(d, b1, c):
-    out, w = run(["-gpu", "-v", "-resume", s2_file(d, b1, c), b1_str(b1)])
+    b2 = ([str(int(round(eval(B2EXPR, {"b1": b1}))))] if B2EXPR else [])
+    out, w = run(["-gpu", "-v"] + EXTRA + ["-resume", s2_file(d, b1, c),
+                                           b1_str(b1)] + b2)
     m = RE_S2.search(out)
     info = {}
     md = RE_DF.search(out)
@@ -198,6 +240,16 @@ def s2_run(d, b1, c):
     mp = RE_PEAK.search(out)
     if mp:
         info["peak_mb"] = int(mp.group(1))
+    mq = RE_POLY.search(out)
+    if mq:
+        info["S"] = int(mq.group(2)) if mq.group(2) else -int(mq.group(3))
+    mq = RE_PARAM.search(out)
+    if mq:
+        info["param"] = int(mq.group(1))
+    if md is None:
+        mb2 = re.search(r"GPU stage 2: D=(\d+)", out)
+        if mb2:
+            info["S"] = 1   # BSGS: no Brent-Suyama extension
     info["path"] = ("poly" if md else
                     "bsgs" if "baby-step" in out else
                     "cpu" if "Step 2 on CPU" in out else "?")
@@ -289,6 +341,9 @@ def main():
                         curves_per_s=1000.0 / tot, s1_share=s1c / tot,
                         s2_share=s2c / tot, dF=r.get("dF"), k=r.get("k"),
                         sub=r.get("sub"), peak_mb=r.get("peak_mb"),
+                        S=r.get("S"), param=r.get("param", PARAM),
+                        flags=" ".join(EXTRA + (["B2=" + B2EXPR]
+                                                if B2EXPR else [])),
                         s2_path=r["path"], s2_note=r.get("note", ""),
                         s1_kernel_ms=a["ms_per_bit"] * bits / a["curves"],
                         s1_host_ms=(a["host_ms"] + prep_ms) / a["curves"])
@@ -310,7 +365,7 @@ def main():
     cols = ["size", "b1", "B2", "curves", "shape", "s1_ms", "s2_ms",
             "total_ms", "curves_per_s", "s1_share", "s2_share",
             "s1_kernel_ms", "s1_host_ms", "s2_path", "dF", "k", "sub",
-            "peak_mb", "s2_note"]
+            "peak_mb", "s2_note", "S", "param", "flags"]
     with open(tsv, "w") as f:
         f.write("# label=%s git=%s%s quick=%d reps=%d s2reps=%d "
                 "headline_curves_per_s=%.6f elapsed_s=%.0f noise_med=%.4f "
