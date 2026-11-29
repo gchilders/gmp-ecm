@@ -103,6 +103,7 @@ static void
 launch (const gpu_plan_t &p, uint32_t padded, const uint32_t *gpu_s_bits,
         uint64_t s_nbits, uint64_t start, uint64_t count, uint32_t *gpu_data,
         const uint32_t *gpu_N, uint32_t np0, uint32_t sigma,
+        const gpu_s1_const &kc,
         const uint32_t *gpu_dlist = NULL, const uint32_t *gpu_x0 = NULL)
 {
   if (p.ntt != NULL)
@@ -113,7 +114,8 @@ launch (const gpu_plan_t &p, uint32_t padded, const uint32_t *gpu_s_bits,
     }
   uint32_t blocks = padded * p.tpi / GPU_TPB;
   p.fn<<<blocks, GPU_TPB>>> (gpu_s_bits, s_nbits, start, count, gpu_data,
-                             gpu_N, np0, sigma, p.tpi, gpu_dlist, gpu_x0);
+                             gpu_N, np0, sigma, p.tpi, gpu_dlist, gpu_x0,
+                             kc);
   CUDA_CHECK (cudaGetLastError ());
 }
 
@@ -176,7 +178,9 @@ time_plan (const gpu_plan_t &p, uint32_t n_min)
 
   /* warm up (module load), then grow the bit count until the run takes
      long enough to time */
-  launch (p, padded, gpu_s_bits, s_nbits, 0, 1, gpu_data, gpu_N, 1, 2);
+  gpu_s1_const kc;
+  memset (&kc, 0, sizeof (kc));
+  launch (p, padded, gpu_s_bits, s_nbits, 0, 1, gpu_data, gpu_N, 1, 2, kc);
   CUDA_CHECK (cudaDeviceSynchronize ());
 
   uint64_t bits = 4;
@@ -184,7 +188,8 @@ time_plan (const gpu_plan_t &p, uint32_t n_min)
   for (;;)
     {
       CUDA_CHECK (cudaEventRecord (start));
-      launch (p, padded, gpu_s_bits, s_nbits, 0, bits, gpu_data, gpu_N, 1, 2);
+      launch (p, padded, gpu_s_bits, s_nbits, 0, bits, gpu_data, gpu_N, 1, 2,
+              kc);
       CUDA_CHECK (cudaEventRecord (stop));
       CUDA_CHECK (cudaEventSynchronize (stop));
       CUDA_CHECK (cudaEventElapsedTime (&ms, start, stop));
@@ -582,6 +587,18 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
   uint32_t *Nlimbs = (uint32_t *) malloc (n * sizeof (uint32_t));
   gpu_to_limbs (Nlimbs, n, N);
   uint32_t np0 = gpu_find_np0 (N);
+  gpu_s1_const kc;
+  memset (&kc, 0, sizeof (kc));
+  if (p.ntt == NULL && p.tpi == 1)
+    {
+      assert (n <= GPU_SOLO_MAX_L);
+      mpz_t N2;
+      mpz_init (N2);
+      mpz_mul_2exp (N2, N, 1);
+      gpu_to_limbs (kc.N, n, N);
+      gpu_to_limbs (kc.N2, n, N2);
+      mpz_clear (N2);
+    }
 
   cudaEvent_t global_start, batch_start, stop;
   CUDA_CHECK (cudaEventCreate (&global_start));
@@ -662,7 +679,7 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
 
       CUDA_CHECK (cudaEventRecord (batch_start));
       launch (p, padded, gpu_s_bits, s_nbits, s_partial, batch_size,
-              gpu_data, gpu_N, np0, sigma, gpu_dlist, gpu_x0);
+              gpu_data, gpu_N, np0, sigma, kc, gpu_dlist, gpu_x0);
 
       s_partial += batch_size;
       batches_complete++;

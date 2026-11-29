@@ -32,7 +32,8 @@
 typedef void (*gpu_s1_fn) (const uint32_t *, uint64_t, uint64_t, uint64_t,
                            uint32_t *, const uint32_t *,
                            uint32_t, uint32_t, uint32_t,
-                           const uint32_t *, const uint32_t *);
+                           const uint32_t *, const uint32_t *,
+                           gpu_s1_const);
 typedef void (*gpu_s2_setup_fn) (const uint32_t *, const uint32_t *,
                                  const uint32_t *, uint32_t, uint32_t,
                                  uint32_t, uint32_t, const uint32_t *,

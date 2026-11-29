@@ -27,6 +27,20 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #include "gpu_common.cuh"
 #include "gpu_mont.cuh"
 
+/* Whether the solo kernel of L limbs takes N and 2N from its constant
+   parameters (kc) rather than from global memory into registers.  The
+   constants free 2L registers, which the large L need; for some L the
+   register copies time better (measured with gpu_dev/s1_bench.cu on
+   sm_86).  -DGPU_S1_CONST_MIN_L=k (benchmarks) uses kc from k limbs up. */
+template<int L>
+struct gpu_s1_kc {
+#ifdef GPU_S1_CONST_MIN_L
+  static constexpr bool value = L >= GPU_S1_CONST_MIN_L;
+#else
+  static constexpr bool value = !(L == 14 || L == 16);
+#endif
+};
+
 template<int L, bool SOLO, class G>
 __device__ __forceinline__ void
 ladder_step (const G &g,
@@ -103,19 +117,21 @@ gpu_stage1_body (const G &g, const uint32_t * __restrict__ s_bits,
                  const uint32_t * __restrict__ Ng,
                  uint32_t np0, uint32_t sigma0,
                  const uint32_t * __restrict__ dlist,
-                 const uint32_t * __restrict__ x0g)
+                 const uint32_t * __restrict__ x0g,
+                 const gpu_s1_const &kc)
 {
   const uint32_t inst = (blockIdx.x * blockDim.x + threadIdx.x) / g.tpi;
   const uint32_t n = g.tpi * L;
   const uint32_t off = g.lane * L;
 
+  constexpr bool KC = SOLO && gpu_s1_kc<L>::value;
   uint32_t N[L], N2[L], aX[L], aZ[L], bX[L], bZ[L];
   uint32_t *dp = data + (size_t) inst * 4 * n + off;
 
 #pragma unroll
   for (int k = 0; k < L; k++)
     {
-      N[k] = Ng[off + k];
+      N[k] = KC ? kc.N[k] : Ng[off + k];
       aX[k] = dp[k];
       aZ[k] = dp[n + k];
       bX[k] = dp[2 * n + k];
@@ -155,21 +171,37 @@ gpu_stage1_body (const G &g, const uint32_t * __restrict__ s_bits,
     }
 }
 
+/* Minimum resident blocks per SM asked of ptxas, i.e. a register cap of
+   65536 / (128 x value).  Solo L 12..15 run 4-9 % faster with 4 blocks
+   (128 registers, a few spills at most) than with ptxas's own choice of 2
+   or 3, L 7/8 ~1-2 % with 6; elsewhere no cap helps (gpu_dev/s1_bench.cu,
+   sm_86).  -DGPU_S1_MINB=k (benchmarks) sets k for every kernel. */
+template<int L, bool SOLO>
+struct gpu_s1_minb {
+#ifdef GPU_S1_MINB
+  static constexpr int value = GPU_S1_MINB;
+#else
+  static constexpr int value = !SOLO ? 1 : (L == 7 || L == 8) ? 6
+                               : (L >= 12 && L <= 15) ? 4 : 1;
+#endif
+};
+
 /* TPI = 1 (SOLO) or 2..32 threads per curve, within a warp */
 template<int L, bool SOLO>
-__global__ void __launch_bounds__ (GPU_TPB)
+__global__ void __launch_bounds__ (GPU_TPB, (gpu_s1_minb<L, SOLO>::value))
 gpu_stage1_kernel (const uint32_t * __restrict__ s_bits, uint64_t s_nbits,
                    uint64_t b_start, uint64_t b_count,
                    uint32_t * __restrict__ data,
                    const uint32_t * __restrict__ Ng,
                    uint32_t np0, uint32_t sigma0, uint32_t tpi,
                    const uint32_t * __restrict__ dlist,
-                   const uint32_t * __restrict__ x0g)
+                   const uint32_t * __restrict__ x0g,
+                   const gpu_s1_const kc)
 {
   gm_group g;
   g.init (SOLO ? 1 : tpi);
   gpu_stage1_body<L, SOLO> (g, s_bits, s_nbits, b_start, b_count, data, Ng,
-                            np0, sigma0, dlist, x0g);
+                            np0, sigma0, dlist, x0g, kc);
 }
 
 /* TPI = 64 or 128 threads per curve (gm_wgroup) */
@@ -181,13 +213,14 @@ gpu_stage1_wide_kernel (const uint32_t * __restrict__ s_bits, uint64_t s_nbits,
                         const uint32_t * __restrict__ Ng,
                         uint32_t np0, uint32_t sigma0, uint32_t tpi,
                         const uint32_t * __restrict__ dlist,
-                        const uint32_t * __restrict__ x0g)
+                        const uint32_t * __restrict__ x0g,
+                        const gpu_s1_const kc)
 {
   __shared__ uint32_t smem[GM_WSHARED_WORDS (GPU_TPB, L)];
   gm_wgroup g;
   g.init (tpi, smem, L);
   gpu_stage1_body<L, false> (g, s_bits, s_nbits, b_start, b_count, data, Ng,
-                             np0, sigma0, dlist, x0g);
+                             np0, sigma0, dlist, x0g, kc);
 }
 
 #endif /* _GPU_STAGE1_KERNEL_CUH */
