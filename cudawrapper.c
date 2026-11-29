@@ -164,6 +164,53 @@ A_from_sigma (mpz_t A, unsigned int sigma, mpz_t n)
   mpz_clear (tmp);
 }
 
+/* Curve of GMP-ECM's parametrization PARAM (2 or 3) for SIGMA, as the
+   CPU's get_curve_from_param2/3 give it: A and a24 = (A+2)/4, both mod N
+   (for 3, A as A_from_sigma gives it and a24 is not set).  The starting
+   point is x0 = 2 for all three.  Returns ECM_NO_FACTOR_FOUND, or
+   ECM_FACTOR_FOUND_STEP1 with the factor in F when making the curve hits a
+   non-invertible element (-param 2; F may be N, as on the CPU), or
+   ECM_ERROR for a sigma the parametrization rejects. */
+static int
+gpu_curve_from_param (mpz_t A, mpz_t a24, mpz_t f, int param, uint32_t sigma,
+                      mpmod_t modulus)
+{
+  const __mpz_struct *N = modulus->orig_modulus;
+  int ret = ECM_NO_FACTOR_FOUND;
+  if (param == ECM_PARAM_BATCH_32BITS_D)
+    {
+      A_from_sigma (A, sigma, modulus->orig_modulus);
+      return ret;
+    }
+  /* ECM_PARAM_BATCH_2 */
+  {
+    mpres_t Ar, x0;
+    mpz_t s;
+    mpres_init (Ar, modulus);
+    mpres_init (x0, modulus);
+    mpz_init_set_ui (s, sigma);
+    ret = get_curve_from_param2 (f, Ar, x0, s, modulus);
+    if (ret == ECM_NO_FACTOR_FOUND)
+      {
+        mpres_get_z (A, Ar, modulus);
+        mpz_mod (A, A, N);
+        /* a24 = (A + 2) / 4 mod N, N odd */
+        mpz_add_ui (a24, A, 2);
+        for (int i = 0; i < 2; i++)
+          {
+            if (mpz_odd_p (a24))
+              mpz_add (a24, a24, N);
+            mpz_fdiv_q_2exp (a24, a24, 1);
+          }
+        mpz_mod (a24, a24, N);
+      }
+    mpz_clear (s);
+    mpres_clear (x0, modulus);
+    mpres_clear (Ar, modulus);
+  }
+  return ret;
+}
+
 
 int
 gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, double B1)
@@ -199,7 +246,10 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
      params->k must stay as given for the next number (it depends on N
      here, through the GPU memory and the BSGS fallback) */
   unsigned long k = k_parm;
-  mpz_t *As = NULL;           /* curve parameters for the polynomial one */
+  mpz_t *As = NULL;           /* every curve's A (stage 2) */
+  mpz_t *a24s = NULL;         /* and a24 = (A+2)/4, for -param 2 */
+  int *curve_found = NULL;    /* making curve i found a factor (-param 2) */
+  int param;                  /* the parametrization: 3 (default) or 2 */
   /* A resumed batch (B1done set): params->x holds the saved residues and
      params->y their sigmas, packed as main.c's gpu_resume_batch does. */
   int resume = !ECM_IS_DEFAULT_B1_DONE (params->B1done);
@@ -225,16 +275,19 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       return ECM_ERROR;
     }
 
-  /* Only param = ECM_PARAM_BATCH_32BITS_D is accepted on GPU */
+  /* The GPU takes the batch parametrizations ECM_PARAM_BATCH_32BITS_D
+     (3, the default) and ECM_PARAM_BATCH_2 (2), with 32-bit sigmas */
   if (params->param == ECM_PARAM_DEFAULT)
       mutable_params->param = ECM_PARAM_BATCH_32BITS_D;
 
-  if (params->param != ECM_PARAM_BATCH_32BITS_D)
+  if (params->param != ECM_PARAM_BATCH_32BITS_D
+      && params->param != ECM_PARAM_BATCH_2)
     {
-      outputf (OUTPUT_ERROR, "GPU: Error, only param = ECM_PARAM_BATCH_32BITS_D "
+      outputf (OUTPUT_ERROR, "GPU: Error, only param = 2 or 3 "
                              "is accepted on GPU.\n");
       return ECM_ERROR;
     }
+  param = params->param;
 
   if (params->go != NULL && mpz_cmp_ui (params->go, 1) > 0)
     {
@@ -365,7 +418,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
         nb_curves = (nb_curves / ECM_GPU_CURVES_BY_BLOCK + 1)
                     * ECM_GPU_CURVES_BY_BLOCK;
     }
-  gpu_config = gpu_ecm_stage1_plan (n, &nb_curves, params->verbose);
+  gpu_config = gpu_ecm_stage1_plan (n, &nb_curves, params->verbose, param);
   if (gpu_config < 0)
     {
       youpi = ECM_ERROR;
@@ -537,6 +590,55 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       array_found[i] = ECM_NO_FACTOR_FOUND;
     }
 
+  /* every curve's A (and a24 for -param 2), as the CPU makes them */
+  As = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
+  ASSERT_ALWAYS (As != NULL);
+  if (param != ECM_PARAM_BATCH_32BITS_D)
+    {
+      a24s = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
+      curve_found = (int *) malloc (nb_curves * sizeof (int));
+      ASSERT_ALWAYS (a24s != NULL && curve_found != NULL);
+    }
+  for (i = 0; i < nb_curves; i++)
+    {
+      mpz_init (As[i]);
+      if (a24s != NULL)
+        mpz_init (a24s[i]);
+    }
+  {
+    mpz_t cf;
+    int ret, bad = 0;
+    mpz_init (cf);
+    for (i = 0; i < nb_curves; i++)
+      {
+        ret = gpu_curve_from_param (As[i], a24s != NULL ? a24s[i] : NULL, cf,
+                                    param, CURVE_SIGMA (i), modulus);
+        if (curve_found != NULL)
+          curve_found[i] = 0;
+        if (ret == ECM_ERROR)
+          {
+            outputf (OUTPUT_ERROR, "GPU: Error, invalid value of sigma "
+                     "(%d:%u).\n", param, CURVE_SIGMA (i));
+            bad = 1;
+          }
+        else if (ret != ECM_NO_FACTOR_FOUND)
+          {
+            /* as ecm () does: the factor is curve i's result (its stage 1
+               runs on a stand-in curve and is ignored) */
+            curve_found[i] = 1;
+            mpz_set (factors[i], cf);
+            mpz_set_ui (a24s[i], 2);
+            mpz_set_ui (As[i], 6);
+          }
+      }
+    mpz_clear (cf);
+    if (bad)
+      {
+        youpi = ECM_ERROR;
+        goto end_gpu_ecm_factors;
+      }
+  }
+
 
   if (resume)
     {
@@ -581,10 +683,38 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
         }
 
       st = cputime ();
-      youpi = gpu_ecm_stage1 (factors, array_found, n,
-                              resume ? s_cont : params->batch_s, nb_curves,
-                              firstsigma_ui, sigmas, resume, gpu_config,
-                              &gputime, params->verbose);
+      {
+        /* the stand-ins for curves whose making found a factor start from
+           x = 2 too: keep their factors aside */
+        mpz_t *cfs = NULL;
+        if (curve_found != NULL)
+          for (i = 0; i < nb_curves; i++)
+            if (curve_found[i])
+              {
+                if (cfs == NULL)
+                  {
+                    cfs = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
+                    ASSERT_ALWAYS (cfs != NULL);
+                  }
+                mpz_init_set (cfs[i], factors[i]);
+                mpz_set_ui (factors[i], 2);
+              }
+        youpi = gpu_ecm_stage1 (factors, array_found, n,
+                                resume ? s_cont : params->batch_s, nb_curves,
+                                firstsigma_ui, sigmas,
+                                (const mpz_t *) a24s, resume, gpu_config,
+                                &gputime, params->verbose);
+        if (cfs != NULL)
+          {
+            for (i = 0; i < nb_curves; i++)
+              if (curve_found[i])
+                {
+                  mpz_swap (factors[i], cfs[i]);
+                  mpz_clear (cfs[i]);
+                }
+            free (cfs);
+          }
+      }
       mpz_clear (s_cont);
 
       outputf (OUTPUT_NORMAL, "Computing %u Step 1 took %ldms of CPU time / "
@@ -597,6 +727,18 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       tottime = (long) gputime;
       mutable_params->B1done = B1;
     }
+
+  /* curves whose making found a factor (-param 2, as ecm () would) */
+  if (curve_found != NULL && youpi != ECM_ERROR)
+    for (i = 0; i < nb_curves; i++)
+      if (curve_found[i])
+        {
+          array_found[i] = ECM_FACTOR_FOUND_STEP1;
+          youpi = ECM_FACTOR_FOUND_STEP1;
+          outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 1 with "
+                   "curve %u (-sigma %d:%u)\n", factors[i], i, param,
+                   CURVE_SIGMA (i));
+        }
 
   /* GMP documentation says mpz_sizeinbase(op, 2) is always the exact value. */
   size_t n_bits = mpz_sizeinbase(n, 2);
@@ -622,33 +764,23 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       float gputime2 = 0;
       st2 = cputime ();
       if (gpu_poly)
-        {
-          As = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
-          ASSERT_ALWAYS (As != NULL);
-          for (i = 0; i < nb_curves; i++)
-            {
-              mpz_init (As[i]);
-              A_from_sigma (As[i], CURVE_SIGMA (i), modulus->orig_modulus);
-            }
-          youpi = gpu_ecm_stage2_poly (factors, array_found, As, n,
-                                       root_params.S, root_params.d1,
-                                       root_params.d2, root_params.i0, dF,
-                                       k, nb_curves, &gputime2,
-                                       params->verbose);
-          for (i = 0; i < nb_curves; i++)
-            mpz_clear (As[i]);
-          free (As);
-        }
+        youpi = gpu_ecm_stage2_poly (factors, array_found, As, n,
+                                     root_params.S, root_params.d1,
+                                     root_params.d2, root_params.i0, dF,
+                                     k, nb_curves, &gputime2,
+                                     params->verbose);
       else
         youpi = gpu_ecm_stage2 (factors, array_found, n, B2min, B2,
-                                nb_curves, firstsigma_ui, sigmas, gpu_config,
+                                nb_curves, firstsigma_ui, sigmas,
+                                (const mpz_t *) a24s, param, gpu_config,
                                 &gputime2, params->verbose);
       if (youpi == ECM_ERROR)
         goto end_gpu_ecm_factors;
       for (i = 0; i < nb_curves; i++)
         if (array_found[i] != ECM_NO_FACTOR_FOUND)
           outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 with"
-                   " curve %u (-sigma 3:%u)\n", factors[i], i, CURVE_SIGMA (i));
+                   " curve %u (-sigma %d:%u)\n", factors[i], i, param,
+                   CURVE_SIGMA (i));
       outputf (OUTPUT_NORMAL, "Computing %u Step 2 took %ldms of CPU time / "
                "%.0fms of GPU time\n", nb_curves, elltime (st2, cputime ()),
                gputime2);
@@ -677,8 +809,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
 
       mpres_set_z (P.x, factors[i], modulus);
       mpres_set_ui (P.y, 1, modulus);
-      A_from_sigma (tmp_A, CURVE_SIGMA (i), modulus->orig_modulus);
-      mpres_set_z (P.A, tmp_A, modulus);
+      mpres_set_z (P.A, As[i], modulus);
 
       /* compute stage 2 */
       youpi = montgomery_to_weierstrass (factors[i], P.x, P.y, P.A, modulus);
@@ -712,7 +843,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
         {
           array_found[i] = youpi;
           outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 with"
-                " curve %u (-sigma 3:%u)\n", factors[i], i, CURVE_SIGMA (i));
+                " curve %u (-sigma %d:%u)\n", factors[i], i, param,
+                CURVE_SIGMA (i));
           /* factor_found corresponds to the first factor found */
           if (factor_found == ECM_NO_FACTOR_FOUND)
             factor_found = youpi;
@@ -774,6 +906,18 @@ end_gpu_ecm_rhotable:
 
 
 end_gpu_ecm:
+  if (As != NULL)
+    {
+      for (i = 0; i < nb_curves; i++)
+        {
+          mpz_clear (As[i]);
+          if (a24s != NULL)
+            mpz_clear (a24s[i]);
+        }
+      free (As);
+      free (a24s);
+      free (curve_found);
+    }
   free (sigmas);
   mpz_clear (root_params.i0);
   mpres_clear (P.A, modulus);

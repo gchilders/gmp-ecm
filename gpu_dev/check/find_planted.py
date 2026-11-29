@@ -14,6 +14,10 @@ the given size (fixed seed).  With B1 = 5e4:
   bsgs:  the same with -gpubsgs (B2 = 100 B1); confirmed with the CPU at
          B2 = 100 B1 and -power 1 (no Brent-Suyama extension, as the GPU).
 Usage: find_planted.py [ECM]   (writes planted.tsv next to this file)
+Environment: PARAM=2 does the same for -param 2 (same composites,
+sigmas of that parametrization; writes planted_pPARAM.tsv; SIZES, e.g.
+"60:0 155:1 300:1", picks sizes and whether to find a bsgs case);
+GPU_LOCK=FILE holds flock FILE around every GPU run.
 """
 import os, random, re, subprocess, sys
 import gmpy2
@@ -23,25 +27,32 @@ ECM = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "..", "..",
                                                           "ecm")
 B1 = 50000
 W = 32
+PARAM = int(os.environ.get("PARAM", "3"))
+LOCK = (["flock", os.environ["GPU_LOCK"]] if os.environ.get("GPU_LOCK")
+        else [])
 
 
 def ecm(args, n):
-    p = subprocess.run([ECM] + args, input="%d\n" % n, text=True,
+    pre = LOCK if "-gpu" in args else []
+    p = subprocess.run(pre + [ECM] + args, input="%d\n" % n, text=True,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     return p.stdout
 
 
 def gpu_finds(out, step):
     return [(int(f), int(s)) for f, s in re.findall(
-        r"GPU: factor (\d+) found in Step %d with curve \d+ \(-sigma 3:(\d+)\)"
-        % step, out)]
+        r"GPU: factor (\d+) found in Step %d with curve \d+ \(-sigma %d:(\d+)\)"
+        % (step, PARAM), out)]
 
 
 def main():
     rng = random.Random(4242)
     rows = []
-    for d, bsgs in ((60, False), (155, True), (200, False), (270, False),
-                    (300, True)):
+    plan = ((60, False), (155, True), (200, False), (270, False),
+            (300, True))
+    want = dict((int(x.split(":")[0]), x.split(":")[1] == "1")
+                for x in os.environ.get("SIZES", "").split())
+    for d, bsgs in plan:
         p = int(gmpy2.next_prime(rng.randrange(10**24, 10**25)))
         while True:
             q = int(gmpy2.next_prime(rng.randrange(10**(d - 26),
@@ -49,18 +60,23 @@ def main():
             n = p * q
             if len(str(n)) == d:
                 break
+        # (after drawing p and q, so that the composites stay the same)
+        if want and d not in want:
+            continue
+        bsgs = want.get(d, bsgs)
         # stage-1 finders in one full default batch from sigma 1000
         # (more batches until there is one; ncur = sigmas covered)
         s1, ncur = [], 0
         while not s1 and ncur < 200000:
-            out = ecm(["-gpu", "-sigma", "3:%d" % (1000 + ncur), str(B1),
+            out = ecm(["-gpu", "-sigma", "%d:%d" % (PARAM, 1000 + ncur), str(B1),
                        "0"], n)
             s1 = sorted(s for f, s in gpu_finds(out, 1) if f == p)
             ncur += int(re.search(r"Computing (\d+) Step 1", out).group(1))
         print("c%d: %d stage-1 finders in sigma 1000..%d" % (d, len(s1),
               999 + ncur), file=sys.stderr)
         assert s1, "no stage-1 finder"
-        cpu = ecm(["-param", "3", "-sigma", "3:%d" % s1[0], str(B1), "0"], n)
+        cpu = ecm(["-param", str(PARAM), "-sigma", "%d:%d" % (PARAM, s1[0]),
+                   str(B1), "0"], n)
         assert re.search(r"Factor found in step 1: %d" % p, cpu), cpu
         rows.append((d, n, p, B1, s1[0], s1[0], 1, "step1"))
 
@@ -69,10 +85,11 @@ def main():
                 if any(w0 <= s < w0 + W for s in s1):
                     continue
                 o = ecm(["-gpu", "-gpucurves", str(W)] + extra
-                        + ["-sigma", "3:%d" % w0, str(B1)], n)
+                        + ["-sigma", "%d:%d" % (PARAM, w0), str(B1)], n)
                 f2 = [s for f, s in gpu_finds(o, 2) if f == p]
                 for s in f2:
-                    c = ecm(["-param", "3", "-sigma", "3:%d" % s] + verify, n)
+                    c = ecm(["-param", str(PARAM), "-sigma",
+                             "%d:%d" % (PARAM, s)] + verify, n)
                     if re.search(r"Factor found in step 2: %d" % p, c):
                         print("c%d %s: sigma %d (window %d)" % (d, tag, s, w0),
                               file=sys.stderr)
@@ -86,7 +103,8 @@ def main():
                                   ["-power", "1", str(B1), str(100 * B1)],
                                   "bsgs")
             rows.append((d, n, p, B1, w0, s, 2, "bsgs"))
-    with open(os.path.join(HERE, "planted.tsv"), "w") as f:
+    name = "planted.tsv" if PARAM == 3 else "planted_p%d.tsv" % PARAM
+    with open(os.path.join(HERE, name), "w") as f:
         f.write("# size\tN\tp\tB1\twindow_start\tsigma\tstep\tpath\n")
         for r in rows:
             f.write("\t".join(str(x) for x in r) + "\n")

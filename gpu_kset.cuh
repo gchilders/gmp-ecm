@@ -45,6 +45,9 @@ struct gpu_kset_fill {
     if constexpr (!SOLO || L <= GPU_SOLO_ODD_MAX_L || L % 2 == 0)
       {
         t[L].s1 = gpu_stage1_kernel<L, SOLO>;
+#ifndef GPU_NO_PARAM12
+        t[L].s1_gen = gpu_stage1_kernel<L, SOLO, 12>;
+#endif
         t[L].s2_setup = s2_setup_kernel<L, SOLO>;
         t[L].s2_norm = s2_norm_kernel<L, SOLO>;
         t[L].s2_main = s2_main_kernel<L, SOLO>;

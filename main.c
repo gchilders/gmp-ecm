@@ -409,8 +409,8 @@ read_bound (mpz_t Bmin, mpz_t Bmax, char *arg, signed int default_bound)
 
 #ifdef WITH_GPU
 /* With -gpu, residues are resumed in batches: one GPU run per group of
-   consecutive save-file lines for the same number, all ECM with -param 3
-   and the same B1done.  On entry X and SIGMA are the first line's residue
+   consecutive save-file lines for the same number, all ECM with the same
+   -param PARAM (2 or 3) and the same B1done.  On entry X and SIGMA are the first line's residue
    and sigma; RAWN is that line's number as saved and N what remains to be
    factored.  Following lines are read while they match (at most MAXC in all,
    0 = no limit); the first one that does not is pushed back by seeking, so
@@ -420,7 +420,7 @@ read_bound (mpz_t Bmin, mpz_t Bmax, char *arg, signed int default_bound)
 static unsigned int
 gpu_resume_batch (FILE *fd, mpz_t x, mpz_t y, const mpz_t N,
                   const mpz_t rawN, const mpz_t sigma, double b1done,
-                  unsigned int maxc)
+                  int param, unsigned int maxc)
 {
   const size_t bits = mpz_sizeinbase (N, 2);
   unsigned int k = 1;
@@ -455,7 +455,7 @@ gpu_resume_batch (FILE *fd, mpz_t x, mpz_t y, const mpz_t N,
           fseek (fd, pos, SEEK_SET);   /* also clears end-of-file */
           break;
         }
-      if (method2 != ECM_ECM || param2 != ECM_PARAM_BATCH_32BITS_D ||
+      if (method2 != ECM_ECM || param2 != param ||
           b1_2 != b1done || mpz_cmp (n2.n, rawN) != 0 ||
           mpz_cmp_ui (s2, 2) < 0 || mpz_sizeinbase (s2, 2) > 32)
         {
@@ -1332,17 +1332,19 @@ main (int argc, char *argv[])
             {
               params->gpu = gpu_mode;
               if (method == ECM_ECM
-                  && params->param == ECM_PARAM_BATCH_32BITS_D
+                  && (params->param == ECM_PARAM_BATCH_32BITS_D
+                      || params->param == ECM_PARAM_BATCH_2)
                   && params->sigma_is_A == 0 && mpz_cmp_ui (sigma, 2) >= 0
                   && mpz_sizeinbase (sigma, 2) <= 32)
                 params->gpu_number_of_curves =
                   gpu_resume_batch (resumefile, x, y, n.n, resume_lastN,
-                                    sigma, params->B1done, gpucurves);
+                                    sigma, params->B1done, params->param,
+                                    gpucurves);
               else
                 {
                   if (verbose >= OUTPUT_NORMAL)
-                    printf ("Not an ECM -param %d residue: resuming it on "
-                            "the CPU\n", ECM_PARAM_BATCH_32BITS_D);
+                    printf ("Not an ECM -param 2 or 3 residue: resuming "
+                            "it on the CPU\n");
                   params->gpu = 0;
                 }
             }

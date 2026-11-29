@@ -56,11 +56,14 @@ s2_copy (uint32_t (&r)[L], const uint32_t (&a)[L])
     r[k] = a[k];
 }
 
-/* (X : Z) = 2 (X1 : Z1).  Inputs < 2N, outputs < 2N.  May alias. */
+/* (X : Z) = 2 (X1 : Z1).  Inputs < 2N, outputs < 2N.  May alias.  a24 is
+   d / 2^32 for a 32-bit d (-param 3), or, when DD is not NULL, the full
+   residue at DD (this thread's limbs, Montgomery form, < N): -param 2. */
 template<int L, bool SOLO, class G>
 __device__ __forceinline__ void
 xdbl (const G &g, uint32_t (&X)[L], uint32_t (&Z)[L],
       const uint32_t (&X1)[L], const uint32_t (&Z1)[L], uint32_t d,
+      const uint32_t * __restrict__ dd,
       const uint32_t (&N)[L], const uint32_t (&N2)[L], uint32_t np0)
 {
   uint32_t t1[L], t2[L], t3[L];
@@ -70,7 +73,15 @@ xdbl (const G &g, uint32_t (&X)[L], uint32_t (&Z)[L],
   gm_sqr<L, SOLO> (g, t2, t2, N, np0);          /* B = (X-Z)^2 */
   gm_sub<L, SOLO> (g, t3, t1, t2, N2);          /* C = A - B */
   gm_mul<L, SOLO> (g, X, t1, t2, N, np0);       /* X = A B */
-  gm_mul_ui<L, SOLO> (g, t1, t3, d, N, np0);    /* a24 C < 3N */
+  if (dd != NULL)
+    {
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        t1[k] = dd[k];
+      gm_mul<L, SOLO> (g, t1, t3, t1, N, np0);  /* a24 C < 2N */
+    }
+  else
+    gm_mul_ui<L, SOLO> (g, t1, t3, d, N, np0);  /* a24 C < 3N */
   gm_add<L, SOLO> (g, t1, t1, t2);              /* B + a24 C < 5N */
   gm_mul<L, SOLO> (g, Z, t3, t1, N, np0);       /* Z = C (B + a24 C) */
 }
@@ -139,7 +150,8 @@ s2_setup_body (const G &g, const uint32_t * __restrict__ xin,
                uint32_t nbaby,
                uint32_t * __restrict__ baby, uint32_t * __restrict__ state,
                uint32_t step0, uint32_t step1, uint32_t next0,
-               const uint32_t * __restrict__ dlist)
+               const uint32_t * __restrict__ dlist,
+               const uint32_t * __restrict__ dfull)
 {
   const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t T = gridDim.x * blockDim.x;
@@ -148,6 +160,8 @@ s2_setup_body (const G &g, const uint32_t * __restrict__ xin,
   const uint32_t off = g.lane * L;
   /* curve i has d = sigma0 + i, or dlist[i] (a resumed batch) */
   const uint32_t d = dlist != NULL ? dlist[inst] : sigma0 + inst;
+  /* or a full a24 per curve (n limbs, laid out as xin) */
+  const uint32_t *dd = dfull != NULL ? dfull + (size_t) inst * n + off : NULL;
   const uint32_t nodd = (halfD + 1) / 2;   /* odd j in [1, D/2] */
 
   uint32_t N[L], N2[L];
@@ -202,7 +216,7 @@ s2_setup_body (const G &g, const uint32_t * __restrict__ xin,
               s2_copy<L> (sX, DX);
               s2_copy<L> (sZ, DZ);
             }
-          xdbl<L, SOLO> (g, rX, rZ, sX, sZ, d, N, N2, np0);
+          xdbl<L, SOLO> (g, rX, rZ, sX, sZ, d, dd, N, N2, np0);
           if (step == 0)
             {
               s2_copy<L> (Q2X, rX);
@@ -266,12 +280,13 @@ s2_setup_kernel (const uint32_t * __restrict__ xin,
                  uint32_t nbaby,
                  uint32_t * __restrict__ baby, uint32_t * __restrict__ state,
                  uint32_t step0, uint32_t step1, uint32_t next0,
-                 const uint32_t * __restrict__ dlist)
+                 const uint32_t * __restrict__ dlist,
+                 const uint32_t * __restrict__ dfull)
 {
   gm_group g;
   g.init (SOLO ? 1 : tpi);
   s2_setup_body<L, SOLO> (g, xin, Ng, oneg, np0, sigma0, halfD, jlist, nbaby,
-                          baby, state, step0, step1, next0, dlist);
+                          baby, state, step0, step1, next0, dlist, dfull);
 }
 
 /* wide groups (64 or 128 threads per curve) */
@@ -285,13 +300,15 @@ s2_setup_wide_kernel (const uint32_t * __restrict__ xin,
                       uint32_t nbaby,
                       uint32_t * __restrict__ baby, uint32_t * __restrict__ state,
                       uint32_t step0, uint32_t step1, uint32_t next0,
-                      const uint32_t * __restrict__ dlist)
+                      const uint32_t * __restrict__ dlist,
+                      const uint32_t * __restrict__ dfull)
 {
   __shared__ uint32_t smem[GM_WSHARED_WORDS (GPU_TPB, L)];
   gm_wgroup g;
   g.init (tpi, smem, L);
   s2_setup_body<L, false> (g, xin, Ng, oneg, np0, sigma0, halfD, jlist,
-                           nbaby, baby, state, step0, step1, next0, dlist);
+                           nbaby, baby, state, step0, step1, next0, dlist,
+                           dfull);
 }
 
 /* Put the baby steps on the shared denominator, iterations [I0, I1) of

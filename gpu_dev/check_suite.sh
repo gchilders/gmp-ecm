@@ -4,13 +4,17 @@
 #
 #  residues  stage-1 residues of -gpu (fixed sigma, B1 = 2e4, several sizes
 #            60-300 digits and forced kernel shapes) equal to the CPU's
-#            ecm -param 3 residues                                (~1 min)
+#            ecm -param 3 residues; the same for -gpu -param 2, and
+#            resumed -param 2 batches                             (~2 min)
 #  planted   planted ~25-digit factors found by -gpu end to end in stage 1,
 #            in stage 2 (polynomial) and in stage 2 (-gpubsgs), as
-#            recorded in gpu_dev/check/planted.tsv                (~1 min)
+#            recorded in gpu_dev/check/planted.tsv, and for -param 2
+#            in planted_p2.tsv                                    (~1.5 min)
 #  gpuecm    the repository's test.gpuecm                     (~25 s)
 #
-# Default: all three (~1.5 min).  ECM=path overrides the binary (./ecm).
+# Default: all three (~4 min).  ECM=path overrides the binary (./ecm).
+# GPU_LOCK=FILE: every GPU run holds flock FILE (a GPU shared with other
+# jobs), test.gpuecm as a whole.
 set -e
 cd "$(dirname "$0")/.."
 ECM=${ECM:-./ecm}
@@ -32,7 +36,9 @@ fi
 case " $what " in
   *" gpuecm "*)
     t0=$(date +%s)
-    if ./test.gpuecm "$ECM" > gpu_dev/bench/work/test.gpuecm.log 2>&1; then
+    lock=""
+    [ -n "$GPU_LOCK" ] && lock="flock $GPU_LOCK"
+    if $lock ./test.gpuecm "$ECM" > gpu_dev/bench/work/test.gpuecm.log 2>&1; then
       echo "ok   test.gpuecm ($(( $(date +%s) - t0 )) s)"
     else
       echo "FAIL test.gpuecm (log: gpu_dev/bench/work/test.gpuecm.log)"

@@ -52,6 +52,14 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
  * inputs settle below aX < 1.2N, aZ < 1.6N, bX < 1.6N, bZ < 2.5N: every
  * subtrahend stays below 2N, as gm_sub needs, and every sum below 4.5N,
  * far from R.  Nothing else is needed for the results mod N to be right.
+ *
+ * -param 2 (ladder_step in gpu_stage1_kernel.cuh) changes only dK:
+ *   dK = K * d, d < N   < 2N^2 -> < 2N (full product)
+ * so aZ' = K (BB + dK) < 8N^2 -> < 2N as before.  gpu_dev/ladder_bounds.py
+ * iterates the worst cases over any swap pattern for -param 3 and 2 (and
+ * the two rows of -param 1): the inputs settle below aX, bX < 1.7N and
+ * aZ, bZ < 2.5N, every subtrahend stays below 2N and every sum below 4.5N
+ * (4.2N for -param 2), far from R >= 16N.
  */
 
 #ifndef __CUDACC__
@@ -81,6 +89,8 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 struct gpu_plan_t {
   uint32_t n_min;        /* key: minimal limb count */
   uint32_t req_curves;   /* key: requested curves (0 = fill GPU) */
+  int param;             /* key: parametrization (3, or 2: fn is the
+                            kernel for it) */
   uint32_t tpi, L;       /* schoolbook shape (tpi = 0 for the NTT path) */
   uint32_t curves;
   gpu_s1_fn fn;
@@ -171,6 +181,15 @@ time_plan (const gpu_plan_t &p, uint32_t n_min)
                           (size_t) padded * 4 * n * sizeof (uint32_t)));
   CUDA_CHECK (cudaMalloc ((void **) &gpu_N, n * sizeof (uint32_t)));
   CUDA_CHECK (cudaMemset (gpu_N, 0, n * sizeof (uint32_t)));
+  /* the -param 2 kernels read every curve's d */
+  uint32_t *gpu_d = NULL;
+  if (p.param == 2)
+    {
+      CUDA_CHECK (cudaMalloc ((void **) &gpu_d,
+                              (size_t) padded * n * sizeof (uint32_t)));
+      CUDA_CHECK (cudaMemset (gpu_d, 0,
+                              (size_t) padded * n * sizeof (uint32_t)));
+    }
 
   cudaEvent_t start, stop;
   CUDA_CHECK (cudaEventCreate (&start));
@@ -180,7 +199,8 @@ time_plan (const gpu_plan_t &p, uint32_t n_min)
      long enough to time */
   gpu_s1_const kc;
   memset (&kc, 0, sizeof (kc));
-  launch (p, padded, gpu_s_bits, s_nbits, 0, 1, gpu_data, gpu_N, 1, 2, kc);
+  launch (p, padded, gpu_s_bits, s_nbits, 0, 1, gpu_data, gpu_N, 1, 2, kc,
+          gpu_d);
   CUDA_CHECK (cudaDeviceSynchronize ());
 
   uint64_t bits = 4;
@@ -189,7 +209,7 @@ time_plan (const gpu_plan_t &p, uint32_t n_min)
     {
       CUDA_CHECK (cudaEventRecord (start));
       launch (p, padded, gpu_s_bits, s_nbits, 0, bits, gpu_data, gpu_N, 1, 2,
-              kc);
+              kc, gpu_d);
       CUDA_CHECK (cudaEventRecord (stop));
       CUDA_CHECK (cudaEventSynchronize (stop));
       CUDA_CHECK (cudaEventElapsedTime (&ms, start, stop));
@@ -204,6 +224,8 @@ time_plan (const gpu_plan_t &p, uint32_t n_min)
   CUDA_CHECK (cudaFree (gpu_s_bits));
   CUDA_CHECK (cudaFree (gpu_data));
   CUDA_CHECK (cudaFree (gpu_N));
+  if (gpu_d != NULL)
+    CUDA_CHECK (cudaFree (gpu_d));
 
   (void) n_min;
   return ms / 1000.0 / ((double) bits * p.curves);
@@ -264,6 +286,7 @@ ntt_plan (const mpz_t N, int lg, uint32_t n_min, uint32_t req_curves)
   gpu_plan_t p;
   p.n_min = n_min;
   p.req_curves = req_curves;
+  p.param = 3;
   p.tpi = 0;
   p.L = 0;
   p.fn = NULL;
@@ -282,13 +305,23 @@ gpu_ecm_stage1_max_bits (void)
 
 extern "C"
 int
-gpu_ecm_stage1_plan (const mpz_t N, unsigned int *curves, int verbose)
+gpu_ecm_stage1_plan (const mpz_t N, unsigned int *curves, int verbose,
+                     int param)
 {
   size_t bits = mpz_sizeinbase (N, 2);
   if (bits > gpu_ecm_stage1_max_bits ())
     {
       outputf (OUTPUT_ERROR, "GPU: Error, input number should be at most "
                "%zu bits\n", gpu_ecm_stage1_max_bits ());
+      return ECM_ERROR;
+    }
+  /* -param 2 has kernels within a warp only (no wide or NTT ones) */
+  assert (param == 2 || param == 3);
+  if (param != 3 && bits > warp_max_bits ())
+    {
+      outputf (OUTPUT_ERROR, "GPU: Error, -param %d takes inputs of at most "
+               "%zu bits (-param 3: %zu)\n", param, warp_max_bits (),
+               gpu_ecm_stage1_max_bits ());
       return ECM_ERROR;
     }
   uint32_t n_min = (uint32_t) ((bits + GPU_SPARE_BITS + 31) / 32);
@@ -307,13 +340,19 @@ gpu_ecm_stage1_plan (const mpz_t N, unsigned int *curves, int verbose)
      them).  Above, the wide kernels and the NTT are timed against each
      other, unless only the NTT can take the input. */
   const bool beyond_warp = bits > warp_max_bits ();
+  if (param != 3 && (force_ntt || force_tpi > 32))
+    {
+      outputf (OUTPUT_ERROR, "GPU: Error, no -param %d kernel for "
+               "GMPECM_GPU_KERNEL=%s\n", param, env);
+      return ECM_ERROR;
+    }
   bool use_ntt = force_ntt || bits > school_max_bits ()
                  || std::find (ntt_wins.begin (), ntt_wins.end (),
                                std::make_pair (n_min, *curves))
                     != ntt_wins.end ();
 
   for (size_t i = 0; i < plans.size (); i++)
-    if (plans[i].req_curves == *curves
+    if (plans[i].req_curves == *curves && plans[i].param == param
         && (use_ntt ? plans[i].ntt != NULL && mpz_cmp (plans[i].ntt_N, N) == 0
                     : plans[i].ntt == NULL && plans[i].n_min == n_min))
       {
@@ -365,12 +404,13 @@ gpu_ecm_stage1_plan (const mpz_t N, unsigned int *curves, int verbose)
       for (uint32_t L = L0; L < L0 + nL; L++)
         {
           const gpu_kernel_set *ks = gpu_kernels (tpi, L);
-          gpu_s1_fn fn = ks != NULL ? ks->s1 : NULL;
+          gpu_s1_fn fn = ks == NULL ? NULL : param == 3 ? ks->s1 : ks->s1_gen;
           if (fn == NULL)
             continue;
           gpu_plan_t p;
           p.n_min = n_min;
           p.req_curves = *curves;
+          p.param = param;
           p.tpi = tpi;
           p.L = L;
           p.fn = fn;
@@ -384,8 +424,9 @@ gpu_ecm_stage1_plan (const mpz_t N, unsigned int *curves, int verbose)
 
   if (cand.empty ())
     {
-      outputf (OUTPUT_ERROR, "GPU: no kernel for %zu-bit input%s\n", bits,
-               force_tpi ? " (check GMPECM_GPU_KERNEL)" : "");
+      outputf (OUTPUT_ERROR, "GPU: no kernel for %zu-bit input%s%s\n", bits,
+               force_tpi ? " (check GMPECM_GPU_KERNEL)" : "",
+               param != 3 ? " with this -param (kernels not compiled?)" : "");
       return ECM_ERROR;
     }
 
@@ -451,7 +492,8 @@ int
 gpu_ecm_stage1 (mpz_t *factors, int *array_found,
                 const mpz_t N, const mpz_t s,
                 uint32_t curves, uint32_t sigma, const uint32_t *sigmas,
-                int from_x, int config, float *gputime, int verbose)
+                const mpz_t *a24s, int from_x, int config, float *gputime,
+                int verbose)
 {
   assert (sigma > 0);
   assert (sigmas != NULL || ((uint64_t) sigma + curves) <= 0xFFFFFFFF);
@@ -488,13 +530,17 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
                                        : sigma + (i))
 
   /* Initial points in Montgomery form (R = 2^(32n)), with
-   * a24 = d = sigma_i / 2^32 mod N:
+   * a24 = d = sigma_i / 2^32 mod N (-param 3), or d = a24s[i] (-param 2;
+   * the kernel also takes d itself, in Montgomery form, in the place of
+   * the sigmas):
    *   P  = (2 : 1)
    *   2P = (9 : 64 d + 8)
    * or, for a resumed curve (from_x), P = (x0 : 1) with x0 = factors[i] and
    *   2P = ((x0+1)^2 (x0-1)^2 : 4 x0 ((x0-1)^2 + 4 d x0)),
    * the ladder's doubling.  Then the kernel also needs x0 itself, which is
    * the difference in every ladder step. */
+  const size_t dlist_words = p.param == 2 ? (size_t) padded * n : padded;
+  assert (p.param == 3 || a24s != NULL);
   size_t data_words = (size_t) padded * 4 * n;
   uint32_t *data = (uint32_t *) malloc (data_words * sizeof (uint32_t));
   uint32_t *x0limbs = NULL;
@@ -505,12 +551,13 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
       x0limbs = (uint32_t *) malloc ((size_t) padded * n * sizeof (uint32_t));
       assert (x0limbs != NULL);
     }
-  if (sigmas != NULL)
+  if (sigmas != NULL || p.param == 2)
     {
-      dlist = (uint32_t *) malloc (padded * sizeof (uint32_t));
+      dlist = (uint32_t *) malloc (dlist_words * sizeof (uint32_t));
       assert (dlist != NULL);
-      for (uint32_t i = 0; i < padded; i++)
-        dlist[i] = CURVE_SIGMA (i);
+      if (p.param != 2)
+        for (uint32_t i = 0; i < padded; i++)
+          dlist[i] = CURVE_SIGMA (i);
     }
   {
     mpz_t R, x, inv32, d, a, b, c;
@@ -529,8 +576,19 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
     for (uint32_t i = 0; i < padded; i++)
       {
         uint32_t *dp = data + (size_t) i * 4 * n;
-        mpz_mul_ui (d, inv32, CURVE_SIGMA (i));
-        mpz_mod (d, d, N);
+        if (a24s != NULL)
+          mpz_mod (d, a24s[i < curves ? i : 0], N);
+        else
+          {
+            mpz_mul_ui (d, inv32, CURVE_SIGMA (i));
+            mpz_mod (d, d, N);
+          }
+        if (p.param == 2)
+          {
+            mpz_mul (x, d, R);
+            mpz_mod (x, x, N);
+            gpu_to_limbs (dlist + (size_t) i * n, n, x);
+          }
         if (from_x)
           {
             mpz_mod (x, factors[i < curves ? i : 0], N);
@@ -624,8 +682,9 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
   uint32_t *gpu_dlist = NULL, *gpu_x0 = NULL;
   if (dlist != NULL)
     {
-      CUDA_CHECK (cudaMalloc ((void **) &gpu_dlist, padded * sizeof (uint32_t)));
-      CUDA_CHECK (cudaMemcpy (gpu_dlist, dlist, padded * sizeof (uint32_t),
+      CUDA_CHECK (cudaMalloc ((void **) &gpu_dlist,
+                              dlist_words * sizeof (uint32_t)));
+      CUDA_CHECK (cudaMemcpy (gpu_dlist, dlist, dlist_words * sizeof (uint32_t),
                               cudaMemcpyHostToDevice));
     }
   if (x0limbs != NULL)
@@ -743,7 +802,7 @@ gpu_ecm_stage1 (mpz_t *factors, int *array_found,
             youpi = ECM_FACTOR_FOUND_STEP1;
             outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 1 with "
                      "curve %u (-sigma %d:%u)\n", factors[i], i,
-                     ECM_PARAM_BATCH_32BITS_D, CURVE_SIGMA (i));
+                     p.param, CURVE_SIGMA (i));
           }
       }
     mpz_clear (x);
