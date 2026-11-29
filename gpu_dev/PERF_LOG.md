@@ -902,3 +902,209 @@ Not done / remaining ideas (estimated headline effect):
   -9 % step time, but it differs from the unified addition in exceptional
   cases mod a prime of N, so "identical results" would need an argument
   or a fallback.  +1-2 %.
+
+### S3. RNS/NTT engine of the polynomial stage 2 (gpu_rns.cu)
+
+Track: the conversions, transforms and pointwise products of gpu_rns.cu,
+judged mainly at `-dickson 3` (the coming GPU default), secondarily at the
+default S.  Measure per item: marginal stage-2 ms per curve, (T(2C) -
+T(C)) / C with C = two full sub-batches, one run each (gpu_dev/bench/work/
+s2m.py, cells.sh; not committed, work/ is ignored).  Runs of the same
+binary in different sessions drift by up to ~2 %, so the column for each
+item comes from the same session as its predecessor where possible (base,
+1, 2a; 2b, 3; 4, 5, 2^13; 8).
+
+Marginal stage-2 ms per curve:
+
+| cell | base (6a06851) | 1 from_z | 2 fused | 3 long | 4 cols | 5 negmap | 2^13 NV16 | 8 to_z |
+|---|---|---|---|---|---|---|---|---|
+| c200 11e6 d3 | 29.82 | 27.86 | 26.32 (2b: 25.30) | 24.05 | 24.08 | 24.00 | 23.78 | 23.64 |
+| c200 110e6 d3 | 170.06 | 161.39 | 153.11 (148.00) | 140.94 | 132.12 | 132.06 | 132.25 | 129.44 |
+| c300 11e6 d3 | 47.72 | 47.04 | 44.84 (43.08) | 41.14 | 41.24 | 39.24 | 40.92 | 41.30 |
+| c300 110e6 d3 | 271.08 | 270.00 | 258.58 (250.17) | 240.00 | 223.92 | 226.67 | 227.50 | 227.67 |
+| c200 11e6 S | 38.68 | 36.81 | 35.64 (34.74) | 33.62 | 33.38 | 33.36 | 33.26 | 32.94 |
+| c200 110e6 S | 332.31 | 323.81 | 314.25 (309.50) | 303.56 | 294.44 | 296.25 | 295.75 | 293.19 |
+| c300 11e6 S | 64.35 | 63.92 | 63.06 (60.73) | 58.90 | 58.67 | 59.04 | 58.75 | 58.77 |
+| c300 110e6 S | 556.10 | 555.80 | 545.20 (539.00) | 529.70 | 517.40 | 517.40 | 515.70 | 521.00 |
+
+(d3 = -dickson 3, S = default Dickson(12)/(30); 2a = item 2 at 1024
+threads for 2^13, 2b = 2a in the next session.)  Base -> item 8:
+-dickson 3 -20.7 / -23.9 % (c200 11e6 / 110e6), -13.5 / -16.0 % (c300);
+default S -14.8 / -11.8 % (c200), -8.7 / -6.3 % (c300).
+
+Profile (GMPECM_RNS_PROF, synchronising; c200 110e6 -dickson 3, 16 curves,
+ms for the run): from_z 413 -> 199, to_z 293 -> 296 (item 8 below is
+after this), ntt 1063 -> 968, mul 301 -> 26, Z/N 234 (unchanged; other
+track); stage 2 2823 -> 2149 ms.
+
+Items (one commit each):
+
+1. k_from_z_p (7b8f2b0): Z/N -> RNS with all primes in one tile (P <= 72,
+   RN = ceil (P / 8)), the constants 2^(32 j + 64) mod p loaded into
+   shared memory once per persistent block, coefficient tiles copied by
+   cp.async into a second buffer (one contiguous run of NV NL words when
+   the tile is one polynomial's) while the previous tile's products run.
+   NL <= 32 (up to ~990 bits); else k_from_z_mm as before
+   (GMPECM_RNS_OLDFROMZMM forces it).  rns_conv_bench-like timing
+   (gpu_dev/bench/work/cvb.cu, 2^14 x 64 / 2^14 x 32 / 2^13 x 64):
+   664 bits 1.59 -> 0.90 ms, 997 bits 0.95 -> 0.87 ms, 400 bits 0.51 ->
+   0.26 ms.  The old kernel at c200 split the 45 primes into two tiles of
+   24 that each re-read the coefficients from DRAM (grid y outermost);
+   at c300 (one tile of 72) it was already at 1.2e12 MAC/s.
+   Stage 2: d3 -6.6 / -5.1 % at c200, -1.4 / -0.4 % at c300.
+   Not kept (all slower or equal): a 1D grid with prime tiles adjacent
+   (k_from_z_m2: QM 2/4 x RN 3..9; RN 6 one tile 1.15 ms, others 1.25-2.25),
+   TM = 128 coefficients per tile, launch bounds 3-4 blocks per SM
+   (0.91 ms all), and two 32-bit multiply-adds with carry (mad.lo.cc /
+   madc.hi) instead of the IMAD.WIDE accumulate (ptxas turns them back
+   into IMAD.WIDE; 10-40 % slower from the extra registers).
+   Note on the audit's "21-23 % of the integer-multiply peak": a plain
+   IMAD.WIDE accumulate loop runs at 1.8-2.4e12/s on this GPU (not 2.9e12),
+   so k_from_z_p is at ~50-60 % of it.
+
+2. k_conv_fused (50f55bb, e547f4f): for transform lengths 2^6..2^13 one
+   kernel per convolution: each thread group loads its row's first
+   operand (entries past NX zero, a 1 at NX for the monic product),
+   transforms it in shared memory, keeps its entries in registers,
+   transforms the second operand in the same shared memory, multiplies,
+   inverts and scales; the kept transforms of F's tree (KX, KY) are
+   written on the way.  Modes: CF_TWO (conv_monic, conv), CF_PRE (product
+   with a prepared transform: conv_prep, conv with bprep or a shared B),
+   CF_CORR (corr_kept: the product with the kept child at -f from negmap),
+   CF_PREP (gpu_rns_prep).  from_z no longer writes the zero halves
+   (k_from_z_pad only for the old paths).  The conv_monic scratch is now
+   one transform length per row instead of two.  m / 8 threads per row,
+   except 2^13: m / 16 (NV = 16, two blocks of 512 per SM; with 1024
+   threads one block per SM: 2^13 level 70.4 -> 59.0 ms in the profile).
+   Stage 2: d3 -5.5 / -5.1 % (c200), -4.7 / -4.2 % (c300).
+   Tried: the same fusion for the 2^13 rows passes of the four-step
+   transforms (forward columns apart, rows + product + inverse rows fused,
+   inverse columns apart): saves two of seven row-pass accesses but the
+   fused kernel holds fewer threads per SM than k_ntt_rad and is no
+   faster (c200 110e6 d3: 2164 vs 2158 ms); kept as GMPECM_RNS_SEG
+   (opt-in).
+
+3. Long transforms (81b39f0): the first pass of a forward transform
+   (k_ntt_rad, k_ntt_cols, k_ntt_small) takes the entries past the operand
+   as zero without reading them (and the monic 1), so from_z writes no
+   padding; the first pass of the inverse multiplies by the other
+   operand's (or the prepared) transform as it loads, and may read from
+   another buffer (conv_monic with kept transforms), so k_mul is gone
+   from conv, conv_prep, conv_monic.  Length 1 (prodvals) keeps the old
+   path (no pass to fold into).  GMPECM_RNS_NOFIRST: the old way.
+   Stage 2: d3 -4.9 / -4.8 % (c200), -4.5 / -4.1 % (c300); S -1.7 .. -3.2 %.
+
+4. Column passes of 16 and 32 points (c9726a6, cd1f067): k_ntt_cols
+   for C = 4, 5 (16 / 32 entries per thread in registers; 63 / 128
+   registers, no spills), so 2^17 and 2^18 no longer use k_ntt_small for
+   their columns: rns_ntt_bench 664 bits 2^17 1.52 -> 1.17 ms, 2^18 3.09 ->
+   2.28 ms per transform.  Their column twiddle w^(n2 2^(K-lg)) comes from
+   the four-step tables tlo / thi (two Shoup products) instead of two more
+   2^13-word tables per prime (which shrank the c200 110e6 sub-batch from
+   9 to 8 curves in the first version).  rns_test 18: ALL OK.
+   Stage 2 at 110e6: d3 -6.3 % (c200), -6.7 % (c300); S -3.0 / -2.3 %;
+   11e6 unchanged (dF 2^15).
+
+5. negmap (07f3b92): the position of -f now comes from the order the
+   transforms are built to leave (bit-reversed in a block; four-step:
+   frequency k1 + R1 k2 at row bitrev (k1), column bitrev (k2)), checked
+   entry by entry against the transform of x with one table of powers of
+   w (fallback: the old search, by powers of a generator); maps cached
+   across contexts (key: p0, K, base, split, ncol, lg).  2^18: 105 -> 10 ms,
+   2^19: 224 -> 23 ms (gpu_dev/bench/work/negmap_test.cu compares every
+   map with the old method, lg 1..19: ALL OK).  Marginal time unchanged;
+   the fixed part of a stage-2 call drops (c200 110e6: 110 -> 30 ms d3,
+   125 -> 8 ms S).
+
+6. Cheaper butterflies (Shoup / signed Montgomery): not done.  Test of
+   the premise: loading the derived twiddles of a radix-8 group from the
+   table instead of computing them (4 of 16 Montgomery products per group)
+   made in-block transforms 1-4 % slower (2^13: 2.79 -> 2.91 ms), so the
+   in-block passes are limited by memory / twiddle fetches, not by the
+   products; Shoup needs twiddle pairs (twice the table traffic).  Long
+   transforms run at ~330 GB/s for two passes (near DRAM).  Expected gain
+   < 1 %; dropped.
+
+8. k_to_z_mm, RN = 3 (NL4 <= 24, up to ~730 bits) at five blocks per SM
+   (7080a6b; 48 registers, a few spills): its phases (residue loads,
+   products, the one-thread-per-coefficient digit pass) overlap better
+   across blocks: 664 bits 1.69 -> 1.35 ms, 400 bits 0.51 -> 0.44 ms; RN 5
+   (c300) at four blocks spills and is slower, unchanged.  Stage 2: c200
+   d3 -0.6 / -2.1 %, S -1.0 / -0.9 %; c300 (RN 5, unchanged kernel) within
+   noise.  Component
+   costs at 664 bits (hooks, not kept): products 0.56 ms, digit pass 0.26,
+   t_i 0.07, the rest (loads, stores) 0.89.  Not kept: TM = 128 (QM 4),
+   a persistent cp.async version with all of A in shared memory
+   (k_to_z_p: 1.63 vs 1.65 ms at 664 bits, 1.77 vs 1.49 at 997 bits).
+
+Correctness: rns_test (lg 16 and 18) and polyalg_test ALL OK after each
+item; check_products.sh PASS (17 cells, default S, and with the new
+EXTRA="-dickson 3") and check_suite PASS except test.gpuecm's 24571-bit
+case in the dev build (no kernel, known); test.gpuecm on a full build:
+all ok.  Every "Product of G(f_i)" identical to GMP-ECM's CPU stage 2.
+Memory: no allocation grows (conv_monic's scratch shrinks; k_ntt_cols
+tables unchanged); s2p_bytes unchanged.
+
+Full bench `S3_rns` (binary of 7080a6b, items 1-5, 2^13, 8; cd1f067 only
+moves the long-column twiddles to the existing tables, same speed) vs
+`S2_final` (default B2 and S, as every bench so far):
+
+```
+old: # label=S2_final git=260f0b6 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
+new: # label=S3_rns git=cd1f067 quick=0 reps=3 s2reps=3 headline_curves_per_s=4.031842 elapsed_s=1281 noise_med=0.0019 noise_max=0.0115
+ size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
+   60   3e+06 |      1.28      1.31  0.979 |      2.96      2.30  1.287 |   235.896   277.286  1.175
+   60 1.1e+07 |      4.65      4.75  0.979 |      8.87      7.03  1.261 |    73.962    84.860  1.147
+   60 4.3e+07 |     18.15     18.54  0.979 |     27.87     21.52  1.295 |    21.732    24.964  1.149
+   60 1.1e+08 |     46.42     47.41  0.979 |     62.22     50.81  1.225 |     9.205    10.181  1.106
+   60 2.6e+08 |    109.71    112.05  0.979 |    129.81    109.05  1.190 |     4.175     4.523  1.083
+  100   3e+06 |      2.98      3.01  0.988 |      4.80      3.80  1.263 |   128.538   146.701  1.141
+  100 1.1e+07 |     10.85     11.00  0.987 |     14.48     11.79  1.228 |    39.476    43.885  1.112
+  100 4.3e+07 |     42.37     42.95  0.987 |     45.81     36.16  1.267 |    11.341    12.641  1.115
+  100 1.1e+08 |    108.38    109.86  0.986 |    104.33     87.68  1.190 |     4.701     5.062  1.077
+  100 2.6e+08 |    256.15    259.66  0.986 |    221.51    188.93  1.172 |     2.094     2.229  1.065
+  155   3e+06 |      6.75      6.84  0.986 |      8.79      7.23  1.216 |    64.373    71.066  1.104
+  155 1.1e+07 |     24.63     24.99  0.985 |     27.64     23.75  1.164 |    19.133    20.517  1.072
+  155 4.3e+07 |     96.16     97.58  0.985 |     86.46     72.48  1.193 |     5.476     5.881  1.074
+  155 1.1e+08 |    245.97    249.60  0.985 |    221.31    195.90  1.130 |     2.140     2.245  1.049
+  155 2.6e+08 |    581.37    589.93  0.985 |    476.62    436.25  1.093 |     0.945     0.974  1.031
+  200   3e+06 |     10.37     10.45  0.992 |     11.97      9.83  1.218 |    44.765    49.316  1.102
+  200 1.1e+07 |     37.91     38.21  0.992 |     39.28     33.18  1.184 |    12.954    14.007  1.081
+  200 4.3e+07 |    148.10    149.26  0.992 |    121.00    100.24  1.207 |     3.716     4.008  1.079
+  200 1.1e+08 |    378.85    381.83  0.992 |    335.51    294.63  1.139 |     1.400     1.478  1.056
+  200 2.6e+08 |    895.44    902.46  0.992 |    703.51    625.38  1.125 |     0.625     0.655  1.047
+  250   3e+06 |     16.87     16.96  0.995 |     16.17     14.20  1.139 |    30.267    32.096  1.060
+  250 1.1e+07 |     61.75     62.06  0.995 |     55.90     50.54  1.106 |     8.500     8.881  1.045
+  250 4.3e+07 |    241.24    242.48  0.995 |    172.61    154.72  1.116 |     2.416     2.518  1.042
+  250 1.1e+08 |    617.13    620.30  0.995 |    531.85    494.17  1.076 |     0.870     0.897  1.031
+  250 2.6e+08 |   1458.61   1466.07  0.995 |   1056.85    988.00  1.070 |     0.398     0.407  1.025
+  270   3e+06 |     19.39     19.55  0.991 |     17.53     15.35  1.142 |    27.088    28.653  1.058
+  270 1.1e+07 |     70.96     71.57  0.991 |     59.77     54.12  1.104 |     7.649     7.956  1.040
+  270 4.3e+07 |    277.25    279.66  0.991 |    180.35    160.66  1.123 |     2.185     2.271  1.039
+  270 1.1e+08 |    709.26    715.42  0.991 |    540.35    507.17  1.065 |     0.800     0.818  1.022
+  270 2.6e+08 |   1676.36   1690.90  0.991 |   1083.51   1016.67  1.066 |     0.362     0.369  1.019
+  300   3e+06 |     23.48     23.66  0.992 |     19.62     17.52  1.120 |    23.201    24.282  1.047
+  300 1.1e+07 |     85.98     86.65  0.992 |     64.82     59.27  1.094 |     6.632     6.853  1.033
+  300 4.3e+07 |    335.98    338.60  0.992 |    197.42    176.21  1.120 |     1.875     1.942  1.036
+  300 1.1e+08 |    859.51    866.23  0.992 |    564.11    521.90  1.081 |     0.702     0.720  1.026
+  300 2.6e+08 |   2031.49   2047.34  0.992 |   1195.27   1115.25  1.072 |     0.310     0.316  1.020
+HEADLINE over 35 common cells: 3.8219 -> 4.0318 curves/s, speedup 1.0549x (+5.49%)
+```
+
+Headline 3.8219 -> 4.0318 curves/s (+5.5 %); stage 2 1.07-1.30x (most at
+small sizes and 3e6-43e6, where the polynomial work is the larger part);
+stage-1 columns are unchanged code (0.98-0.99: this session's clocks).
+At -dickson 3 (not in the bench) the stage-2 gains are about 1.5x those
+at the default S (table above).
+
+Remaining ideas (estimates at -dickson 3):
+* k_to_z_mm at c300 (RN 5, 3 blocks; to_z is now the largest conversion,
+  ~14 % of stage 2 in the profile): a parallel digit pass (4 threads per
+  coefficient, carries by shuffles) and fewer registers for 4 blocks:
+  -3..-5 %.
+* 2^14 is one in-block transform of 64 KB per row (one block per SM,
+  178 GB/s vs 270 at 2^13): with the column pass folded into the load
+  (two blocks per row) it is no cheaper by the traffic model; a 2^14
+  fused kernel would need 16 entries per thread at 1024 threads.  ~1-2 %.
+* corr_kept at >= 2^14: fold k_mul_corr into the inverse's first pass
+  (as item 3 does for k_mul): ~1 %.
