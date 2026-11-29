@@ -105,9 +105,21 @@ void gpu_rns_conv (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
 
 /* The same with B's transforms from gpu_rns_prep only: pair j uses B
    transform j / SHARE (SHARE >= BATCH: one for all). */
-void gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0,
-                        size_t oc, const uint32_t *a, size_t sa, size_t na,
-                        const uint32_t *bprep, int share, int lg, int batch);
+/* An addend for the results of gpu_rns_conv_prep and gpu_rns_corr_kept:
+   item b's coefficient c plus Y's number (b >> SHIFT) SY + c (below 2N),
+   the sum reduced below 2N, as k_zn_lin's ZN_ADD would, inside the
+   conversion back to Z/N.  Those functions return whether they did it (not
+   for every NL: else the caller adds). */
+struct gpu_rns_add {
+  const uint32_t *y;
+  size_t sy;
+  int shift;
+};
+
+int gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0,
+                       size_t oc, const uint32_t *a, size_t sa, size_t na,
+                       const uint32_t *bprep, int share, int lg, int batch,
+                       const gpu_rns_add *add = NULL);
 
 /* For each of BATCH pairs: the 2D low coefficients of (x^D + A)(x^D + B),
    A and B of D coefficients (pair j at A + j SA, B + j SB), into C + j SC
@@ -126,9 +138,10 @@ void gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc,
    (item 2j) or the left (item 2j + 1) child, read from KEEPY or KEEPX of
    the gpu_rns_conv_monic that made node j: no transform of the children
    again. */
-void gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
-                        const uint32_t *bprep, const uint32_t *keepx,
-                        const uint32_t *keepy, size_t d, int nodes);
+int gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
+                       const uint32_t *bprep, const uint32_t *keepx,
+                       const uint32_t *keepy, size_t d, int nodes,
+                       const gpu_rns_add *add = NULL);
 
 /* Grow the scratch of the products to WORDS now (gpu_rns_scratch_words), so
    that the memory left free stays free. */

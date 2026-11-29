@@ -177,6 +177,7 @@ struct gpu_rns {
   uint32_t *d_A4, *d_B4, *d_N4;     /* the same, rows of NL4 = NL rounded
                                        up to a multiple of 4 (zeros) */
   uint32_t *d_N;                    /* [NL] */
+  uint32_t *d_N2;                   /* [NL]: 2N */
   unsigned long long ninv;          /* -1/N mod 2^64 */
   uint32_t *d_tmp;                  /* polymul scratch */
   size_t tmp_words;
@@ -810,13 +811,16 @@ k_to_z_t (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
    and columns up to NL + 2 (RN 5 at 32 limbs): 1.47 -> 1.00 ms at 997
    bits, 1.42 -> 1.14 ms at 664 bits (2^19 / 2^20 coefficients). */
 #define TZ_MINB(RN) ((RN) <= 5 ? 3 : 2)
+/* Y != NULL: to_z adds Y (numbers below 2N, item b's coefficient c at Y +
+   ((b >> SHIFT) SY + c) NL) and reduces below 2N (gpu_rns.h) */
 template<int RN>
 __global__ void __launch_bounds__ (256, TZ_MINB (RN))
 k_to_z_mm (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
            uint32_t C, uint32_t total, int nl, int P, const uint32_t *pr,
            const uint2 *minv, const unsigned long long *ip,
            const uint32_t *A4, const uint32_t *B4, const uint32_t *N4,
-           unsigned long long ninv, int sub1, int pre)
+           unsigned long long ninv, int sub1, int pre, gpu_rns_add ad,
+           const uint32_t *N2)
 {
   constexpr int TN = 8 * RN, RNP = CV_RNP (RN), SEG = TN / 4, CS = TN + 3;
   /* the products' tiles Ts, Ws, then the column sums lo + 2^32 (Cm +
@@ -826,7 +830,7 @@ k_to_z_mm (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
   constexpr int DW = 2 * CV_TM * CS + (CV_TM * CS + 1) / 2;
   constexpr int NW = (CV_TK * TN + 255) / 256;
   __shared__ __align__ (16) uint32_t sh[MW > DW ? MW : DW];
-  __shared__ size_t ooff[CV_TM];
+  __shared__ size_t ooff[CV_TM], yoff[CV_TM];
   __shared__ unsigned long long asum[4][CV_TM];
   uint32_t (*Ts)[CV_TM + 1] = (uint32_t (*)[CV_TM + 1]) sh;
   uint32_t (*Ws)[8][RNP] = (uint32_t (*)[8][RNP]) (sh + CV_TK * (CV_TM + 1));
@@ -848,6 +852,8 @@ k_to_z_mm (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
       cz = sub1 && c == 0;
       if (tk == 0)
         ooff[tm] = ((size_t) b * sc + c) * nl;
+      else if (tk == 1 && ad.y != NULL)
+        yoff[tm] = ((size_t) (b >> ad.shift) * ad.sy + c) * nl;
     }
   unsigned long long apart = 0;
   /* the column pass: coefficient c, segment sk */
@@ -917,6 +923,26 @@ k_to_z_mm (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
             Ch[tx + 32 * q][ty + 8 * r] = (uint16_t) (hi[q][r] >> 32);
           }
       __syncthreads ();
+      if (ad.y != NULL)
+        {
+          /* + Y 2^64: limb j of Y into column j + 2 (coalesced loads; Ch
+             stays below 2^16 for P < 2^17) */
+          for (int m = ty; m < nv; m += 8)
+            for (int n = tx; n < TN; n += 32)
+              {
+                const int w = w0 + n;
+                if (w >= 2 && w - 2 < nl)
+                  {
+                    const uint64_t y = ad.y[yoff[m] + w - 2];
+                    const uint64_t v = (Cl[m][n] | ((uint64_t) Cm[m][n] << 32))
+                                       + y;
+                    Cl[m][n] = (uint32_t) v;
+                    Cm[m][n] = (uint32_t) (v >> 32);
+                    Ch[m][n] += v < y;
+                  }
+              }
+          __syncthreads ();
+        }
       if (w0 == 0)
         {
           alpha = (uint32_t) ((asum[0][c] + asum[1][c] + asum[2][c]
@@ -1010,10 +1036,49 @@ k_to_z_mm (uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
                 v += t;
                 vh += v < t;
               }
+            if (ad.y != NULL && w - 2 < nl)
+              {
+                t = ad.y[yoff[c] + w - 2];
+                v += t;
+                vh += v < t;
+              }
             Cl[c][w - w0] = (uint32_t) v;
             co = (v >> 32) | (vh << 32);
           }
       bc = __shfl_sync (0xffffffffu, co, (tid & 31) | 3);
+      if (ad.y != NULL)
+        {
+          /* one column block (the host checks): the sum is below 4N, words
+             2 .. NL + 1 of Cl; minus 2N if not below it, the borrows of
+             the four segments of limbs resolved as the carries above */
+          __syncwarp ();
+          const int q = (nl + 3) / 4, j0 = min (nl, sk * q);
+          const int j1 = min (nl, j0 + q);
+          uint32_t bo = 0;
+          bool z = true;
+          for (int j = j0; j < j1; j++)
+            {
+              const uint64_t d = (uint64_t) Cl[c][j + 2] - N2[j] - bo;
+              bo = (uint32_t) (d >> 63);
+              z &= (uint32_t) d == 0;
+            }
+          uint32_t bin = 0;
+#pragma unroll
+          for (int r = 0; r < 3; r++)
+            {
+              const uint32_t up = __shfl_up_sync (0xffffffffu,
+                                                  bo | (bin & z), 1, 4);
+              if (sk > 0)
+                bin = up;
+            }
+          if (__shfl_sync (0xffffffffu, bo | (bin & z), (tid & 31) | 3) == 0)
+            for (int j = j0; j < j1; j++)
+              {
+                const uint64_t d = (uint64_t) Cl[c][j + 2] - N2[j] - bin;
+                Cl[c][j + 2] = (uint32_t) d;
+                bin = (uint32_t) (d >> 63);
+              }
+        }
       __syncthreads ();
       /* words w - 2 of the columns w0 <= w < w0 + TN (+ 2) */
       const int s0 = max (0, 2 - w0);
@@ -2098,6 +2163,16 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   R->d_B = upload (R, Bm);
   R->d_N = upload (R, Nl);
   {
+    std::vector<uint32_t> N2 (nl);
+    uint32_t cy = 0;
+    for (int w = 0; w < nl; w++)
+      {
+        N2[w] = (Nl[w] << 1) | cy;
+        cy = Nl[w] >> 31;
+      }
+    R->d_N2 = upload (R, N2);
+  }
+  {
     const int nl4 = (nl + 3) & ~3;
     std::vector<uint32_t> A4 ((size_t) R->P * nl4, 0), B4 (nl4, 0), N4 (nl4, 0);
     for (int i = 0; i < R->P; i++)
@@ -2274,33 +2349,54 @@ tz_rn (int n4)
 }
 
 /* to_z by k_to_z_mm */
-static void
+/* to_z can add (gpu_rns_add): the reduction below 2N needs the whole
+   number in one column block of k_to_z_mm */
+static bool
+tz_add_ok (const gpu_rns *R)
+{
+  const int nl4 = (R->nl + 3) & ~3;
+  return R->nl >= 2 && nl4 <= 8 * tz_rn (nl4) && R->P < (1 << 17)
+         && getenv ("GMPECM_RNS_OLDTOZ") == NULL
+         && getenv ("GMPECM_RNS_NOADD") == NULL;
+}
+
+static bool
 to_z_mm (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res,
-         size_t rowlen, size_t C, int B, int sub1, int pre)
+         size_t rowlen, size_t C, int B, int sub1, int pre,
+         const gpu_rns_add *add)
 {
   const size_t total = C * (size_t) B;
   assert (total < ((size_t) 1 << 32) && R->P < (1 << 18));
+  const int nl4 = (R->nl + 3) & ~3, rn = tz_rn (nl4);
+  gpu_rns_add ad = gpu_rns_add ();
+  if (add != NULL)
+    {
+      if (!tz_add_ok (R))
+        return false;
+      ad = *add;
+    }
   if (total == 0)
-    return;
-  const int rn = tz_rn ((R->nl + 3) & ~3);
+    return true;
   const unsigned blocks = (unsigned) ((total + CV_TM - 1) / CV_TM);
 #define TO_Z_MM(RN) \
   case RN:                                                                   \
     k_to_z_mm<RN><<<blocks, 256>>> (a, sc, res, rowlen, (uint32_t) C,        \
                                     (uint32_t) total, R->nl, R->P, R->d_p,   \
                                     R->d_minv, R->d_ip, R->d_A4, R->d_B4,    \
-                                    R->d_N4, R->ninv, sub1, pre);            \
+                                    R->d_N4, R->ninv, sub1, pre, ad,         \
+                                    R->d_N2);                                \
     break
   switch (rn)
     {
     TO_Z_MM (3); TO_Z_MM (4); TO_Z_MM (5); TO_Z_MM (6); TO_Z_MM (7);
     }
 #undef TO_Z_MM
+  return true;
 }
 
-static void
+static bool
 to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
-      size_t C, int B, int sub1, int pre)
+      size_t C, int B, int sub1, int pre, const gpu_rns_add *add = NULL)
 {
   const size_t smem = (size_t) R->nl * 8 + (size_t) R->nl * 4
                       + (size_t) (R->nl + 3) * 4 + (size_t) R->P * 4;
@@ -2316,11 +2412,19 @@ to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
       rns_prof.lg = 0;
       while (((size_t) 1 << rns_prof.lg) < rowlen)
         rns_prof.lg++;
+      if (add != NULL && !tz_add_ok (R))
+        add = NULL;               /* not possible: without it */
       rp_begin ();
-      to_z_mm (R, a, sc, res, rowlen, C, B, sub1, pre);
+      const bool done = to_z_mm (R, a, sc, res, rowlen, C, B, sub1, pre,
+                                 add);
       CUDA_CHECK (cudaGetLastError ());
       rp_end (RP_TO_Z);
-      return;
+      return done && add != NULL;
+    }
+  if (add != NULL)
+    {
+      to_z (R, a, sc, res, rowlen, C, B, sub1, pre);
+      return false;
     }
   /* thread per coefficient, if P residues of 32 of them fit in shared
      memory */
@@ -2348,7 +2452,7 @@ to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
           R->d_A4, R->d_B4, R->d_N4, R->ninv, sub1, pre);
       CUDA_CHECK (cudaGetLastError ());
       rp_end (RP_TO_Z);
-      return;
+      return false;
     }
   dim3 grid ((unsigned) C, gy (B));
   rp_begin ();
@@ -2357,6 +2461,7 @@ to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
                                R->ninv, sub1, pre);
   CUDA_CHECK (cudaGetLastError ());
   rp_end (RP_TO_Z);
+  return false;
 }
 
 void
@@ -2367,11 +2472,12 @@ gpu_rns_to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res,
 }
 
 /* to_z of the result of an inverse transform scaled by d_sct (the t_i) */
-static void
+static bool
 to_z_t (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res,
-        size_t rowlen, size_t C, int B, int sub1 = 0)
+        size_t rowlen, size_t C, int B, int sub1 = 0,
+        const gpu_rns_add *add = NULL)
 {
-  to_z (R, a, sc, res, rowlen, C, B, sub1, 1);
+  return to_z (R, a, sc, res, rowlen, C, B, sub1, 1, add);
 }
 
 static void
@@ -2804,10 +2910,11 @@ gpu_rns_prep (gpu_rns *R, uint32_t *out, const uint32_t *b, size_t sb,
   from_z_fwd (R, out, b, sb, nb, batch, lg, ~(size_t) 0);
 }
 
-void
+int
 gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
                    const uint32_t *a, size_t sa, size_t na,
-                   const uint32_t *bprep, int share, int lg, int batch)
+                   const uint32_t *bprep, int share, int lg, int batch,
+                   const gpu_rns_add *add)
 {
   assert (lg <= R->K && share >= 1);
   const size_t len = (size_t) 1 << lg;
@@ -2825,8 +2932,7 @@ gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       g.y = bprep;
       g.share = share;
       conv_fused (R, CF_PRE, lg, rows, g);
-      to_z_t (R, c, sc, X + o0, len, oc, batch);
-      return;
+      return to_z_t (R, c, sc, X + o0, len, oc, batch, 0, add);
     }
   if (seg_ok (R, lg))
     {
@@ -2837,12 +2943,11 @@ gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
       g.y = bprep;
       g.share = share;
       seg_conv (R, CF_PRE, lg, rows, g);
-      to_z_t (R, c, sc, X + o0, len, oc, batch);
-      return;
+      return to_z_t (R, c, sc, X + o0, len, oc, batch, 0, add);
     }
   from_z_fwd (R, X, a, sa, na, batch, lg, ~(size_t) 0);
   mul_inv (R, X, NULL, bprep, share, rows, lg);
-  to_z_t (R, c, sc, X + o0, len, oc, batch);
+  return to_z_t (R, c, sc, X + o0, len, oc, batch, 0, add);
 }
 
 void
@@ -3104,10 +3209,11 @@ k_mul_corr (uint32_t *r, const uint32_t *bp, const uint32_t *kx,
     }
 }
 
-void
+int
 gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
                    const uint32_t *bprep, const uint32_t *keepx,
-                   const uint32_t *keepy, size_t d, int nodes)
+                   const uint32_t *keepy, size_t d, int nodes,
+                   const gpu_rns_add *add)
 {
   int lg = 0;
   while (((size_t) 1 << lg) < 2 * d)
@@ -3126,8 +3232,7 @@ gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
       g.kx = (uint32_t *) bprep;
       g.map = map;
       conv_fused (R, CF_CORR, lg, rows, g);
-      to_z_t (R, c, sc, X, len, oc, 2 * nodes);
-      return;
+      return to_z_t (R, c, sc, X, len, oc, 2 * nodes, 0, add);
     }
   if (seg_ok (R, lg))
     {
@@ -3138,8 +3243,7 @@ gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
       g.kx = (uint32_t *) bprep;
       g.map = map;
       seg_conv (R, CF_CORR, lg, rows, g);
-      to_z_t (R, c, sc, X, len, oc, 2 * nodes);
-      return;
+      return to_z_t (R, c, sc, X, len, oc, 2 * nodes, 0, add);
     }
   rns_prof.lg = lg;
   rp_begin ();
@@ -3149,7 +3253,7 @@ gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
   CUDA_CHECK (cudaGetLastError ());
   rp_end (RP_MUL);
   ntt_ex (R, X, len, rows, lg, 1, 1, NULL, false, R->d_sct);
-  to_z_t (R, c, sc, X, len, oc, 2 * nodes);
+  return to_z_t (R, c, sc, X, len, oc, 2 * nodes, 0, add);
 }
 
 void

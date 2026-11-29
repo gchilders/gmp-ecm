@@ -803,19 +803,27 @@ gpu_poly_tpeval (gpu_polyalg *A, uint32_t *vals, const uint32_t *H,
          left halves MP (right child, b), right halves MP (left child, b),
          with b's transforms shared by the two */
       gpu_rns_prep (A->R, A->Tprep, T, k, k, lgk, (int) nodes);
+      /* both halves of node j plus T's high half of node j: inside the
+         conversion if it can */
+      gpu_rns_add ad = { T + half * nl, k, 1 };
+      int added;
       if (A->kx[t] != NULL)
         /* the children's transforms kept from the tree build */
-        gpu_rns_corr_kept (A->R, T2, half, half, A->Tprep, A->kx[t],
-                           A->ky[t], half, (int) nodes);
+        added = gpu_rns_corr_kept (A->R, T2, half, half, A->Tprep, A->kx[t],
+                                   A->ky[t], half, (int) nodes, &ad);
       else
         {
           zn_rev (A, revT, half, tree[t], half, half, nb / half, 1);
-          gpu_rns_conv_prep (A->R, T2, half, half - 1, half, revT, half,
-                             half, A->Tprep, 2, lgk, (int) (2 * nodes));
+          added = gpu_rns_conv_prep (A->R, T2, half, half - 1, half, revT,
+                                     half, half, A->Tprep, 2, lgk,
+                                     (int) (2 * nodes), &ad);
         }
-      zn_lin (A, T2, k, T2, k, T + half * nl, k, half, nodes, ZN_ADD);
-      zn_lin (A, T2 + half * nl, k, T2 + half * nl, k, T + half * nl, k, half,
-              nodes, ZN_ADD);
+      if (!added)
+        {
+          zn_lin (A, T2, k, T2, k, T + half * nl, k, half, nodes, ZN_ADD);
+          zn_lin (A, T2 + half * nl, k, T2 + half * nl, k, T + half * nl, k,
+                  half, nodes, ZN_ADD);
+        }
       std::swap (T, T2);
     }
   zn_copy (A, vals, T, nb);

@@ -1665,3 +1665,55 @@ conversion's products are at the multiply roofline (0.55-0.64 ms of the
 Correctness: rns_test 16 / 18 and polyalg_test ALL OK; check_suite:
 residues and planted ok, test.gpuecm only its 24571-bit case (dev ksets,
 known); check_products PASS (17 cells) and PASS with EXTRA="-dickson 3".
+
+#### S4-2. k_mul_corr folded into the inverse's first pass (>= 2^14): not done
+
+k_mul_corr (corr_kept's product for lengths above k_conv_fused's 2^13) is
+14.1 / 19.4 / 14.4 / 19.6 ms of the stage-2 kernels at c200 11e6 / c200
+110e6 / c300 11e6 / c300 110e6 (-dickson 3): 0.6-0.9 %.  Folding it into
+the inverse's first pass saves its write and one read of the rows (2 of
+its 3 accesses; the gather from the kept child transforms through negmap
+and the read of B's transforms stay), so at most ~0.4-0.6 %: below the 1 %
+bar, not implemented.  (What it would take: ntt_fuse gets the kept
+transforms and negmap, ntt_in a third input mode; k_ntt_rad and
+k_ntt_small would carry it.)
+
+#### S4-3. The transposed evaluation's additions inside to_z
+
+What: each RNS level of gpu_poly_tpeval added T's high half of a node to
+both halves of its result in two zn_lin passes after the conversion.
+k_to_z_mm now takes an addend (gpu_rns_add: Y, stride SY, item shift;
+gpu_rns_corr_kept and gpu_rns_conv_prep pass it on and return whether they
+did it): limb j of Y goes into column j + 2 of the sums before the column
+pass (64-bit add into Cl / Cm, carry into Ch; coalesced loads by the
+store-phase mapping; the two tail columns by the tail lane), so the result
+is x + Y < 4N; then minus 2N if not below it, by the same four segments
+(borrow-out for borrow-in 1: own borrow or all-zero difference; three
+rounds of shuffles).  Bit-identical to zn_lin's ZN_ADD (the representative
+in [0, 2N)).  Only when the whole number is one column block (NL4 <= 8 RN:
+up to 56 limbs, ~1780 bits) and P < 2^17; otherwise the caller's zn_lin as
+before (GMPECM_RNS_NOADD forces that).  G - F (mulmod) and the reduction's
+SUB/ADD stay zn_lin: G - F would need F's limbs in from_z's tiles (or
+2 NL columns, beyond k_from_z_p's 32 at c300), and the reduction's sign
+(low + high - QF) cannot come out of the CRT without a second
+representation.
+
+nsys, c300 11e6 d3 (54 curves), S4-1 -> S4-3: k_zn_lin_t 79.3 -> 37.6 ms
+(82 -> 46 calls), k_to_z_mm 226.4 -> 231.2 ms; stage-2 kernels (without
+the stage-1 planner) 2278 -> 2240 ms (-1.6 %).
+
+Stage 2, ms per curve (marginal / at 2C), S4-1 -> S4-3:
+
+| cell | -dickson 3 | default S |
+|---|---|---|
+| c200 11e6 | 22.39 / 22.52 -> 21.80 / 21.95 | 31.29 / 31.49 -> 30.74 / 30.92 |
+| c200 110e6 | 124.56 / 125.47 -> 121.67 / 122.50 | 281.06 / 281.67 -> 276.44 / 277.22 |
+| c300 11e6 | 37.50 / 37.81 -> 36.41 / 36.69 | 56.44 / 56.65 -> 54.96 / 55.38 |
+| c300 110e6 | 208.58 / 210.12 -> 203.58 / 204.58 | 512.00 / 515.88 -> 509.17 / 509.71 |
+
+-2.4..-3.0 % at -dickson 3 (at 2C; the kernel sum says -1.6 %, the rest
+is run-to-run drift between the two sessions), -1.2..-2.2 % at default S.
+
+Correctness: rns_test 16 / 18, polyalg_test ALL OK; check_suite residues
+and planted ok (test.gpuecm: only the dev-kset 24571-bit case);
+check_products PASS (17 cells) and PASS with -dickson 3 (17 cells).
