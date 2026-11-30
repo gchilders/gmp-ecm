@@ -44,6 +44,8 @@ libecm_la_SOURCES = ecm.c ecm2.c pm1.c pp1.c getprime_r.c listz.c lucas.c \
 		   ntt_gfp.c ecm_ntt.c pm1fs2.c sets_long.c \
 		   auxarith.c batch.c parametrizations.c cudawrapper.c \
 		   aprtcle/mpz_aprcl.c addlaws.c torsions.c
+# -param 4 (twisted Edwards curves): construction, GMP reference stage 1
+libecm_la_SOURCES += edwards.c
 # Link the asm redc code (if we use it) into libecm.la
 libecm_la_CPPFLAGS = $(MULREDCINCPATH)
 libecm_la_CFLAGS = $(OPENMP_CFLAGS) -g -lpthread
