@@ -268,19 +268,21 @@ GM_DEV void edw_canon (const G &g, uint32_t (&r)[L], const uint32_t (&a)[L],
 
 /* Table build, per thread.  pts: x, y, k (3 numbers, Montgomery form,
    < N; k = 2d for a = -1, d for a = 1).  P_j = (2j+1) P for j < nent, by
-   P_(j+1) = P_j + 2P (2P in scr, 4 numbers, precomputed form).
+   P_(j+1) = P_j + 2P (2P in scr numbers 0..3, precomputed form).
    EXT: tab gets the precomputed extended entries (4 numbers each).
    RAW: tab gets X, Y, Z of every P_j (3 numbers), for a host normalisation.
    Otherwise (production): tab gets (X_j Q_(j-1), Y_j Q_(j-1), Z_j) with
    Q_j = Z_0 ... Z_j (Q_(-1) = 1), and prod gets Q_(nent-1), so that one
    inverse 1/Q_(nent-1) gives every x_j, y_j in edw_norm_kernel.  state
-   gets X, Y, Z of P_top.  one = R mod N (n limbs, global). */
+   gets X, Y, Z of P_top.  one = R mod N (n limbs, global).  A launch does
+   the entries [j0, j1) (paced launches); between launches X, Y, Z, T, Q
+   wait in scr numbers 4..8. */
 template<int L, bool SOLO, int A, bool EXT, bool RAW>
 __global__ void __launch_bounds__ (GPU_TPB)
 edw_build_kernel (const uint32_t * __restrict__ pts, uint32_t *tab,
                   uint32_t *scr, uint32_t *state, uint32_t *prod,
-                  uint32_t nent, uint32_t top, uint32_t nthr,
-                  const uint32_t * __restrict__ Ng,
+                  uint32_t j0, uint32_t j1, uint32_t nent, uint32_t top,
+                  uint32_t nthr, const uint32_t * __restrict__ Ng,
                   const uint32_t * __restrict__ one, uint32_t np0,
                   uint32_t tpi, const gpu_edw_const kc)
 {
@@ -290,30 +292,40 @@ edw_build_kernel (const uint32_t * __restrict__ pts, uint32_t *tab,
   const size_t cs = (size_t) L * nthr;
   uint32_t N[L], N2[L], N4[L], X[L], Y[L], Z[L], T[L], kd[L], Q[L];
   edw_consts<L, SOLO> (g, N, N2, N4, kc, Ng);
-  edw_ld<L> (X, pts + i, nthr);
-  edw_ld<L> (Y, pts + cs + i, nthr);
   edw_ld<L> (kd, pts + 2 * cs + i, nthr);
-#pragma unroll
-  for (int k = 0; k < L; k++)
+  uint32_t *sv = scr + 4 * cs + i;
+  if (j0 == 0)
     {
-      Z[k] = one[g.lane * L + k];
-      Q[k] = Z[k];
-    }
-  gm_mul<L, SOLO> (g, T, X, Y, N, np0);
-  {
-    uint32_t X2[L], Y2[L], Z2[L], T2[L];
+      edw_ld<L> (X, pts + i, nthr);
+      edw_ld<L> (Y, pts + cs + i, nthr);
 #pragma unroll
-    for (int k = 0; k < L; k++)
-      {
-        X2[k] = X[k]; Y2[k] = Y[k]; Z2[k] = Z[k];
-      }
-    edw_dbl<L, SOLO, A> (g, X2, Y2, Z2, T2, true, N, N2, N4, np0);
-    edw_put_entry<L, SOLO, A> (g, scr + i, nthr, X2, Y2, Z2, T2, kd, N, N2,
-                               np0);
-  }
+      for (int k = 0; k < L; k++)
+        {
+          Z[k] = one[g.lane * L + k];
+          Q[k] = Z[k];
+        }
+      gm_mul<L, SOLO> (g, T, X, Y, N, np0);
+      uint32_t X2[L], Y2[L], Z2[L], T2[L];
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        {
+          X2[k] = X[k]; Y2[k] = Y[k]; Z2[k] = Z[k];
+        }
+      edw_dbl<L, SOLO, A> (g, X2, Y2, Z2, T2, true, N, N2, N4, np0);
+      edw_put_entry<L, SOLO, A> (g, scr + i, nthr, X2, Y2, Z2, T2, kd, N, N2,
+                                 np0);
+    }
+  else
+    {
+      edw_ld<L, true> (X, sv, nthr);
+      edw_ld<L, true> (Y, sv + cs, nthr);
+      edw_ld<L, true> (Z, sv + 2 * cs, nthr);
+      edw_ld<L, true> (T, sv + 3 * cs, nthr);
+      edw_ld<L, true> (Q, sv + 4 * cs, nthr);
+    }
   const uint32_t ne = EXT ? 4 : 3;
 #pragma unroll 1
-  for (uint32_t j = 0; j < nent; j++)
+  for (uint32_t j = j0; j < j1; j++)
     {
       uint32_t *e = tab + (size_t) j * ne * cs + i;
       if (EXT)
@@ -341,10 +353,18 @@ edw_build_kernel (const uint32_t * __restrict__ pts, uint32_t *tab,
           edw_st<L> (state + 2 * cs + i, nthr, Z);
         }
       if (j + 1 < nent)
-        edw_add<L, SOLO, A, false, true> (g, X, Y, Z, T, scr + i, nthr, false,
-                                          N, N2, np0);
+        edw_add<L, SOLO, A, false, true, true> (g, X, Y, Z, T, scr + i, nthr,
+                                                false, N, N2, np0);
     }
-  if (!EXT && !RAW)
+  if (j1 < nent)
+    {
+      edw_st<L> (sv, nthr, X);
+      edw_st<L> (sv + cs, nthr, Y);
+      edw_st<L> (sv + 2 * cs, nthr, Z);
+      edw_st<L> (sv + 3 * cs, nthr, T);
+      edw_st<L> (sv + 4 * cs, nthr, Q);
+    }
+  else if (!EXT && !RAW)
     edw_st<L> (prod + i, nthr, Q);
 }
 
@@ -413,11 +433,12 @@ edw_tree_kernel (int down, uint32_t *in, uint32_t cnt_in, uint32_t *out,
 /* Normalisation of a table made by edw_build_kernel (production form):
    inv = 1 / Q_(nent-1) per thread (from the tree).  Entry j becomes, for
    a = -1, (y - x, y + x, k x y) with x = X_j / Z_j, y = Y_j / Z_j, every
-   number reduced below N; a = 1: (x, y, k x y). */
+   number reduced below N; a = 1: (x, y, k x y).  A launch does the
+   entries j1 - 1 down to j0 and leaves 1 / Q_(j0-1) in inv. */
 template<int L, bool SOLO, int A>
 __global__ void __launch_bounds__ (GPU_TPB)
-edw_norm_kernel (uint32_t *tab, const uint32_t * __restrict__ inv,
-                 const uint32_t * __restrict__ pts, uint32_t nent,
+edw_norm_kernel (uint32_t *tab, uint32_t *inv,
+                 const uint32_t * __restrict__ pts, uint32_t j0, uint32_t j1,
                  uint32_t nthr, const uint32_t * __restrict__ Ng,
                  uint32_t np0, uint32_t tpi, const gpu_edw_const kc)
 {
@@ -427,10 +448,10 @@ edw_norm_kernel (uint32_t *tab, const uint32_t * __restrict__ inv,
   const size_t cs = (size_t) L * nthr;
   uint32_t N[L], N2[L], N4[L], iv[L], kd[L];
   edw_consts<L, SOLO> (g, N, N2, N4, kc, Ng);
-  edw_ld<L> (iv, inv + i, nthr);
+  edw_ld<L, true> (iv, inv + i, nthr);
   edw_ld<L> (kd, pts + 2 * cs + i, nthr);
 #pragma unroll 1
-  for (uint32_t j = nent; j-- > 0;)
+  for (uint32_t j = j1; j-- > j0;)
     {
       uint32_t *e = tab + (size_t) j * 3 * cs + i;
       uint32_t x[L], y[L], t[L];
@@ -460,6 +481,7 @@ edw_norm_kernel (uint32_t *tab, const uint32_t * __restrict__ inv,
           edw_st<L> (e + cs, nthr, y);
         }
     }
+  edw_st<L> (inv + i, nthr, iv);
 }
 
 /* Register cap (min blocks per SM) of the stage-1 kernel; -DGPU_EDW_MINB=k
@@ -472,6 +494,240 @@ struct gpu_edw_minb {
   static constexpr int value = (SOLO && L == 11) ? 4 : 1;
 #endif
 };
+
+/* The stage-1 loop of the production kernel (a = -1, affine table) is
+   laid out to keep its code small.  At L >= 27 the straight-line doubling
+   + addition of the prototype is ~380 KB of SASS: more than the SM keeps
+   of a loop whose two paths alternate, and the warps stalled on
+   instruction fetch (ncu "no instruction" stalls, PERF_LOG F-K).  Layout
+   (layout 2, gpu_edw_layout below):
+     doubling   front: 4S (GPU_EDW_ROLLSQR: one squaring in a 4-pass loop,
+                the operands rotating) -> E, F, G, H
+     addition   front: T = E' H' of the doubling before it (E', H' saved in
+                the state buffer, which is free while the kernel runs), A, B,
+                C: one product in a 4-pass loop -> E, F, G, H
+     both       the same 3M output stage X3 = E F, Y3 = G H, Z3 = F G
+   so every product of the loop exists once or twice in the code, and no
+   product runs only before an addition (the prototype's T3 = E H).
+   Layout 1: the shared output stage computes T3 = E H too and the
+   addition front has 3 passes; 0: the prototype's straight-line loop. */
+/* layout per L: rolled (2) from GPU_EDW_ROLL_MIN_L limbs, where the
+   straight-line loop no longer fits the instruction cache; below, the
+   straight-line loop (0) is faster (the rolled loops cost MOVs and the
+   overlap between products: L 17 0.873 against 0.833 of -param 2, L 22
+   0.831 against 0.815).  -DGPU_EDW_SPLIT=k forces layout k for every L
+   (benchmarks). */
+#ifndef GPU_EDW_ROLL_MIN_L
+#define GPU_EDW_ROLL_MIN_L 23
+#endif
+template<int L>
+struct gpu_edw_layout {
+#ifdef GPU_EDW_SPLIT
+  static constexpr int value = GPU_EDW_SPLIT;
+#else
+  static constexpr int value = L >= GPU_EDW_ROLL_MIN_L ? 2 : 0;
+#endif
+};
+#ifndef GPU_EDW_ROLLSQR
+#define GPU_EDW_ROLLSQR 1
+#endif
+
+/* stores / loads the compiler cannot forward to each other (a forwarded
+   value would stay in registers, which is what the store is for) */
+template<int L>
+GM_DEV void edw_st_cg (uint32_t *p, uint32_t stride, const uint32_t (&r)[L])
+{
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    asm volatile ("st.global.cg.u32 [%0], %1;" :: "l" (p + (size_t) k * stride),
+                  "r" (r[k]));
+}
+template<int L>
+GM_DEV void edw_ld_cg (uint32_t (&r)[L], const uint32_t *p, uint32_t stride)
+{
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    asm volatile ("ld.global.cg.u32 %0, [%1];" : "=r" (r[k])
+                  : "l" (p + (size_t) k * stride));
+}
+
+/* doubling front: E, F' = -F, G, H' = -H of dbl-2008-hwcd (a = -1) */
+template<int L, bool SOLO, class G>
+GM_DEV void edw_dbl_front (const G &g, const uint32_t (&X)[L],
+                           const uint32_t (&Y)[L], const uint32_t (&Z)[L],
+                           uint32_t (&E)[L], uint32_t (&F)[L],
+                           uint32_t (&Gg)[L], uint32_t (&H)[L],
+                           const uint32_t (&N)[L], const uint32_t (&N2)[L],
+                           uint32_t np0)
+{
+  uint32_t a[L];
+  if (GPU_EDW_ROLLSQR)
+    {
+      /* H, Gg, E, F = X, Y, X + Y, Z, squared in place by one squaring in a
+         4-pass loop, the slots rotating: then A, B, (X+Y)^2, Z^2 */
+      gm_add<L, SOLO> (g, E, X, Y);
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        {
+          H[k] = X[k];
+          Gg[k] = Y[k];
+          F[k] = Z[k];
+        }
+#pragma unroll 1
+      for (int q = 0; q < 4; q++)
+        {
+          gm_sqr<L, SOLO> (g, a, H, N, np0);
+#pragma unroll
+          for (int k = 0; k < L; k++)
+            {
+              H[k] = Gg[k];
+              Gg[k] = E[k];
+              E[k] = F[k];
+              F[k] = a[k];
+            }
+        }
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        a[k] = H[k];                           /* A */
+    }
+  else
+    {
+      gm_add<L, SOLO> (g, E, X, Y);
+      gm_sqr<L, SOLO> (g, a, X, N, np0);       /* A = X^2 */
+      gm_sqr<L, SOLO> (g, Gg, Y, N, np0);      /* B = Y^2 */
+      gm_sqr<L, SOLO> (g, E, E, N, np0);       /* (X+Y)^2 */
+      gm_sqr<L, SOLO> (g, F, Z, N, np0);       /* Z^2 */
+    }
+  gm_sub<L, SOLO> (g, E, E, a, N2);
+  gm_sub<L, SOLO> (g, E, E, Gg, N2);           /* E = 2XY */
+  gm_dbl<L, SOLO> (g, F, F);                   /* C = 2Z^2 */
+  gm_add<L, SOLO> (g, H, a, Gg);               /* H' = A + B */
+  gm_sub<L, SOLO> (g, Gg, Gg, a, N2);          /* G = B - A */
+  gm_sub<L, SOLO> (g, F, F, Gg, N2);           /* F' = C - G */
+}
+
+/* addition front, a = -1, affine entry e = (y-x, y+x, 2dxy) (sign: swap
+   e0 / e1 and F / G).  SPLIT 2: T = E' H' (E', H' of the doubling before,
+   at sv and sv + cs), A = (Y-X) e0, B = (Y+X) e1, C = T e2: one product
+   in a 4-pass loop, the operands rotating through three slots; SPLIT 1:
+   T given, 3 passes.  D = 2Z; then E = B - A, H = B + A, F = D - C,
+   G = D + C. */
+template<int L, bool SOLO, int S, class G>
+GM_DEV void edw_add_front (const G &g, const uint32_t (&X)[L],
+                           const uint32_t (&Y)[L], const uint32_t (&Z)[L],
+                           const uint32_t (&T)[L], const uint32_t *e,
+                           const uint32_t *sv, uint32_t stride, bool neg,
+                           uint32_t (&E)[L], uint32_t (&F)[L],
+                           uint32_t (&Gg)[L], uint32_t (&H)[L],
+                           const uint32_t (&N)[L], const uint32_t (&N2)[L],
+                           uint32_t np0)
+{
+  const size_t cs = (size_t) L * stride;
+  /* slots E, H, F */
+  const uint32_t q0 = S >= 2 ? 0 : 1;
+  if (S >= 2)
+    {
+      edw_ld_cg<L> (E, sv, stride);            /* E' */
+      gm_sub<L, SOLO> (g, H, Y, X, N2);
+      gm_add<L, SOLO> (g, F, Y, X);
+    }
+  else
+    {
+      gm_sub<L, SOLO> (g, E, Y, X, N2);
+      gm_add<L, SOLO> (g, H, Y, X);
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        F[k] = T[k];
+    }
+#pragma unroll 1
+  for (uint32_t q = q0; q < 4; q++)
+    {
+      uint32_t t[L];
+      if (q == 0)
+        edw_ld_cg<L> (t, sv + cs, stride);     /* H' */
+      else
+        {
+          const uint32_t c = q == 3 ? 2 : ((q - 1) ^ (neg ? 1 : 0));
+          edw_ld<L, true> (t, e + c * cs, stride);
+        }
+      gm_mul<L, SOLO> (g, t, E, t, N, np0);
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        {
+          E[k] = H[k];
+          H[k] = F[k];
+          F[k] = t[k];
+        }
+    }
+  /* E = A, H = B, F = C */
+  uint32_t t[L];
+  gm_dbl<L, SOLO> (g, Gg, Z);                  /* D = 2 Z1 */
+  gm_sub<L, SOLO> (g, t, H, E, N2);            /* B - A */
+  gm_add<L, SOLO> (g, H, H, E);                /* H = B + A */
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    E[k] = t[k];                               /* E = B - A */
+  if (!neg)
+    {
+      gm_sub<L, SOLO> (g, t, Gg, F, N2);       /* F = D - C */
+      gm_add<L, SOLO> (g, Gg, Gg, F);          /* G = D + C */
+    }
+  else
+    {
+      gm_add<L, SOLO> (g, t, Gg, F);
+      gm_sub<L, SOLO> (g, Gg, Gg, F, N2);
+    }
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    F[k] = t[k];
+}
+
+/* the shared output stage: X3 = E F, Y3 = G H, Z3 = F G (SPLIT 1: and
+   T3 = E H if WANTT).  GPU_EDW_ROLLOUT (SPLIT 2): one product in a 3-pass
+   loop, in place on four rotating slots (H, G, F, E): S0 <- S0 S1, then
+   (S0, S1, S2, S3) <- (S1, S2, S3, S0), which gives Y = H G, Z = G F,
+   X = F E.  E, F, G, H are destroyed. */
+#ifndef GPU_EDW_ROLLOUT
+#define GPU_EDW_ROLLOUT 1
+#endif
+template<int L, bool SOLO, int S, class G>
+GM_DEV void edw_out (const G &g, uint32_t (&E)[L], uint32_t (&F)[L],
+                     uint32_t (&Gg)[L], uint32_t (&H)[L], uint32_t (&X)[L],
+                     uint32_t (&Y)[L], uint32_t (&Z)[L], uint32_t (&T)[L],
+                     bool wantT, const uint32_t (&N)[L], uint32_t np0)
+{
+  if (S >= 2 && GPU_EDW_ROLLOUT)
+    {
+#pragma unroll 1
+      for (int q = 0; q < 3; q++)
+        {
+          gm_mul<L, SOLO> (g, H, H, Gg, N, np0);
+#pragma unroll
+          for (int k = 0; k < L; k++)
+            {
+              uint32_t t = H[k];
+              H[k] = Gg[k];
+              Gg[k] = F[k];
+              F[k] = E[k];
+              E[k] = t;
+            }
+        }
+      /* (H, G, F, E) = (E, Y, Z, X) */
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        {
+          X[k] = E[k];
+          Y[k] = Gg[k];
+          Z[k] = F[k];
+        }
+      return;
+    }
+  if (S == 1 && wantT)
+    gm_mul<L, SOLO> (g, T, E, H, N, np0);
+  gm_mul<L, SOLO> (g, Y, Gg, H, N, np0);
+  gm_mul<L, SOLO> (g, X, E, F, N, np0);
+  gm_mul<L, SOLO> (g, Z, F, Gg, N, np0);
+}
 
 /* Stage 1: ops [0, nops) of the shared op stream (gpu_edw.h); state X, Y,
    Z per thread, tab as made by edw_build_kernel + edw_norm_kernel (AFF,
@@ -505,15 +761,44 @@ edw_stage1_kernel (const uint32_t * __restrict__ ops, uint32_t nops,
       const uint32_t c = ops[o];
       const uint32_t nd = c >> 16;
       const bool add = !(c & GPU_EDW_OP_NOADD);
+      const bool neg = (c & GPU_EDW_OP_NEG) != 0;
       const uint32_t *e = tab + (size_t) (c & GPU_EDW_OP_IDX) * ne * cs + i;
+      constexpr int S = gpu_edw_layout<L>::value;
+      if constexpr (S != 0 && A == -1 && AFF)
+        {
+          const uint32_t nst = nd + (add ? 1 : 0);
 #pragma unroll 1
-      for (uint32_t j = 0; j < nd; j++)
-        edw_dbl<L, SOLO, A> (g, X, Y, Z, T, add && j + 1 == nd, N, N2, N4,
-                             np0);
-      if (add)
-        edw_add<L, SOLO, A, AFF, false> (g, X, Y, Z, T, e, nthr,
-                                         (c & GPU_EDW_OP_NEG) != 0, N, N2,
-                                         np0);
+          for (uint32_t j = 0; j < nst; j++)
+            {
+              uint32_t E[L], F[L], Gg[L], H[L];
+              if (j < nd)
+                {
+                  edw_dbl_front<L, SOLO> (g, X, Y, Z, E, F, Gg, H, N, N2,
+                                          np0);
+                  /* the addition next takes T = E H from here */
+                  if (S >= 2 && add && j + 1 == nd)
+                    {
+                      edw_st_cg<L> (state + i, nthr, E);
+                      edw_st_cg<L> (state + cs + i, nthr, H);
+                    }
+                }
+              else
+                edw_add_front<L, SOLO, S> (g, X, Y, Z, T, e, state + i, nthr,
+                                        neg, E, F, Gg, H, N, N2, np0);
+              edw_out<L, SOLO, S> (g, E, F, Gg, H, X, Y, Z, T,
+                                add && j + 1 == nd, N, np0);
+            }
+        }
+      else
+        {
+#pragma unroll 1
+          for (uint32_t j = 0; j < nd; j++)
+            edw_dbl<L, SOLO, A> (g, X, Y, Z, T, add && j + 1 == nd, N, N2, N4,
+                                 np0);
+          if (add)
+            edw_add<L, SOLO, A, AFF, false> (g, X, Y, Z, T, e, nthr, neg, N,
+                                             N2, np0);
+        }
     }
 #pragma unroll
   for (int k = 0; k < L; k++)

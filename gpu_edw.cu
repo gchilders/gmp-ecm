@@ -350,12 +350,44 @@ gpu_edw_default_curves (size_t bits)
   return p == NULL ? 0 : p->curves;
 }
 
-/* device words per curve, besides the table: pts 3, state 3, scr 4, tree
+/* device words per curve, besides the table: pts 3, state 3, scr 9, tree
    2 numbers (level 0 and the levels above, <= 2 cnt) */
 static size_t
 edw_words_per_curve (uint32_t n, int w)
 {
-  return ((size_t) 3 * ((size_t) 1 << (w - 2)) + 12) * n;
+  return ((size_t) 3 * ((size_t) 1 << (w - 2)) + 17) * n;
+}
+
+/* run KERNEL (j0, j1) over [0, nent) in paced launches (~100 ms each, the
+   first of 8 entries); DOWN: from the top down */
+template<class F>
+static void
+edw_paced (uint32_t nent, bool down, F kernel, float *max_ms)
+{
+  cudaEvent_t a, b;
+  CUDA_CHECK (cudaEventCreate (&a));
+  CUDA_CHECK (cudaEventCreate (&b));
+  uint64_t want = 8;
+  uint32_t done = 0;
+  while (done < nent)
+    {
+      uint32_t c = (uint32_t) std::min<uint64_t> (want, nent - done);
+      CUDA_CHECK (cudaEventRecord (a));
+      if (down)
+        kernel (nent - done - c, nent - done);
+      else
+        kernel (done, done + c);
+      CUDA_CHECK (cudaGetLastError ());
+      CUDA_CHECK (cudaEventRecord (b));
+      CUDA_CHECK (cudaEventSynchronize (b));
+      float ms;
+      CUDA_CHECK (cudaEventElapsedTime (&ms, a, b));
+      *max_ms = std::max (*max_ms, ms);
+      done += c;
+      want = gpu_pace (want, c, ms, done == nent);
+    }
+  CUDA_CHECK (cudaEventDestroy (a));
+  CUDA_CHECK (cudaEventDestroy (b));
 }
 
 extern "C"
@@ -426,7 +458,9 @@ edw_ops_ok (const uint32_t *ops, size_t nops, int w)
     return false;
   const uint32_t nent = 1u << (w - 2);
   for (size_t o = 0; o < nops; o++)
-    if (!(ops[o] & GPU_EDW_OP_NOADD) && (ops[o] & GPU_EDW_OP_IDX) >= nent)
+    if (!(ops[o] & GPU_EDW_OP_NOADD)
+        && ((ops[o] & GPU_EDW_OP_IDX) >= nent
+            || (o > 0 && (ops[o] >> GPU_EDW_OP_SHIFT) == 0)))
       return false;
   return true;
 }
@@ -506,7 +540,7 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
   uint32_t *gpts, *gtab, *gscr, *gstate, *gN, *gops;
   CUDA_CHECK (cudaMalloc ((void **) &gpts, 3 * cs * 4));
   CUDA_CHECK (cudaMalloc ((void **) &gtab, (size_t) nent * 3 * cs * 4));
-  CUDA_CHECK (cudaMalloc ((void **) &gscr, 4 * cs * 4));
+  CUDA_CHECK (cudaMalloc ((void **) &gscr, 9 * cs * 4));
   CUDA_CHECK (cudaMalloc ((void **) &gstate, 3 * cs * 4));
   CUDA_CHECK (cudaMalloc ((void **) &gN, 2 * n * 4));
   CUDA_CHECK (cudaMemcpy (gN, hN.data (), 2 * n * 4, cudaMemcpyHostToDevice));
@@ -573,10 +607,12 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
       CUDA_CHECK (cudaEventRecord (e_start));
 
       /* 1. build */
-      p.k->build<<<blocks, GPU_TPB>>> (gpts, gtab, gscr, gstate, lev[0], nent,
-                                       ops[0] & GPU_EDW_OP_IDX, nthr, gN,
-                                       gN + n, np0, tpi, kc);
-      CUDA_CHECK (cudaGetLastError ());
+      const uint32_t top = ops[0] & GPU_EDW_OP_IDX;
+      edw_paced (nent, false, [&] (uint32_t j0, uint32_t j1) {
+          p.k->build<<<blocks, GPU_TPB>>> (gpts, gtab, gscr, gstate, lev[0],
+                                           j0, j1, nent, top, nthr, gN,
+                                           gN + n, np0, tpi, kc); },
+        &max_launch);
 
       /* 2. inverses of the Q_last: tree up, host inversion, tree down */
       std::vector<char> bad (batch, 0);
@@ -590,17 +626,17 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
                                                     tpi, kc);
               CUDA_CHECK (cudaGetLastError ());
             }
-          std::vector<uint32_t> top (n);
-          CUDA_CHECK (cudaMemcpy (top.data (), lev.back (), n * 4,
+          std::vector<uint32_t> topv (n);
+          CUDA_CHECK (cudaMemcpy (topv.data (), lev.back (), n * 4,
                                   cudaMemcpyDeviceToHost));
           edw_layout lt = { tpi, L, tpi };
-          lt.get (u, top.data (), 0, 0);
+          lt.get (u, topv.data (), 0, 0);
           if (mpz_invert (t, u, N))
             {
               mpz_mul (t, t, R2);                /* (1/v) in Montgomery form */
               mpz_mod (t, t, N);
-              lt.put (top.data (), 0, 0, t);
-              CUDA_CHECK (cudaMemcpy (lev.back (), top.data (), n * 4,
+              lt.put (topv.data (), 0, 0, t);
+              CUDA_CHECK (cudaMemcpy (lev.back (), topv.data (), n * 4,
                                       cudaMemcpyHostToDevice));
               break;
             }
@@ -639,9 +675,10 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
           CUDA_CHECK (cudaGetLastError ());
         }
       /* 3. affine entries */
-      p.k->norm<<<blocks, GPU_TPB>>> (gtab, lev[0], gpts, nent, nthr, gN, np0,
-                                      tpi, kc);
-      CUDA_CHECK (cudaGetLastError ());
+      edw_paced (nent, true, [&] (uint32_t j0, uint32_t j1) {
+          p.k->norm<<<blocks, GPU_TPB>>> (gtab, lev[0], gpts, j0, j1, nthr,
+                                          gN, np0, tpi, kc); },
+        &max_launch);
       CUDA_CHECK (cudaEventRecord (e1));
       CUDA_CHECK (cudaEventSynchronize (e1));
       float ms;

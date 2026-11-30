@@ -60,14 +60,14 @@ typedef void (*gpu_edw_s1_fn) (const uint32_t *, uint32_t, uint32_t *,
                                uint32_t, uint32_t, gpu_edw_const);
 typedef void (*gpu_edw_build_fn) (const uint32_t *, uint32_t *, uint32_t *,
                                   uint32_t *, uint32_t *, uint32_t, uint32_t,
-                                  uint32_t, const uint32_t *,
-                                  const uint32_t *, uint32_t, uint32_t,
-                                  gpu_edw_const);
+                                  uint32_t, uint32_t, uint32_t,
+                                  const uint32_t *, const uint32_t *,
+                                  uint32_t, uint32_t, gpu_edw_const);
 typedef void (*gpu_edw_tree_fn) (int, uint32_t *, uint32_t, uint32_t *,
                                  uint32_t, const uint32_t *, uint32_t,
                                  uint32_t, gpu_edw_const);
-typedef void (*gpu_edw_norm_fn) (uint32_t *, const uint32_t *,
-                                 const uint32_t *, uint32_t, uint32_t,
+typedef void (*gpu_edw_norm_fn) (uint32_t *, uint32_t *, const uint32_t *,
+                                 uint32_t, uint32_t, uint32_t,
                                  const uint32_t *, uint32_t, uint32_t,
                                  gpu_edw_const);
 struct gpu_edw_fns {
