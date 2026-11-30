@@ -26,6 +26,24 @@ whose "Summary" lists what changed).**  The line numbers below are those of
   (factors per hour; `--measure L --param 2 --smode gpu` measures the GPU defaults).
   Gates: gpu_dev/check_suite.sh, gpu_dev/check_products.sh (both test the new
   and the old defaults).
+- **-param 4 (ECM_PARAM_EDWARDS_Z6, opt-in; PERF_LOG entry F-H).**  Twisted
+  Edwards curves a = -1 with Z/6 torsion (Starfish Thm 5.4).  Host side:
+  edwards.c (curve k from k Q on the rank-1 auxiliary curve, batched
+  construction, batched Edwards -> Montgomery x, GMP reference of the
+  kernel: edw_ref_stage1 / edw_ref_recode; get_curve_from_param4 for the
+  CPU, which runs the curve in Montgomery form with ecm_stage1).  GPU:
+  gpu_edw.h / gpu_edw.cu / gpu_edw_kernel.cuh (kernel track; Edwards
+  kernels registered per L in the kernel sets).  cudawrapper.c
+  gpu_edw_run_stage1: s = compute_s (B1) recoded once (gpu_edw_recode),
+  gpu_edw_stage1, then x = (Z+Y)/(Z-Y) per curve (one batched inversion),
+  factor test gcd (Z - Y, N); stage 2 receives (A, x) like -param 2
+  (polynomial, -cpustage2) or a24 plus a -param 2 kernel plan (-gpubsgs);
+  resumed -param 4 residues continue stage 1 on the -param 2 ladder.
+  Save lines PARAM=4; SIGMA=k; X=Montgomery x (main.c batches them).
+  Smoothness correction 1.268 (ecm.c EXTRA_SMOOTHNESS_EDWARDS_Z6, measured
+  in gpu_dev/curves/REPORT.md).  Checks: check.py (a4), planted_p4.tsv,
+  check_products.sh mode edw, test.gpuecm, gpu_dev/edw_curve_test.c,
+  gpu_dev/curves/t6_check.gp.
 Figures quoted from gpu_dev/poly_stage2_design.md are the authors' A10 measurements, not re-checked.
 
 ## 1. Call flow

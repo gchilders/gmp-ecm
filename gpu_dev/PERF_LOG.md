@@ -23,6 +23,11 @@ benchmark and both metrics are defined in "Benchmark definition" below):
   curves" of ecm -v), which nothing here re-derives; curves/s of the new
   defaults (4.5374) is not comparable, since they change the probability
   per curve.
+* **Opt-in -param 4** (twisted Edwards curves with Z/6 torsion, Edwards
+  stage 1 on the GPU; entry F-H): **x1.164 factors per hour over -param 2**
+  measured in the same session (1.7409 -> 2.0266), better in all 35 cells;
+  by GMP-ECM's model with a smoothness constant we measured ourselves
+  (gpu_dev/curves/REPORT.md).  The -gpu default stays -param 2.
 
 ### Accepted changes, in order
 
@@ -46,6 +51,7 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | - | V | merged tip verified (9385a94) | | 2.9036 -> 4.3199 (+48.8 %) | x1.36 / x1.65 weighted | all gates PASS, no fix needed |
 | 12 | E | -param 2 is the -gpu default, -param 3 fallback above 24572 bits (cc27653) | +11 % f/h (Sc_cpu: 1.4952 -> 1.6599) | primary bench unchanged (pins 3:1000) | x0.88 (s1 time x1.14) / - | check.py default residues, test.gpuecm (default, fallback, save/resume), check_suite PASS |
 | 13 | E | the GPU's own default S: Dickson(3), Dickson(6) above B2 - B2min = 5e11 (f1c3c00) | the roots are a larger share of stage 2 on the GPU | primary bench unchanged (SMODE=cpu); f/h 1.6599 -> 1.7817 (final_defaults) | - / x1.55 against final_identical | check_products new + old modes, -power 1 / 2; test.gpuecm GPU vs CPU values both ways; check_suite PASS |
+| 14 | F-H | -param 4 (opt-in): twisted Edwards curves with Z/6 torsion (Starfish Thm 5.4), Edwards stage 1 on the GPU (kernel track 2ce5f08, 4f3d571), CPU reference in Montgomery form, stage 2 / save / resume via the Montgomery form (91298d1 .. 9fdd625) | smoother curves (x1.04 per curve) and a cheaper stage 1 | -gpu default unchanged; -param 4 vs -param 2 same session: f/h 1.7409 -> 2.0266 (x1.164), curves/s x1.122 | x0.83-0.88 (s1 time) / same | residues = CPU at 60-300 digits and 8 forced shapes, planted p4, factor during construction, check_products edw, test.gpuecm; -param 1/2/3 byte-identical; check_suite PASS |
 
 ### Tried and rejected (one line each; details in the sections)
 
@@ -87,6 +93,7 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | baseline (15188ce + build fix) | 2.9036 | 1.0050 | - |
 | final_identical (8c5b6b0, old defaults) | **4.3199 (x1.488)** | 1.4952 (x1.488) | identical (same curves, B2, dF, k, S; checked) |
 | final_defaults (f1c3c00, -param 2 + GPU S) | 4.5374 (other p per curve) | **1.7817 (x1.773)** | different curves and S by design |
+| -param 4, opt-in (entry F-H, FH_p4) | 4.9750 (other p per curve) | **2.0266** (x1.164 over -param 2 measured the same session, 1.7409; x2.02 over the baseline) | Edwards curves, by design |
 
 Per size, baseline -> final_identical (stage 1 has the same ratio at every
 level; stage 2 and curves/s as a geometric mean over the five levels and
@@ -102,7 +109,10 @@ curves/s figures from measurement only.
 
 ### Remaining ideas, ranked (estimated effect on factors per hour at the new defaults)
 
-1. Edwards curves with Z/12 or Z/2 x Z/8 torsion (GMP-ECM's -torsion
+1. (Done for Z/6, a = -1: -param 4, entry F-H, x1.164.  Z/12 or
+   Z/2 x Z/8 with a = 1 would add about 0.8 points of smoothness for a
+   1-2 % slower a = 1 addition: REPORT.md, EDW_PROTOTYPE.md.)  Edwards
+   curves with Z/12 or Z/2 x Z/8 torsion (GMP-ECM's -torsion
    families, twisted Edwards a = -1), stage 1 in extended coordinates with
    a signed window (~8-8.5 products per bit against the -param 2 ladder's
    10): +10-20 % if those families' smoothness gain over Z/6 holds on the
@@ -2543,3 +2553,198 @@ check_products.sh PASS in both modes on all 17 cells (new: Dickson(3) at
 (30), -param 3 saves), and in the new mode with EXTRA="-power 1" (17
 cells) and "-power 2" (3 cells).  The roots / RNS / polynomial code did not
 change after section V (rns_test, polyalg_test, roots_test ALL OK there).
+
+### F-H. Edwards parametrization (-param 4): host side and end-to-end result
+
+What: a new, opt-in parametrization, `-param 4` / `-sigma 4:k`
+(ECM_PARAM_EDWARDS_Z6 = 4, the slot ecm.h.in kept spare): twisted Edwards
+curves -x^2 + y^2 = 1 + d x^2 y^2 (a = -1) with a rational point of order
+6, stage 1 on the GPU in Edwards form (the kernel track's gpu_edw.h /
+gpu_edw.cu / gpu_edw_kernel.cuh, merged at 2ce5f08 and 4f3d571), and
+everything around it here: the curves, the CPU reference, the GPU
+plumbing, the stage-2 hand-off, save/resume, the probability model and
+the tests.  The -gpu defaults are unchanged (-param 2; -param 1/2/3
+results bit-identical, below).
+
+Why: gpu_dev/curves/REPORT.md found this family ("T6") the best one with
+an infinite, explicitly generated supply of curves with points (+4.0 %
+per curve on smoothness against -param 2 at 40-60 digits), and
+gpu_dev/EDW_PROTOTYPE.md measured an Edwards stage 1 at 0.80-0.93x the
+-param 2 ladder's time per bit.
+
+**Curves** (edwards.c; source: Bernstein, Birkner, Lange, "Starfish on
+strike", Latincrypt 2010, Thm 5.4, as gpu_dev/curves/families.gp fam_T6).
+Sigma k >= 2 is the curve of k Q0 on the theorem's rank-1 curve
+V^2 = U^3 - U^2/2304 - 5U/221184 + 1/28311552, Q0 = (1/192, 1/4608),
+computed in the integral short model y^2 = x^3 - 2495232 x + 1170284544,
+Q = (1680, 41472) (x = 36 X - 48, X = 9216 U):
+
+    s = (3408 - x)/(x + 48)    (= the theorem's sigma),  r = 576 y/(x + 48)^2
+    d   = -(s-3)(s-1)^3(s+5)^3(3s+5) / ((s-5)^3 (s+1)^3 (s+3)(3s-5))
+    x_E = 2 s r / ((s-1)(s+5)(s^2+5))
+    y_E = (s-5)(s+1)(s^4+4s^3+6s^2-20s+25) / ((s-1)(s+5)(s^4-4s^3+6s^2+20s+25))
+
+(k = 1 is sigma = 1, singular.)  The curve is Suyama's curve for the
+rational sigma s, in Edwards form: its Montgomery form (A = 2(a+d)/(a-d),
+u = (1+y)/(1-y)) has exactly Suyama's A and x0 = (s^2-5)^3/(4s)^3, and
+the rank-1 condition is what puts x0 on the twist B = -4/(1+d) where the
+Edwards x is rational.  gpu_dev/curves/t6_check.gp verifies this
+symbolically, over Q for k = 2..120 (sigma and d = fam_T6's, point on the
+curve, no degenerate sigma) and by point counts mod 200 random 40-bit
+primes (#E = fam_T6's, 12 | #E).  k Q is computed as the anchor k - (k mod
+256) by double-and-add followed by additions of Q, so a GPU batch of
+consecutive sigmas costs one addition per curve (and one double-and-add
+per 256 curves), and every curve is made with exactly the operations the
+single-curve (CPU) function uses: the same curves, and the same factors
+when a construction step is not invertible (e1 = Z of k Q, e2 = x + 48,
+e3 = the product of the s-polynomials above; gcd (e, N), possibly N, as
+get_curve_from_param2).  Three batched inversions per batch: 0.2-0.3 s for
+a full batch (11776-29440 curves), 0.1 % of stage 1 at B1 = 3e6.
+
+**CPU reference** (ecm.c): `ecm -param 4 -sigma 4:k` runs the curve as the
+Montgomery curve (A, x0) above with GMP-ECM's own (non-batch, PRAC) stage
+1 and its stage 2 (birational, same group).  Checked against the
+Edwards side: gpu_dev/edw_curve_test (1203 vectors from t6_vectors.gp:
+edw_t6_curve and the batch equal values computed in Q or over F_p from
+the theorem's fractional model; the GMP reference Edwards stage 1 mapped
+to Montgomery x equals an independent Montgomery ladder on (A, x0) at
+B1 = 1e4, 2e4, w = 2..14; point orders mod small primes equal).
+
+**GPU** (cudawrapper.c gpu_edw_run_stage1): s = compute_s (B1) (the batch
+exponent, cached as for the other params), recoded once into the
+kernel's op stream (gpu_edw_recode, w from gpu_edw_choose_w: 12 at every
+bench size), gpu_edw_stage1 on gpu_edw_default_curves curves (or
+-gpucurves; 29440 at c60, 23552 at c100, 11776 from c155).  End of stage
+1: the Montgomery x = (Z+Y)/(Z-Y) of every curve with one batched
+inversion; the stage-1 factor test is gcd (Z - Y, N): Z = Y mod p exactly
+when [s]P is the Edwards neutral element (0:1) mod p, which is when the
+Montgomery ladder's Z is 0 mod p (gcd (X, N) would also report the
+2-torsion point (0:-1), which the CPU's Montgomery stage 1 does not).
+A kernel table inversion that fails is a step-1 factor too.  Inputs above
+gpu_edw_max_bits () are an error (no fallback: opt-in).  The messages,
+"sigma=4:a-b", the timing lines and the factor lines are those of the
+other params.  GMPECM_EDW_REF=1 runs edwards.c's GMP reference of the
+kernel instead (same interface).
+
+**Stage 2**: every curve's Montgomery (A, x), exactly what -param 2 hands
+over, so the polynomial stage 2 (whose roots code converts to Edwards
+itself), -cpustage2 and the GPU's S rule (entry E) are unchanged;
+-gpubsgs gets a24 = (A+2)/4 and a -param 2 kernel plan, planned only when
+needed.
+
+**Save / resume**: PARAM=4; SIGMA=k; X=<Montgomery x>, the generic line a
+CPU -param 4 run writes too.  The CPU resumes it with its own stage 1
+(from B1done) and stage 2; -gpu -resume batches consecutive PARAM=4 lines
+(main.c, as for 1/2/3): stage 2 directly when B1done = B1, else stage 1 is
+continued from B1done on the -param 2 ladder with every curve's a24
+(compute_s_range; the saved x has no Edwards y, and the ladder gives the
+same point).
+
+**Probability model**: ecm.c EXTRA_SMOOTHNESS_EDWARDS_Z6 = 1.268 (also in
+tlevel_prob.c, so `ecm -v` tables, tlevel.py and --validate cover -param
+4).  This is our own measurement (REPORT.md table A: exp (alpha_T6 -
+alpha_Suyama) from 1.02 M group orders, se ~0.2 %; the 2-part alone gives
+2^(1/3) = 1.260), not one of GMP-ECM's derived constants; REPORT.md part
+C validated the model's family dependence at 20-30 digits to ±4 % of the
+effect.  Expected curves for 40..60 digits at the bench defaults: 2330 /
+4586 / 7698 / 18196 / 42990 against -param 2's 2431 / 4741 / 7959 / 18991
+/ 44517 (x1.035-1.044 per curve).
+
+**Measurement** (full bench, same binary for both except the kernel
+commit: `FH_p2` = `tlevel.py --measure FH_p2 --param 2 --smode gpu` at
+9a87aae, `FH_p4` = `--param 4` at 17a27fb (kernel 4f3d571); the Montgomery
+code is identical in the two; GPU shared, every ecm run under the lock;
+noise median 0.2 %).  Per cell (s1/s2: ms per curve; f/h: factors per
+hour at the cell's level):
+
+| digits | B1 | exp curves p2 / p4 | s1 ms p2 / p4 (ratio) | s2 ms p2 / p4 | curves/s p2 / p4 (ratio) | f/h p2 | f/h p4 | f/h p4/p2 |
+|---|---|---|---|---|---|---|---|---|
+| 60 | 3e+06 | 2431 / 2330 | 1.48 / 1.26 (0.849) | 1.91 / 1.89 | 295.246 / 317.713 (1.076) | 437.3 | 490.8 | 1.122 |
+| 60 | 1.1e+07 | 4741 / 4586 | 5.37 / 4.56 (0.850) | 5.42 / 5.37 | 92.719 / 100.714 (1.086) | 70.41 | 79.07 | 1.123 |
+| 60 | 4.3e+07 | 7959 / 7698 | 20.92 / 17.78 (0.850) | 16.99 / 16.79 | 26.377 / 28.926 (1.097) | 11.93 | 13.53 | 1.134 |
+| 60 | 1.1e+08 | 18991 / 18196 | 53.50 / 45.47 (0.850) | 33.10 / 32.52 | 11.547 / 12.822 (1.110) | 2.189 | 2.537 | 1.159 |
+| 60 | 2.6e+08 | 44517 / 42990 | 126.43 / 107.46 (0.850) | 73.83 / 73.08 | 4.993 / 5.539 (1.109) | 0.4038 | 0.4638 | 1.149 |
+| 100 | 3e+06 | 2431 / 2330 | 3.45 / 2.88 (0.837) | 3.12 / 3.11 | 152.177 / 166.859 (1.096) | 225.4 | 257.8 | 1.144 |
+| 100 | 1.1e+07 | 4741 / 4586 | 12.55 / 10.50 (0.837) | 8.83 / 8.85 | 46.771 / 51.662 (1.105) | 35.52 | 40.56 | 1.142 |
+| 100 | 4.3e+07 | 7959 / 7698 | 48.95 / 40.99 (0.837) | 27.76 / 27.50 | 13.036 / 14.601 (1.120) | 5.896 | 6.828 | 1.158 |
+| 100 | 1.1e+08 | 18991 / 18196 | 125.20 / 104.83 (0.837) | 54.27 / 53.77 | 5.572 / 6.305 (1.132) | 1.056 | 1.247 | 1.181 |
+| 100 | 2.6e+08 | 44517 / 42990 | 295.89 / 247.76 (0.837) | 120.31 / 120.31 | 2.403 / 2.717 (1.131) | 0.1943 | 0.2275 | 1.171 |
+| 155 | 3e+06 | 2431 / 2330 | 7.87 / 6.52 (0.828) | 5.55 / 5.55 | 74.518 / 82.850 (1.112) | 110.4 | 128 | 1.160 |
+| 155 | 1.1e+07 | 4741 / 4586 | 28.70 / 23.77 (0.828) | 15.46 / 15.43 | 22.642 / 25.513 (1.127) | 17.19 | 20.03 | 1.165 |
+| 155 | 4.3e+07 | 7959 / 7698 | 112.05 / 92.77 (0.828) | 48.11 / 48.29 | 6.244 / 7.089 (1.135) | 2.824 | 3.315 | 1.174 |
+| 155 | 1.1e+08 | 18991 / 18196 | 286.62 / 237.29 (0.828) | 96.50 / 95.55 | 2.610 / 3.004 (1.151) | 0.4948 | 0.5944 | 1.201 |
+| 155 | 2.6e+08 | 44517 / 42990 | 677.40 / 560.83 (0.828) | 211.90 / 210.01 | 1.124 / 1.297 (1.154) | 0.09093 | 0.1086 | 1.195 |
+| 200 | 3e+06 | 2431 / 2330 | 12.13 / 10.10 (0.833) | 7.38 / 7.38 | 51.249 / 57.197 (1.116) | 75.9 | 88.36 | 1.164 |
+| 200 | 1.1e+07 | 4741 / 4586 | 44.29 / 36.88 (0.833) | 20.66 / 19.58 | 15.394 / 17.709 (1.150) | 11.69 | 13.9 | 1.189 |
+| 200 | 4.3e+07 | 7959 / 7698 | 172.97 / 144.02 (0.833) | 63.20 / 62.13 | 4.234 / 4.851 (1.146) | 1.915 | 2.269 | 1.185 |
+| 200 | 1.1e+08 | 18991 / 18196 | 442.43 / 368.39 (0.833) | 126.06 / 124.45 | 1.759 / 2.029 (1.153) | 0.3334 | 0.4014 | 1.204 |
+| 200 | 2.6e+08 | 44517 / 42990 | 1045.66 / 870.69 (0.833) | 280.75 / 278.00 | 0.754 / 0.871 (1.155) | 0.06097 | 0.0729 | 1.196 |
+| 250 | 3e+06 | 2431 / 2330 | 19.52 / 17.00 (0.871) | 10.13 / 10.01 | 33.723 / 37.028 (1.098) | 49.95 | 57.2 | 1.145 |
+| 250 | 1.1e+07 | 4741 / 4586 | 71.37 / 62.15 (0.871) | 28.02 / 27.44 | 10.062 / 11.162 (1.109) | 7.641 | 8.763 | 1.147 |
+| 250 | 4.3e+07 | 7959 / 7698 | 278.75 / 242.79 (0.871) | 86.91 / 85.35 | 2.735 / 3.048 (1.114) | 1.237 | 1.425 | 1.152 |
+| 250 | 1.1e+08 | 18991 / 18196 | 713.05 / 621.07 (0.871) | 175.07 / 171.86 | 1.126 / 1.261 (1.120) | 0.2134 | 0.2495 | 1.169 |
+| 250 | 2.6e+08 | 44517 / 42990 | 1685.25 / 1467.87 (0.871) | 384.67 / 369.34 | 0.483 / 0.544 (1.127) | 0.03907 | 0.04558 | 1.167 |
+| 270 | 3e+06 | 2431 / 2330 | 22.72 / 19.64 (0.864) | 11.85 / 11.74 | 28.927 / 31.874 (1.102) | 42.84 | 49.24 | 1.149 |
+| 270 | 1.1e+07 | 4741 / 4586 | 83.10 / 71.84 (0.864) | 31.77 / 31.27 | 8.706 / 9.699 (1.114) | 6.611 | 7.614 | 1.152 |
+| 270 | 4.3e+07 | 7959 / 7698 | 324.62 / 280.63 (0.864) | 96.77 / 95.00 | 2.373 / 2.662 (1.122) | 1.073 | 1.245 | 1.160 |
+| 270 | 1.1e+08 | 18991 / 18196 | 830.41 / 717.87 (0.864) | 195.22 / 193.50 | 0.975 / 1.097 (1.125) | 0.1848 | 0.2171 | 1.175 |
+| 270 | 2.6e+08 | 44517 / 42990 | 1962.64 / 1696.67 (0.864) | 420.83 / 420.84 | 0.420 / 0.472 (1.126) | 0.03393 | 0.03955 | 1.166 |
+| 300 | 3e+06 | 2431 / 2330 | 27.45 / 24.05 (0.876) | 13.31 / 13.51 | 24.535 / 26.624 (1.085) | 36.34 | 41.13 | 1.132 |
+| 300 | 1.1e+07 | 4741 / 4586 | 100.43 / 88.00 (0.876) | 36.74 / 36.93 | 7.290 / 8.004 (1.098) | 5.536 | 6.284 | 1.135 |
+| 300 | 4.3e+07 | 7959 / 7698 | 392.34 / 343.82 (0.876) | 112.93 / 114.08 | 1.979 / 2.184 (1.103) | 0.8952 | 1.021 | 1.141 |
+| 300 | 1.1e+08 | 18991 / 18196 | 1003.65 / 879.53 (0.876) | 233.92 / 235.17 | 0.808 / 0.897 (1.110) | 0.1532 | 0.1775 | 1.159 |
+| 300 | 2.6e+08 | 44517 / 42990 | 2372.09 / 2078.74 (0.876) | 509.00 / 510.34 | 0.347 / 0.386 (1.113) | 0.02807 | 0.03234 | 1.152 |
+
+| | curves/s headline | factors/hour weighted |
+|---|---|---|
+| FH_p2 (-param 2, the -gpu default, today) | 4.4337 | 1.7409 |
+| **FH_p4 (-param 4)** | 4.9750 (x1.122) | **2.0266 (x1.164)** |
+| final_defaults (entry E, -param 2, earlier session) | 4.5374 | 1.7817 (FH_p4 x1.137) |
+
+Per size (f/h / curves/s, p4 over p2): c60 x1.138 / x1.097, c100 x1.160 /
+x1.118, c155 x1.179 / x1.137, c200 x1.190 / x1.147, c250 x1.156 / x1.114,
+c270 x1.161 / x1.119, c300 x1.144 / x1.103.  Per level: 3e6 x1.148, 11e6
+x1.155, 43e6 x1.161, 110e6 x1.180, 260e6 x1.173.  Every one of the 35
+cells gains (x1.122 .. x1.204).  Stage 1 per curve is 0.828-0.850 of
+-param 2's at c60-c200 and 0.864-0.876 at c250-c300; stage 2 per curve is
+the same within ±2 % (same work); the remaining gain is the per-curve
+probability (x1.035-1.044).  With the first kernel version (2ce5f08,
+c250-c300 stage 1 at 0.98-0.99 before the kernel track's L >= 23 fix) the
+same measurement gave x1.121 weighted (c250-c300 x1.07-1.08).
+FH_p2 is 2.3 % below final_defaults (same computation, an earlier
+session): GPU drift / sharing, hence the same-session comparison.
+
+Existing parametrizations: -param 1, 2 and 3 residues and stage-2
+"Product of G(f_i)" (64 curves, c200, B1 = 2e4, default B2) are
+byte-identical between the binary before this work and the final one;
+check_suite's -param 1/2/3 parts and test.gpuecm pass; the primary bench
+(FH_primary below) is the speed check.
+
+Correctness (final tree; full kernel-set build): check_suite.sh PASS
+(-param 4 parts: residues = the CPU's at 60-300 digits, default and 32
+curves, forced Edwards shapes 1:13, 1:18, 1:22, 1:32, 2:4, 4, 8:4, 32:2,
+two resumed batches; curve making that meets a factor, N = 1000003 *
+c60, sigma 4:250236..: 23 finders, the same on both; a tiny factor (N =
+1009 * c60) found by all 32 curves on both; planted 25-digit factors at
+c60/c155/c300 through stage 1, polynomial and BSGS stage 2
+(planted_p4.tsv, found with the CPU reference: PARI point orders of the
+starting points, planted_p4.gp, then confirmed by ecm -param 4);
+check_products mode edw, 3 cells; test.gpuecm with the new -param 4
+cases).  test.gpuecm's default-param test was made to accept a found
+factor (random sigma; it failed once after the merge).
+
+Caveats:
+* The factors-per-hour gain rests on GMP-ECM's model with our own
+  smoothness constant (above); no long planted-factor statistics at 40+
+  digits were run.  REPORT.md bounds the model error at about ±0.5
+  points on the smoothness gain.
+* Curves are 32-bit k; curve making meets a factor p < 2^33 of N more
+  often than kQ itself would (the anchor and the chain pass through other
+  multiples of Q): a factor either way, the same on CPU and GPU.
+* The Edwards formulas are not complete: an exceptional addition mod p
+  (probability ~1/p per step) gives a wrong point and silently loses p
+  for that curve, as for the Edwards roots of stage 2.
+* Resumed -param 4 stage 1 (B1done < B1) runs on the -param 2 ladder, so
+  it has -param 2's speed and size limit (24572 bits).
+* The CPU stage 1 prints "Lchain_codes.dat file failed to open, using
+  prac" like -param 0.

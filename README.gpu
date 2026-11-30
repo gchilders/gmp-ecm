@@ -139,6 +139,39 @@ Adding -DGPU_NO_PARAM12 to NVCCFLAGS in the Makefile leaves the -param 1/2
 kernels out (about a fifth of the kernel-set compile time); -gpu then
 defaults to -param 3.
 
+"-param 4" (opt-in; -gpu alone stays -param 2) uses twisted Edwards curves
+-x^2 + y^2 = 1 + d x^2 y^2 with a rational torsion point of order 6
+(Bernstein, Birkner and Lange, "Starfish on strike", Theorem 5.4: curve k
+comes from k times a point of a rank-1 auxiliary curve; edwards.c has the
+formulas).  Step 1 runs on the GPU in Edwards form with a signed-window
+(width-12 NAF) scalar multiplication, 0.83-0.88 times the -param 2
+ladder's time per bit at 60-300 digits, and the curves are about 1.04
+times as likely per curve to find a factor (their group orders carry
+more powers of 2):
+
+  $ echo "(2^835+1)/33" | ./ecm -gpu -param 4 1e6
+  $ echo "(2^835+1)/33" | ./ecm -gpu -sigma 4:1000 1e6
+
+Sigmas are k >= 2 below 2^32.  The CPU runs the same curves without -gpu
+("ecm -param 4 -sigma 4:k", as the Montgomery curve the Edwards curve is
+birational to, with GMP-ECM's usual stage 1 and 2), and the GPU's
+residues are exactly the CPU's.  Step 2 (polynomial, -gpubsgs or
+-cpustage2) and the GPU's Brent-Suyama rule are those of the other
+parametrizations: the curves are handed to it in Montgomery form.  Save
+files record PARAM=4 and the Montgomery x; -resume takes them on the CPU
+or as GPU batches (a resumed step 1 from B1done < B1 continues on the
+-param 2 ladder's kernels, with the same results).  Limits: inputs up to
+gpu_edw_max_bits () (24572 bits in a full build; 16380 with
+GPU_KSETS=dev), larger ones are an error (no fallback); -DGPU_NO_EDW
+leaves the Edwards kernels out.  Measured on an RTX 3070 (60-300 digits,
+B1 = 3e6..260e6, gpu_dev/PERF_LOG.md entry F-H) -param 4 finds about 16%
+more factors per hour than the default -param 2 (+14% to +19% per size),
+and more in every one of the 35 cells measured.  The probability
+model behind that figure ("ecm -v" tables for -param 4) uses a
+smoothness correction measured in gpu_dev/curves/REPORT.md, not one of
+GMP-ECM's derived constants.  Recommended for long -gpu runs at these
+sizes.
+
 The Brent-Suyama polynomial of the GPU's FFT step 2 (when neither -power
 nor -dickson is given) is the GPU's own choice, by the length B2 - B2min of
 step 2: x^1 below 1e7, x^2 below 1e8, Dickson(3) below 5e11, Dickson(6)
@@ -173,7 +206,7 @@ too:
   $ ./ecm -gpu -resume saved.txt 1e4 1e6
 
 With "-gpu", consecutive lines for the same number that are ECM with
-the same "-param" (1, 2 or 3) and the same B1done are resumed together as one GPU batch (their
+the same "-param" (1, 2, 3 or 4) and the same B1done are resumed together as one GPU batch (their
 sigmas need not be consecutive; "-gpucurves n" caps the batch size).  If B1 is
 larger than the saved B1done, step 1 is continued on the GPU from B1done to
 B1 (giving exactly the residue a run from scratch to B1 would), then step 2
