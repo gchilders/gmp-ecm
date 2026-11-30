@@ -29,8 +29,10 @@ Each measurement is the median of REPS runs.
 Usage: bench.py LABEL  (environment: ECM, QUICK, SIZES, LEVELS, REPS,
                         S2REPS, OUT, and for comparing alternatives:
                         PARAM, EXTRA, B2)
-  PARAM  parametrization of the curves (default 3, sigma 3:1000; 1 or 2:
-         sigma PARAM:1000, and stage 2 resumes a -param PARAM save file)
+  PARAM  parametrization of the curves (default 3, sigma 3:1000, the
+         primary bench; 1, 2 or 4: sigma PARAM:1000, and stage 2 resumes a
+         -param PARAM save file; 4 is the -gpu default, which tlevel.py
+         --measure runs unless told otherwise)
   EXTRA  extra ecm flags for every run, e.g. "-k 4 -dickson 6"
   B2     stage-2 bound as a Python expression of b1, e.g. "100*b1"
          (default: ecm's own default B2)
@@ -39,7 +41,7 @@ Usage: bench.py LABEL  (environment: ECM, QUICK, SIZES, LEVELS, REPS,
          (B2 - B1) explicitly (-dickson 6/12/30 at the bench levels), which
          is what -gpu used before it got its own default, so the primary
          bench measures the same computation as before; "gpu" leaves S to
-         the binary (its default; tlevel.py --measure ... --smode gpu)
+         the binary (its default; what tlevel.py --measure runs by default)
 The default (none of the three set, SMODE cpu) is the primary benchmark.  The
 per-cell parameters that set the success probability (param, B2, dF, k,
 the flags; S only for the BSGS path, tlevel.py derives the polynomial

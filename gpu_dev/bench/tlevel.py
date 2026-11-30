@@ -30,10 +30,14 @@ Usage:
                                    these overrides (PARAM, EXTRA, B2, SMODE
                                    of bench.py; QUICK, SIZES, LEVELS, REPS,
                                    S2REPS, GPU_LOCK pass through), then
-                                   evaluate it.  The GPU's own defaults
-                                   (-param 2 and its S):
-                                   --measure L --param 2 --smode gpu
-                                   (-param 4: --param 4 --smode gpu)
+                                   evaluate it.  Without --param / --smode
+                                   (or PARAM / SMODE in the environment) it
+                                   measures the -gpu defaults: -param 4 and
+                                   the GPU's own S (PARAM=4 SMODE=gpu).
+                                   The defaults before: --param 2 (with
+                                   --smode gpu, the default here); the
+                                   primary bench's computation (-param 3,
+                                   the CPU's S): --param 3 --smode cpu
   tlevel.py --validate [SIZE:B1:PARAM ...]
                                    check the model against the "Expected
                                    number of curves" table that a CPU
@@ -289,6 +293,10 @@ def main():
     if a[0] == "--measure":
         label = a[1]
         env = dict(os.environ)
+        # the -gpu defaults unless told otherwise (bench.py's own defaults
+        # are the primary bench: -param 3, the CPU's S)
+        env.setdefault("PARAM", "4")
+        env.setdefault("SMODE", "gpu")
         i = 2
         while i < len(a):
             opt, val = a[i], a[i + 1]
