@@ -266,6 +266,127 @@ GM_DEV void edw_canon (const G &g, uint32_t (&r)[L], const uint32_t (&a)[L],
   gm_sub<L, SOLO> (g, r, a, N, N);
 }
 
+/* Rolled pieces of the production table build (compile time: the build
+   runs once per curve, so its code size matters more than its speed). */
+
+/* X, Y, Z, T = E F, G H, F G, E H as one product in a 4-pass loop over
+   five rotating slots (E, H, G, F, E): S0 <- S0 S1, then rotate. */
+template<int L, bool SOLO, class G>
+GM_DEV void edw_out4_rolled (const G &g, uint32_t (&E)[L], uint32_t (&F)[L],
+                             uint32_t (&Gg)[L], uint32_t (&H)[L],
+                             uint32_t (&X)[L], uint32_t (&Y)[L],
+                             uint32_t (&Z)[L], uint32_t (&T)[L],
+                             const uint32_t (&N)[L], uint32_t np0)
+{
+  uint32_t S0[L], S1[L], S2[L], S3[L], S4[L];
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    {
+      S0[k] = E[k]; S1[k] = H[k]; S2[k] = Gg[k]; S3[k] = F[k]; S4[k] = E[k];
+    }
+#pragma unroll 1
+  for (int q = 0; q < 4; q++)
+    {
+      gm_mul<L, SOLO> (g, S0, S0, S1, N, np0);
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        {
+          uint32_t t = S0[k];
+          S0[k] = S1[k]; S1[k] = S2[k]; S2[k] = S3[k]; S3[k] = S4[k];
+          S4[k] = t;
+        }
+    }
+  /* (S0 .. S4) = (E, T, Y, Z, X) */
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    {
+      T[k] = S1[k]; Y[k] = S2[k]; Z[k] = S3[k]; X[k] = S4[k];
+    }
+}
+
+/* the doubling of the build, with T: dbl-2008-hwcd as edw_dbl (a = -1) */
+template<int L, bool SOLO, class G>
+GM_DEV void edw_dbl_front_b (const G &g, const uint32_t (&X)[L],
+                             const uint32_t (&Y)[L], const uint32_t (&Z)[L],
+                             uint32_t (&E)[L], uint32_t (&F)[L],
+                             uint32_t (&Gg)[L], uint32_t (&H)[L],
+                             const uint32_t (&N)[L], const uint32_t (&N2)[L],
+                             uint32_t np0)
+{
+  uint32_t a[L];
+  gm_add<L, SOLO> (g, E, X, Y);
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    {
+      H[k] = X[k]; Gg[k] = Y[k]; F[k] = Z[k];
+    }
+#pragma unroll 1
+  for (int q = 0; q < 4; q++)
+    {
+      gm_sqr<L, SOLO> (g, a, H, N, np0);
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        {
+          H[k] = Gg[k]; Gg[k] = E[k]; E[k] = F[k]; F[k] = a[k];
+        }
+    }
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    a[k] = H[k];
+  gm_sub<L, SOLO> (g, E, E, a, N2);
+  gm_sub<L, SOLO> (g, E, E, Gg, N2);           /* E = 2XY */
+  gm_dbl<L, SOLO> (g, F, F);                   /* C = 2Z^2 */
+  gm_add<L, SOLO> (g, H, a, Gg);               /* H' = A + B */
+  gm_sub<L, SOLO> (g, Gg, Gg, a, N2);          /* G = B - A */
+  gm_sub<L, SOLO> (g, F, F, Gg, N2);           /* F' = C - G */
+}
+
+/* Q + P2 with P2 = e extended (Y-X, Y+X, 2dT, 2Z), as edw_add<A = -1,
+   extended, T3>: A, B, C, D as one product in a 4-pass loop (slots
+   Y-X, Y+X, T, Z), then E, F, G, H and edw_out4_rolled. */
+template<int L, bool SOLO, class G>
+GM_DEV void edw_add_ext_rolled (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
+                                uint32_t (&Z)[L], uint32_t (&T)[L],
+                                const uint32_t *e, uint32_t stride,
+                                const uint32_t (&N)[L], const uint32_t (&N2)[L],
+                                uint32_t np0)
+{
+  const size_t cs = (size_t) L * stride;
+  uint32_t E[L], F[L], Gg[L], H[L];
+  gm_sub<L, SOLO> (g, E, Y, X, N2);
+  gm_add<L, SOLO> (g, H, Y, X);
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    {
+      F[k] = T[k]; Gg[k] = Z[k];
+    }
+#pragma unroll 1
+  for (uint32_t q = 0; q < 4; q++)
+    {
+      uint32_t t[L];
+      edw_ld<L, true> (t, e + q * cs, stride);
+      gm_mul<L, SOLO> (g, t, E, t, N, np0);
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        {
+          E[k] = H[k]; H[k] = F[k]; F[k] = Gg[k]; Gg[k] = t[k];
+        }
+    }
+  /* E = A, H = B, F = C, Gg = D */
+  uint32_t t[L];
+  gm_sub<L, SOLO> (g, t, H, E, N2);            /* E = B - A */
+  gm_add<L, SOLO> (g, H, H, E);                /* H = B + A */
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    E[k] = t[k];
+  gm_sub<L, SOLO> (g, t, Gg, F, N2);           /* F = D - C */
+  gm_add<L, SOLO> (g, Gg, Gg, F);              /* G = D + C */
+#pragma unroll
+  for (int k = 0; k < L; k++)
+    F[k] = t[k];
+  edw_out4_rolled<L, SOLO> (g, E, F, Gg, H, X, Y, Z, T, N, np0);
+}
+
 /* Table build, per thread.  pts: x, y, k (3 numbers, Montgomery form,
    < N; k = 2d for a = -1, d for a = 1).  P_j = (2j+1) P for j < nent, by
    P_(j+1) = P_j + 2P (2P in scr numbers 0..3, precomputed form).
@@ -294,7 +415,26 @@ edw_build_kernel (const uint32_t * __restrict__ pts, uint32_t *tab,
   edw_consts<L, SOLO> (g, N, N2, N4, kc, Ng);
   edw_ld<L> (kd, pts + 2 * cs + i, nthr);
   uint32_t *sv = scr + 4 * cs + i;
-  if (j0 == 0)
+  /* production (a = -1, normalised table): the rolled pieces above */
+  constexpr bool PROD = A == -1 && !EXT && !RAW;
+  if (PROD && j0 == 0)
+    {
+      edw_ld<L> (X, pts + i, nthr);
+      edw_ld<L> (Y, pts + cs + i, nthr);
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        {
+          Z[k] = one[g.lane * L + k];
+          Q[k] = Z[k];
+        }
+      gm_mul<L, SOLO> (g, T, X, Y, N, np0);
+      uint32_t E[L], F[L], Gg[L], H[L], X2[L], Y2[L], Z2[L], T2[L];
+      edw_dbl_front_b<L, SOLO> (g, X, Y, Z, E, F, Gg, H, N, N2, np0);
+      edw_out4_rolled<L, SOLO> (g, E, F, Gg, H, X2, Y2, Z2, T2, N, np0);
+      edw_put_entry<L, SOLO, A> (g, scr + i, nthr, X2, Y2, Z2, T2, kd, N, N2,
+                                 np0);
+    }
+  else if (j0 == 0)
     {
       edw_ld<L> (X, pts + i, nthr);
       edw_ld<L> (Y, pts + cs + i, nthr);
@@ -338,13 +478,23 @@ edw_build_kernel (const uint32_t * __restrict__ pts, uint32_t *tab,
         }
       else
         {
-          uint32_t t[L];
-          gm_mul<L, SOLO> (g, t, X, Q, N, np0);
-          edw_st<L> (e, nthr, t);
-          gm_mul<L, SOLO> (g, t, Y, Q, N, np0);
-          edw_st<L> (e + cs, nthr, t);
+          /* X Q, Y Q stored, Q <- Z Q: one product in a 3-pass loop */
           edw_st<L> (e + 2 * cs, nthr, Z);
-          gm_mul<L, SOLO> (g, Q, Q, Z, N, np0);
+#pragma unroll 1
+          for (uint32_t q = 0; q < 3; q++)
+            {
+              uint32_t t[L];
+#pragma unroll
+              for (int k = 0; k < L; k++)
+                t[k] = q == 0 ? X[k] : q == 1 ? Y[k] : Z[k];
+              gm_mul<L, SOLO> (g, t, t, Q, N, np0);
+              if (q < 2)
+                edw_st<L> (e + q * cs, nthr, t);
+              else
+#pragma unroll
+                for (int k = 0; k < L; k++)
+                  Q[k] = t[k];
+            }
         }
       if (j == top)
         {
@@ -353,8 +503,14 @@ edw_build_kernel (const uint32_t * __restrict__ pts, uint32_t *tab,
           edw_st<L> (state + 2 * cs + i, nthr, Z);
         }
       if (j + 1 < nent)
-        edw_add<L, SOLO, A, false, true, true> (g, X, Y, Z, T, scr + i, nthr,
-                                                false, N, N2, np0);
+        {
+          if (PROD)
+            edw_add_ext_rolled<L, SOLO> (g, X, Y, Z, T, scr + i, nthr, N, N2,
+                                         np0);
+          else
+            edw_add<L, SOLO, A, false, true, true> (g, X, Y, Z, T, scr + i,
+                                                    nthr, false, N, N2, np0);
+        }
     }
   if (j1 < nent)
     {
@@ -455,12 +611,25 @@ edw_norm_kernel (uint32_t *tab, uint32_t *inv,
     {
       uint32_t *e = tab + (size_t) j * 3 * cs + i;
       uint32_t x[L], y[L], t[L];
-      edw_ld<L, true> (t, e, nthr);
-      gm_mul<L, SOLO> (g, x, t, iv, N, np0);       /* x = X_j / Z_j */
-      edw_ld<L, true> (t, e + cs, nthr);
-      gm_mul<L, SOLO> (g, y, t, iv, N, np0);       /* y */
-      edw_ld<L, true> (t, e + 2 * cs, nthr);
-      gm_mul<L, SOLO> (g, iv, iv, t, N, np0);      /* 1 / Q_(j-1) */
+      /* x = X_j / Z_j, y = Y_j / Z_j, 1 / Q_(j-1) = Z_j / Q_j: one
+         product in a 3-pass loop, the results rotating through x, y, t */
+#pragma unroll 1
+      for (uint32_t q = 0; q < 3; q++)
+        {
+          uint32_t r[L];
+          edw_ld<L, true> (r, e + q * cs, nthr);
+          gm_mul<L, SOLO> (g, r, r, iv, N, np0);
+#pragma unroll
+          for (int k = 0; k < L; k++)
+            {
+              x[k] = y[k];
+              y[k] = t[k];
+              t[k] = r[k];
+            }
+        }
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        iv[k] = t[k];
       edw_canon<L, SOLO> (g, x, x, N);
       edw_canon<L, SOLO> (g, y, y, N);
       gm_mul<L, SOLO> (g, t, x, y, N, np0);

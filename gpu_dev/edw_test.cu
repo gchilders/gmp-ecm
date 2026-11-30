@@ -4,8 +4,10 @@
    nvcc -O3 -arch=sm_86 -std=c++17 -I.. -Xcompiler -fopenmp \
         -o edw_test edw_test.cu ../.libs/libecm.a -lgmp -lgomp
    flock bench/.gpu.lock ./edw_test [quick]
+   flock bench/.gpu.lock ./edw_test planner BITS...   (the planned shape only;
+                                       EDW_VERBOSE=1 prints the timings)
 
-   Every case: random prime-free N (product of two random primes) of the
+   Every case: random N (a product of two random primes) of the
    size of a shape (forced with GMPECM_EDW_KERNEL=TPI:L), random curves
    -x^2 + y^2 = 1 + d x^2 y^2 (x, y random, d solved), a scalar, a window;
    the GPU's (X : Y : Z) of a few curves must equal the host's [s] P
@@ -32,6 +34,8 @@
 
 extern "C" void __ecm_compute_s (mpz_t, unsigned long, int *);
 extern "C" int select_and_init_GPU (int, unsigned int *, int);
+extern "C" void __ecm_set_verbose (int);
+static int verb = 0;   /* EDW_VERBOSE=1: the API's -v output */
 
 static gmp_randstate_t rs;
 static int fails = 0, cases = 0;
@@ -229,7 +233,7 @@ run_case (const char *name, const mpz_t N, unsigned nc, const mpz_t s, int w,
 #define MZ(v) ((mpz_t *) (v).data ())
   int r = gpu_edw_stage1 (MZ (X), MZ (Y), MZ (Z), MZ (f), N,
                           MZ (x), MZ (y), MZ (d), nc, ops, nops, w,
-                          0, &ms, &bms);
+                          verb, &ms, &bms);
   free (ops);
   int bad_cnt = 0;
   std::vector<unsigned> chk;
@@ -323,6 +327,13 @@ int
 main (int argc, char **argv)
 {
   const bool quick = argc > 1 && strcmp (argv[1], "quick") == 0;
+  if (getenv ("EDW_VERBOSE"))
+    {
+      verb = 2;   /* OUTPUT_VERBOSE */
+      __ecm_set_verbose (2);
+    }
+  /* "planner BITS...": only the planner's own choice at these sizes */
+  const bool only_planner = argc > 1 && strcmp (argv[1], "planner") == 0;
   unsigned dummy = 0;
   if (select_and_init_GPU (-1, &dummy, 0) != 0)
     return 1;
@@ -332,6 +343,40 @@ main (int argc, char **argv)
   mpz_t N, s, p;
   mpz_inits (N, s, p, NULL);
   char name[128];
+  auto planner_case = [&] (unsigned bits) {
+    if (bits > gpu_edw_max_bits ())
+      {
+        printf ("skip planner %u bits (not in this build)\n", bits);
+        return;
+      }
+    mpz_t a;
+    mpz_init (a);
+    do
+      {
+        rand_prime (p, bits / 2);
+        rand_prime (a, bits - bits / 2);
+        mpz_mul (N, p, a);
+      }
+    while (mpz_sizeinbase (N, 2) != bits);
+    mpz_clear (a);
+    unsigned nc = gpu_edw_default_curves (bits);
+    int w = gpu_edw_choose_w (bits, nc, 0);
+    snprintf (name, sizeof name, "planner %u bits (default %u curves)",
+              bits, nc);
+    mpz_t sm;
+    mpz_init (sm);
+    __ecm_compute_s (sm, bits > 8000 ? 30 : bits > 1020 ? 200 : 1000, NULL);
+    run_case (name, N, nc, sm, w, -1, NULL, bits > 8000 ? 1 : 3);
+    mpz_clear (sm);
+  };
+  if (only_planner)
+    {
+      for (int k = 2; k < argc; k++)
+        planner_case ((unsigned) atoi (argv[k]));
+      printf ("%d cases, %d FAILED: %s\n", cases, fails,
+              fails ? "FAIL" : "ALL OK");
+      return fails != 0;
+    }
 
   /* recoding: the stream sums back to s */
   {
@@ -473,30 +518,9 @@ main (int argc, char **argv)
   }
   unsetenv ("GMPECM_EDW_KERNEL");
   /* planner's own choice */
-  for (unsigned bits : { 200u, 330u, 660u, 1000u, 1100u, 3000u })
-    {
-      if (bits > gpu_edw_max_bits ())
-        continue;
-      mpz_t a;
-      mpz_init (a);
-      do
-        {
-          rand_prime (p, bits / 2);
-          rand_prime (a, bits - bits / 2);
-          mpz_mul (N, p, a);
-        }
-      while (mpz_sizeinbase (N, 2) != bits);
-      mpz_clear (a);
-      unsigned nc = gpu_edw_default_curves (bits);
-      int w = gpu_edw_choose_w (bits, nc, 0);
-      snprintf (name, sizeof name, "planner %u bits (default %u curves)",
-                bits, nc);
-      mpz_t sm;
-      mpz_init (sm);
-      __ecm_compute_s (sm, bits > 1020 ? 200 : 1000, NULL);
-      run_case (name, N, nc, sm, w, -1, NULL, 3);
-      mpz_clear (sm);
-    }
+  for (unsigned bits : { 200u, 330u, 660u, 1000u, 1100u, 3000u, 8000u,
+                         16380u, 24572u })
+    planner_case (bits);
 
   printf ("%d cases, %d FAILED: %s\n", cases, fails, fails ? "FAIL" : "ALL OK");
   return fails != 0;

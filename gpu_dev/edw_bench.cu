@@ -660,6 +660,10 @@ main (int argc, char **argv)
     {
       unsigned dummy = 0;
       select_and_init_GPU (-1, &dummy, 0);
+      /* the benchmark's own tables would take the API's memory */
+      CK (cudaFree (gtab));
+      CK (cudaFree (gscr));
+      CK (cudaFree (gpts));
       char shape[32];
       snprintf (shape, sizeof shape, "1:%d", L);
       setenv ("GMPECM_EDW_KERNEL", shape, 1);
