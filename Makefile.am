@@ -60,6 +60,8 @@ if WANT_GPU
   libecm_la_SOURCES += gpu_stage2.cu gpu_ntt.cu gpu_kernels.cu \
                        gpu_rns.cu gpu_polyalg.cu gpu_roots.cu gpu_roots_solo.cu gpu_roots_solo1.cu gpu_roots_solo2.cu gpu_roots_solo3.cu gpu_roots_solo4.cu gpu_roots_team.cu gpu_s2poly.cu \
                        gpu_kset_00.cu gpu_kset_01.cu gpu_kset_02.cu gpu_kset_03.cu gpu_kset_04.cu gpu_kset_05.cu gpu_kset_06.cu gpu_kset_07.cu gpu_kset_08.cu gpu_kset_09.cu gpu_kset_10.cu gpu_kset_11.cu gpu_kset_12.cu gpu_kset_13.cu gpu_kset_14.cu gpu_kset_15.cu gpu_kset_16.cu gpu_kset_17.cu gpu_kset_18.cu gpu_kset_19.cu gpu_kset_20.cu gpu_kset_21.cu
+  # stand-in for the kernel track's gpu_edw.cu until it is merged
+  libecm_la_SOURCES += gpu_edw_stub.c
   libecm_la_LIBADD += $(CUDALIB)
   libecm_la_LDFLAGS += $(CUDALDFLAGS)
   ecm_LDFLAGS = $(CUDARPATH)
