@@ -1,8 +1,9 @@
-/* edw_bench.cu: speed prototype of a twisted Edwards stage 1 (solo, one
-   thread per curve, L limbs) against the production -param 2 / -param 3
-   Montgomery ladders (gpu_stage1_kernel.cuh), same binary, same curve
-   count, back to back.  Correct arithmetic, checked against GMP; no curve
-   families, no stage-2 hand-off.  Report: gpu_dev/EDW_PROTOTYPE.md.
+/* edw_bench.cu: twisted Edwards stage 1 (solo, one thread per curve, L
+   limbs) against the production -param 2 / -param 3 Montgomery ladders
+   (gpu_stage1_kernel.cuh), same binary, same curve count, back to back.
+   The Edwards kernels are the production ones (gpu_edw_kernel.cuh); the
+   a = 1 and extended-table variants are instantiated here only.  Report:
+   gpu_dev/EDW_PROTOTYPE.md (prototype), PERF_LOG.md entry F-K.
 
    nvcc -O3 -arch=sm_86 -std=c++17 -I.. -DL_=21 -Xcompiler -fopenmp \
         -o edw_bench_21 edw_bench.cu ../.libs/libecm.a -lgmp -lgomp
@@ -18,12 +19,12 @@
    the form that makes the addition cheapest:
      a = -1 extended: (Y-X, Y+X, 2dT, 2Z)   affine: (y-x, y+x, 2dxy)
      a = 1  extended: (X, Y, dT, Z)         affine: (x, y, dxy)
-   (affine: the GPU builds the extended points, the host normalises them by
-   a batched inversion; its GPU cost is estimated in the report).
-   Main kernel: per op, k doublings (dbl-2008-hwcd, 3M+4S; the one before an
-   addition also gives T, +1M) and one addition (add-2008-hwcd-3 for a = -1:
-   7M without T3, 6M with an affine entry; add-2008-hwcd for a = 1: 8M / 7M).
-   Value bounds: gpu_dev/edw_bounds.py.
+   (affine: the GPU builds the points, the host normalises them by a
+   batched inversion here; production does it on the GPU, gpu_edw.cu).
+   Value bounds: gpu_dev/edw_bounds.py.  The prototype's diagnostic
+   switches (EDW_PREFETCH, EDW_TABTEST, EDW_TPB, EDW_SYNC) are gone with
+   its private copy of the kernels (git 1426fea has them); -DGPU_EDW_MINB=k
+   sets the register cap.
 
    Env: CURVES (count; default = the -param 2 kernel's full-GPU count),
    TBITS (scalar bits per timing run; default from a target time). */
@@ -39,384 +40,31 @@
 #include <gmp.h>
 #include <omp.h>
 #include "gpu_stage1_kernel.cuh"
+#include "gpu_edw_kernel.cuh"
+#include "gpu_edw.h"
 
 #ifndef L_
 #define L_ 21
 #endif
-#ifndef EDW_MINB
-#define EDW_MINB 1
-#endif
-/* 1: the entry of an op's addition is copied into shared memory with
-   cp.async when its doublings start (the doublings hide the load); 0: the
-   addition reads it from global memory (__ldg) */
-#ifndef EDW_PREFETCH
-#define EDW_PREFETCH 0
-#endif
-/* threads per block of edw_stage1, and 1: __syncthreads () at every op, so
-   that the warps of a block stay in the same code region (doubling or
-   addition) */
-#ifndef EDW_TPB
-#define EDW_TPB GPU_TPB
-#endif
-#ifndef EDW_SYNC
-#define EDW_SYNC 0
-#endif
-/* diagnostic only (wrong results): every thread of a warp reads the entry
-   of the warp's first curve, i.e. the table loads hit L1 */
-#ifndef EDW_TABTEST
-#define EDW_TABTEST 0
-#endif
 
 extern "C" void __ecm_compute_s (mpz_t, unsigned long, int *);
+extern "C" int select_and_init_GPU (int, unsigned int *, int);
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
   fprintf (stderr, "%s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString (e_)); exit (1); } } while (0)
 
-template<int L>
-struct edw_const {
-  uint32_t N[L], N2[L], N4[L], one[L];
-};
-
-/* op word: bits 16-31 doublings before the addition, bit 13 no addition,
-   bit 12 negative digit, bits 0-11 table index (|digit| - 1) / 2 */
-#define OP_NOADD 0x2000u
-#define OP_NEG 0x1000u
-#define OP_IDX 0x0fffu
+#define OP_NOADD GPU_EDW_OP_NOADD
+#define OP_NEG GPU_EDW_OP_NEG
+#define OP_IDX GPU_EDW_OP_IDX
 
 typedef gm_group G;
-
-template<int L, bool SH = false>
-GM_DEV void ld_num (uint32_t (&r)[L], const uint32_t *p, uint32_t stride)
-{
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    r[k] = SH ? p[(size_t) k * stride] : __ldg (p + (size_t) k * stride);
-}
-template<int L>
-GM_DEV void st_num (uint32_t *p, uint32_t stride, const uint32_t (&r)[L])
-{
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    p[(size_t) k * stride] = r[k];
-}
-
-/* doubling, dbl-2008-hwcd (= dbl-2008-bbjlp without T): 4S + 3M, + 1M for
-   T when WANTT.  For a = -1 the factors F and H are both negated (F' = C -
-   G, H' = A + B), which negates all four coordinates: the same point. */
-template<int L, int A>
-GM_DEV void edw_dbl (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
-                     uint32_t (&Z)[L], uint32_t (&T)[L], bool wantT,
-                     const uint32_t (&N)[L], const uint32_t (&N2)[L],
-                     const uint32_t (&N4)[L], uint32_t np0)
-{
-  uint32_t a[L], b[L], s[L], z[L];
-  gm_sqr<L, true> (g, a, X, N, np0);           /* A = X^2 */
-  gm_sqr<L, true> (g, b, Y, N, np0);           /* B = Y^2 */
-  gm_add<L, true> (g, s, X, Y);
-  gm_sqr<L, true> (g, s, s, N, np0);           /* (X+Y)^2 */
-  gm_sqr<L, true> (g, z, Z, N, np0);           /* Z^2 */
-  gm_sub<L, true> (g, s, s, a, N2);
-  gm_sub<L, true> (g, s, s, b, N2);            /* E = 2XY */
-  gm_dbl<L, true> (g, z, z);                   /* C = 2Z^2 */
-  if constexpr (A == -1)
-    {
-      gm_add<L, true> (g, X, a, b);            /* H' = A + B */
-      gm_sub<L, true> (g, b, b, a, N2);        /* G = B - A */
-      gm_sub<L, true> (g, z, z, b, N2);        /* F' = C - G */
-    }
-  else
-    {
-      gm_sub<L, true> (g, X, a, b, N2);        /* H = A - B */
-      gm_add<L, true> (g, b, a, b);            /* G = A + B */
-      gm_sub<L, true> (g, z, b, z, N4);        /* F = G - C */
-    }
-  if (wantT)
-    gm_mul<L, true> (g, T, s, X, N, np0);      /* T3 = E H */
-  gm_mul<L, true> (g, Y, b, X, N, np0);        /* Y3 = G H */
-  gm_mul<L, true> (g, X, s, z, N, np0);        /* X3 = E F */
-  gm_mul<L, true> (g, Z, z, b, N, np0);        /* Z3 = F G */
-}
-
-/* Q += +-P_e, e = table entry (curve-interleaved, coordinate c limb k at
-   e[(c L + k) stride]).  a = -1: add-2008-hwcd-3, e = (Y-X, Y+X, 2dT, 2Z)
-   or affine (y-x, y+x, 2dxy) with D = 2 Z1; -P swaps e0, e1 and negates C
-   (i.e. swaps F and G).  a = 1: add-2008-hwcd (unified), e = (X, Y, dT, Z)
-   or (x, y, dxy); -P negates X2 and T2.  T3 only when WANTT3 (table
-   build): the main loop always doubles next.  The loaded number is the
-   second operand (one limb per row; ptxas streams the loads into the rows):
-   as the first operand instead, L = 21 timed slower (addition at 84 / 53 %
-   of the in-register product rate for affine / extended entries, against
-   92 / 61 %). */
-template<int L, int A, bool AFF, bool WANTT3, bool SH = false>
-GM_DEV void edw_add (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
-                     uint32_t (&Z)[L], uint32_t (&T)[L],
-                     const uint32_t *e, uint32_t stride, bool neg,
-                     const uint32_t (&N)[L], const uint32_t (&N2)[L],
-                     uint32_t np0)
-{
-  const size_t cs = (size_t) L * stride;
-  uint32_t t[L], u[L], v[L];
-  if constexpr (A == -1)
-    {
-      gm_sub<L, true> (g, u, Y, X, N2);        /* Y1 - X1 */
-      gm_add<L, true> (g, v, Y, X);            /* Y1 + X1 */
-      ld_num<L, SH> (t, e + (neg ? cs : 0), stride);
-      gm_mul<L, true> (g, X, u, t, N, np0);    /* A */
-      ld_num<L, SH> (t, e + (neg ? 0 : cs), stride);
-      gm_mul<L, true> (g, Y, v, t, N, np0);    /* B */
-      ld_num<L, SH> (t, e + 2 * cs, stride);
-      gm_mul<L, true> (g, u, T, t, N, np0);    /* C */
-      if constexpr (AFF)
-        gm_dbl<L, true> (g, v, Z);             /* D = 2 Z1 */
-      else
-        {
-          ld_num<L, SH> (t, e + 3 * cs, stride);
-          gm_mul<L, true> (g, v, Z, t, N, np0);  /* D */
-        }
-      gm_sub<L, true> (g, Z, Y, X, N2);        /* E = B - A */
-      gm_add<L, true> (g, Y, Y, X);            /* H = B + A */
-      if (!neg)
-        {
-          gm_sub<L, true> (g, X, v, u, N2);    /* F = D - C */
-          gm_add<L, true> (g, v, v, u);        /* G = D + C */
-        }
-      else
-        {
-          gm_add<L, true> (g, X, v, u);
-          gm_sub<L, true> (g, v, v, u, N2);
-        }
-      /* Z = E, X = F, v = G, Y = H */
-      if (WANTT3)
-        gm_mul<L, true> (g, T, Z, Y, N, np0);  /* T3 = E H */
-      gm_mul<L, true> (g, u, Z, X, N, np0);    /* X3 = E F */
-      gm_mul<L, true> (g, Z, X, v, N, np0);    /* Z3 = F G */
-      gm_mul<L, true> (g, Y, v, Y, N, np0);    /* Y3 = G H */
-#pragma unroll
-      for (int k = 0; k < L; k++)
-        X[k] = u[k];
-    }
-  else
-    {
-      ld_num<L, SH> (t, e, stride);
-      gm_mul<L, true> (g, u, X, t, N, np0);    /* A = X1 X2 */
-      gm_add<L, true> (g, X, X, Y);            /* X1 + Y1 */
-      ld_num<L, SH> (t, e + cs, stride);
-      gm_mul<L, true> (g, Y, Y, t, N, np0);    /* B = Y1 Y2 */
-      ld_num<L, SH> (v, e, stride);
-      if (!neg)
-        gm_add<L, true> (g, t, t, v);          /* X2 + Y2 */
-      else
-        gm_sub<L, true> (g, t, t, v, N2);      /* Y2 - X2 */
-      gm_mul<L, true> (g, X, X, t, N, np0);    /* P = (X1+Y1)(X2+Y2) */
-      ld_num<L, SH> (t, e + 2 * cs, stride);
-      gm_mul<L, true> (g, v, T, t, N, np0);    /* C = T1 dT2 */
-      if constexpr (!AFF)
-        {
-          ld_num<L, SH> (t, e + 3 * cs, stride);
-          gm_mul<L, true> (g, Z, Z, t, N, np0);  /* D = Z1 Z2 */
-        }
-      gm_sub<L, true> (g, X, X, Y, N2);        /* P - B */
-      if (!neg)
-        {
-          gm_sub<L, true> (g, X, X, u, N2);    /* E = P - A - B */
-          gm_sub<L, true> (g, Y, Y, u, N2);    /* H = B - A */
-          gm_sub<L, true> (g, t, Z, v, N2);    /* F = D - C */
-          gm_add<L, true> (g, Z, Z, v);        /* G = D + C */
-        }
-      else
-        {
-          gm_add<L, true> (g, X, X, u);
-          gm_add<L, true> (g, Y, Y, u);
-          gm_add<L, true> (g, t, Z, v);
-          gm_sub<L, true> (g, Z, Z, v, N2);
-        }
-      /* X = E, Y = H, t = F, Z = G */
-      if (WANTT3)
-        gm_mul<L, true> (g, T, X, Y, N, np0);
-      gm_mul<L, true> (g, X, X, t, N, np0);    /* X3 = E F */
-      gm_mul<L, true> (g, Y, Z, Y, N, np0);    /* Y3 = G H */
-      gm_mul<L, true> (g, Z, t, Z, N, np0);    /* Z3 = F G */
-    }
-}
-
-/* the precomputed form of an extended point: a = -1 (Y-X, Y+X, k T, 2Z),
-   a = 1 (X, Y, k T, Z), k = 2d / d */
-template<int L, int A>
-GM_DEV void edw_put_entry (const G &g, uint32_t *e, uint32_t stride,
-                           const uint32_t (&X)[L], const uint32_t (&Y)[L],
-                           const uint32_t (&Z)[L], const uint32_t (&T)[L],
-                           const uint32_t (&kd)[L], const uint32_t (&N)[L],
-                           const uint32_t (&N2)[L], uint32_t np0)
-{
-  const size_t cs = (size_t) L * stride;
-  uint32_t t[L];
-  if constexpr (A == -1)
-    {
-      gm_sub<L, true> (g, t, Y, X, N2);
-      st_num<L> (e, stride, t);
-      gm_add<L, true> (g, t, Y, X);
-      st_num<L> (e + cs, stride, t);
-      gm_mul<L, true> (g, t, T, kd, N, np0);
-      st_num<L> (e + 2 * cs, stride, t);
-      gm_dbl<L, true> (g, t, Z);
-      st_num<L> (e + 3 * cs, stride, t);
-    }
-  else
-    {
-      st_num<L> (e, stride, X);
-      st_num<L> (e + cs, stride, Y);
-      gm_mul<L, true> (g, t, T, kd, N, np0);
-      st_num<L> (e + 2 * cs, stride, t);
-      st_num<L> (e + 3 * cs, stride, Z);
-    }
-}
-
-/* Table build, one thread per curve.  pts: x, y, k (Montgomery form,
-   curve-interleaved, 3 numbers).  P_j = (2j+1) P for j < nent, by P_(j+1)
-   = P_j + 2P (2P in scr, precomputed form).  Extended: tab gets the
-   precomputed entries; affine (AFF): tab gets raw X, Y, Z (3 numbers per
-   entry) for the host to normalise.  state gets X, Y, Z of P_top. */
-template<int L, int A, bool AFF>
-__global__ void __launch_bounds__ (GPU_TPB)
-edw_build (const uint32_t * __restrict__ pts, uint32_t *tab, uint32_t *scr,
-           uint32_t *state, uint32_t nent, uint32_t top, uint32_t nc,
-           uint32_t np0, const edw_const<L> kc)
-{
-  G g;
-  g.init (1);
-  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t cs = (size_t) L * nc;
-  uint32_t N[L], N2[L], N4[L], X[L], Y[L], Z[L], T[L], kd[L];
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    {
-      N[k] = kc.N[k];
-      N2[k] = kc.N2[k];
-      N4[k] = kc.N4[k];
-    }
-  ld_num<L> (X, pts + i, nc);
-  ld_num<L> (Y, pts + cs + i, nc);
-  ld_num<L> (kd, pts + 2 * cs + i, nc);
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    Z[k] = kc.one[k];
-  gm_mul<L, true> (g, T, X, Y, N, np0);
-  {
-    uint32_t X2[L], Y2[L], Z2[L], T2[L];
-#pragma unroll
-    for (int k = 0; k < L; k++)
-      {
-        X2[k] = X[k]; Y2[k] = Y[k]; Z2[k] = Z[k];
-      }
-    edw_dbl<L, A> (g, X2, Y2, Z2, T2, true, N, N2, N4, np0);
-    edw_put_entry<L, A> (g, scr + i, nc, X2, Y2, Z2, T2, kd, N, N2, np0);
-  }
-  const uint32_t ne = AFF ? 3 : 4;
-#pragma unroll 1
-  for (uint32_t j = 0; j < nent; j++)
-    {
-      uint32_t *e = tab + (size_t) j * ne * cs + i;
-      if (AFF)
-        {
-          st_num<L> (e, nc, X);
-          st_num<L> (e + cs, nc, Y);
-          st_num<L> (e + 2 * cs, nc, Z);
-        }
-      else
-        edw_put_entry<L, A> (g, e, nc, X, Y, Z, T, kd, N, N2, np0);
-      if (j == top)
-        {
-          st_num<L> (state + i, nc, X);
-          st_num<L> (state + cs + i, nc, Y);
-          st_num<L> (state + 2 * cs + i, nc, Z);
-        }
-      if (j + 1 < nent)
-        edw_add<L, A, false, true> (g, X, Y, Z, T, scr + i, nc, false, N, N2,
-                                    np0);
-    }
-}
-
-/* Stage 1: nops ops of the shared digit stream; state X, Y, Z per curve
-   (curve-interleaved), tab as made by edw_build (+ host for AFF). */
-template<int L, int A, bool AFF>
-__global__ void __launch_bounds__ (EDW_TPB, EDW_MINB)
-edw_stage1 (const uint32_t * __restrict__ ops, uint32_t nops,
-            uint32_t * __restrict__ state, const uint32_t * __restrict__ tab,
-            uint32_t nc, uint32_t np0, const edw_const<L> kc)
-{
-  G g;
-  g.init (1);
-  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t cs = (size_t) L * nc;
-  const uint32_t ne = AFF ? 3 : 4;
-#if EDW_PREFETCH
-  extern __shared__ uint32_t edw_smem[];   /* ne L GPU_TPB words */
-  uint32_t *sp = edw_smem + threadIdx.x;
-  const uint32_t sa = (uint32_t) __cvta_generic_to_shared (sp);
-#endif
-  uint32_t N[L], N2[L], N4[L], X[L], Y[L], Z[L], T[L];
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    {
-      N[k] = kc.N[k];
-      N2[k] = kc.N2[k];
-      N4[k] = kc.N4[k];
-      X[k] = state[k * nc + i];
-      Y[k] = state[cs + k * nc + i];
-      Z[k] = state[2 * cs + k * nc + i];
-      T[k] = 0;
-    }
-#pragma unroll 1
-  for (uint32_t o = 0; o < nops; o++)
-    {
-      const uint32_t c = ops[o];
-      const uint32_t nd = c >> 16;
-      const bool add = !(c & OP_NOADD);
-      if (EDW_SYNC)
-        __syncthreads ();
-      const uint32_t *e = tab + (size_t) (c & OP_IDX) * ne * cs
-                          + (EDW_TABTEST ? (i & ~31u) : i);
-#if EDW_PREFETCH
-      if (add)
-        {
-#pragma unroll
-          for (uint32_t q = 0; q < ne * L; q++)
-            asm volatile ("cp.async.ca.shared.global [%0], [%1], 4;"
-                          :: "r" (sa + q * EDW_TPB * 4), "l" (e + (size_t) q * nc)
-                          : "memory");
-          asm volatile ("cp.async.commit_group;" ::: "memory");
-        }
-#endif
-#pragma unroll 1
-      for (uint32_t j = 0; j < nd; j++)
-        edw_dbl<L, A> (g, X, Y, Z, T, add && j + 1 == nd, N, N2, N4, np0);
-      if (add)
-        {
-#if EDW_PREFETCH
-          asm volatile ("cp.async.wait_group 0;" ::: "memory");
-          edw_add<L, A, AFF, false, true> (g, X, Y, Z, T, sp, EDW_TPB,
-                                           (c & OP_NEG) != 0, N, N2, np0);
-#else
-          edw_add<L, A, AFF, false> (g, X, Y, Z, T, e, nc, (c & OP_NEG) != 0,
-                                     N, N2, np0);
-#endif
-        }
-    }
-#pragma unroll
-  for (int k = 0; k < L; k++)
-    {
-      state[k * nc + i] = X[k];
-      state[cs + k * nc + i] = Y[k];
-      state[2 * cs + k * nc + i] = Z[k];
-    }
-}
 
 /* in-register product / squaring rate (the multiply roofline): 2 per
    iteration, numbers < 2N stay < 2N */
 template<int L, bool SQR>
 __global__ void __launch_bounds__ (GPU_TPB)
 edw_mulrate (uint32_t *d, uint32_t iters, uint32_t nc, uint32_t np0,
-             const edw_const<L> kc)
+             const gpu_edw_const kc)
 {
   G g;
   g.init (1);
@@ -601,12 +249,8 @@ median3 (std::vector<double> v)
   return v[v.size () / 2];
 }
 
-typedef void (*stage1_fn) (const uint32_t *, uint32_t, uint32_t *,
-                           const uint32_t *, uint32_t, uint32_t,
-                           const edw_const<L_>);
-typedef void (*build_fn) (const uint32_t *, uint32_t *, uint32_t *,
-                          uint32_t *, uint32_t, uint32_t, uint32_t, uint32_t,
-                          const edw_const<L_>);
+typedef gpu_edw_s1_fn stage1_fn;
+typedef gpu_edw_build_fn build_fn;
 
 static void
 kinfo (const char *name, const void *fn, size_t sm = 0, int tpb = GPU_TPB)
@@ -620,12 +264,6 @@ kinfo (const char *name, const void *fn, size_t sm = 0, int tpb = GPU_TPB)
   CK (cudaOccupancyMaxActiveBlocksPerMultiprocessor (&b, fn, tpb, sm));
   printf ("KERNEL L=%d %-22s regs %3d  local %4zu B  smem %6zu B  blocks/SM %d"
           " x %d threads\n", L_, name, fa.numRegs, fa.localSizeBytes, sm, b, tpb);
-}
-/* dynamic shared memory of edw_stage1 (the prefetched entry) */
-static size_t
-edw_smem_bytes (int aff)
-{
-  return EDW_PREFETCH ? (size_t) (aff ? 3 : 4) * L_ * EDW_TPB * 4 : 0;
 }
 
 int
@@ -650,19 +288,18 @@ main (int argc, char **argv)
   auto p2fn = gpu_stage1_kernel<L_, true, 12>;
   auto p3fn = gpu_stage1_kernel<L_, true, 3>;
   stage1_fn efn[2][2] = {
-    { edw_stage1<L_, -1, false>, edw_stage1<L_, -1, true> },
-    { edw_stage1<L_, 1, false>, edw_stage1<L_, 1, true> } };
+    { edw_stage1_kernel<L_, true, -1, false>, edw_stage1_kernel<L_, true, -1, true> },
+    { edw_stage1_kernel<L_, true, 1, false>, edw_stage1_kernel<L_, true, 1, true> } };
   build_fn bfn[2][2] = {
-    { edw_build<L_, -1, false>, edw_build<L_, -1, true> },
-    { edw_build<L_, 1, false>, edw_build<L_, 1, true> } };
+    { edw_build_kernel<L_, true, -1, true, false>, edw_build_kernel<L_, true, -1, false, true> },
+    { edw_build_kernel<L_, true, 1, true, false>, edw_build_kernel<L_, true, 1, false, true> } };
   const char *ename[2][2] = { { "edw a=-1 ext", "edw a=-1 aff" },
                               { "edw a=+1 ext", "edw a=+1 aff" } };
   kinfo ("param2 ladder", (const void *) p2fn);
   kinfo ("param3 ladder", (const void *) p3fn);
   for (int ai = 0; ai < 2; ai++)
     for (int f = 0; f < 2; f++)
-      kinfo (ename[ai][f], (const void *) efn[ai][f], edw_smem_bytes (f),
-             EDW_TPB);
+      kinfo (ename[ai][f], (const void *) efn[ai][f]);
   kinfo ("edw build a=-1", (const void *) bfn[0][0]);
   kinfo ("mulrate mul", (const void *) edw_mulrate<L_, false>);
   kinfo ("mulrate sqr", (const void *) edw_mulrate<L_, true>);
@@ -676,9 +313,8 @@ main (int argc, char **argv)
   nc = (nc + 255) / 256 * 256;   /* whole blocks of 128 and of 256 */
   const uint32_t gblocks = nc / GPU_TPB;
   printf ("L=%d curves %u (param-2 kernel: %d blocks/SM x %d SMs x %d); "
-          "EDW_PREFETCH %d EDW_MINB %d EDW_TABTEST %d EDW_TPB %d EDW_SYNC %d\n",
-          L, nc, blocks, sms, GPU_TPB, EDW_PREFETCH, EDW_MINB, EDW_TABTEST,
-          EDW_TPB, EDW_SYNC);
+          "edw kernel: %d blocks/SM\n", L, nc, blocks, sms, GPU_TPB,
+          gpu_edw_minb<L_, true>::value);
 
   gmp_randstate_t rs;
   gmp_randinit_default (rs);
@@ -696,11 +332,14 @@ main (int argc, char **argv)
   mpz_invert (Rinv, Rm, N);
   mpz_mod (Rm, Rm, N);
   const uint32_t np0 = gpu_find_np0 (N);
-  edw_const<L_> kc;
+  gpu_edw_const kc;
+  memset (&kc, 0, sizeof (kc));
   gpu_to_limbs (kc.N, L, N);
   mpz_mul_2exp (t, N, 1); gpu_to_limbs (kc.N2, L, t);
   mpz_mul_2exp (t, N, 2); gpu_to_limbs (kc.N4, L, t);
-  gpu_to_limbs (kc.one, L, Rm);
+  uint32_t hone[2 * L_];
+  gpu_to_limbs (hone, L, N);
+  gpu_to_limbs (hone + L, L, Rm);
   gpu_s1_const pc = {};
   gpu_to_limbs (pc.N, L, N);
   mpz_mul_2exp (t, N, 1); gpu_to_limbs (pc.N2, L, t);
@@ -776,8 +415,8 @@ main (int argc, char **argv)
   CK (cudaMalloc (&gstate, (size_t) 3 * L * nc * 4));
   CK (cudaMalloc (&gdata, (size_t) 4 * L * nc * 4));
   CK (cudaMalloc (&gdd, (size_t) L * nc * 4));
-  CK (cudaMalloc (&gN, L * 4));
-  CK (cudaMemcpy (gN, kc.N, L * 4, cudaMemcpyHostToDevice));
+  CK (cudaMalloc (&gN, 2 * L * 4));   /* N, then R mod N */
+  CK (cudaMemcpy (gN, hone, 2 * L * 4, cudaMemcpyHostToDevice));
   std::vector<uint32_t> sw ((s_nbits + 31) / 32, 0);
   mpz_export (sw.data (), NULL, -1, 4, 0, 0, s);
   CK (cudaMalloc (&gs, sw.size () * 4));
@@ -836,8 +475,8 @@ main (int argc, char **argv)
         size_t e = o + 1;
         while (e < o1 && st.dbl_before[e] - st.dbl_before[o] < chunk)
           e++;
-        fn<<<nc / EDW_TPB, EDW_TPB, edw_smem_bytes (aff)>>> (gops + o, (uint32_t) (e - o),
-                                                  gstate, gtab, nc, np0, kc);
+        fn<<<nc / GPU_TPB, GPU_TPB>>> (gops + o, (uint32_t) (e - o),
+                                       gstate, gtab, nc, gN, np0, 1, kc);
         o = e;
       }
     CK (cudaEventRecord (e1));
@@ -859,8 +498,8 @@ main (int argc, char **argv)
     CK (cudaMemcpy (gpts, pts[ai].data (), pts[ai].size () * 4,
                     cudaMemcpyHostToDevice));
     CK (cudaEventRecord (e0));
-    bfn[ai][aff]<<<gblocks, GPU_TPB>>> (gpts, gtab, gscr, gstate, nent, top, nc,
-                                        np0, kc);
+    bfn[ai][aff]<<<gblocks, GPU_TPB>>> (gpts, gtab, gscr, gstate, NULL, nent,
+                                        top, nc, gN, gN + L, np0, 1, kc);
     CK (cudaEventRecord (e1));
     CK (cudaGetLastError ());
     double ms = elapsed ();

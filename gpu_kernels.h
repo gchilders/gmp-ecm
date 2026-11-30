@@ -47,6 +47,36 @@ typedef void (*gpu_s2_norm_fn) (uint32_t *, uint32_t, uint32_t *,
                                 const uint32_t *, uint32_t, uint32_t,
                                 uint32_t, uint32_t);
 
+/* Edwards stage 1 (gpu_edw.cu, kernels gpu_edw_kernel.cuh): N, 2N, 4N of
+   the solo kernels by value (constant bank, like gpu_s1_const); the
+   distributed kernels read N from global memory. */
+struct gpu_edw_const {
+  uint32_t N[GPU_SOLO_MAX_L];
+  uint32_t N2[GPU_SOLO_MAX_L];
+  uint32_t N4[GPU_SOLO_MAX_L];
+};
+typedef void (*gpu_edw_s1_fn) (const uint32_t *, uint32_t, uint32_t *,
+                               const uint32_t *, uint32_t, const uint32_t *,
+                               uint32_t, uint32_t, gpu_edw_const);
+typedef void (*gpu_edw_build_fn) (const uint32_t *, uint32_t *, uint32_t *,
+                                  uint32_t *, uint32_t *, uint32_t, uint32_t,
+                                  uint32_t, const uint32_t *,
+                                  const uint32_t *, uint32_t, uint32_t,
+                                  gpu_edw_const);
+typedef void (*gpu_edw_tree_fn) (int, uint32_t *, uint32_t, uint32_t *,
+                                 uint32_t, const uint32_t *, uint32_t,
+                                 uint32_t, gpu_edw_const);
+typedef void (*gpu_edw_norm_fn) (uint32_t *, const uint32_t *,
+                                 const uint32_t *, uint32_t, uint32_t,
+                                 const uint32_t *, uint32_t, uint32_t,
+                                 gpu_edw_const);
+struct gpu_edw_fns {
+  gpu_edw_s1_fn s1;          /* the op stream */
+  gpu_edw_build_fn build;    /* table of odd multiples */
+  gpu_edw_tree_fn tree;      /* product tree for the batched inversion */
+  gpu_edw_norm_fn norm;      /* affine entries */
+};
+
 struct gpu_kernel_set {
   gpu_s1_fn s1;          /* -param 3 (the default) */
   gpu_s1_fn s1_gen;      /* -param 1 and 2: solo and distributed shapes
@@ -54,6 +84,8 @@ struct gpu_kernel_set {
   gpu_s2_setup_fn s2_setup;
   gpu_s2_norm_fn s2_norm;
   gpu_s2_main_fn s2_main;
+  gpu_edw_fns edw;       /* Edwards stage 1: solo and distributed L >= 2
+                            (all NULL with GPU_NO_EDW or for wide shapes) */
 };
 
 struct gpu_kernel_table {
