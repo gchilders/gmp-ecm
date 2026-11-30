@@ -80,10 +80,11 @@ checkcode $? 14
 echo "2^349-1" | $ECM -sigma 3:279 587 0
 checkcode $? 6
 
-# test default param: -param 2 on the GPU
+# test default param: -param 2 on the GPU (a random sigma: some of the 32
+# curves may find 2^349-1's 41-bit factor, exit code 6)
 echo "2^349-1" | $ECM 587 0 > test.gpuecm.out
-checkcode $? 0
-if ! grep -q "sigma=2:" test.gpuecm.out
+rc=$?
+if [ $rc != 0 ] && [ $rc != 6 ] || ! grep -q "sigma=2:" test.gpuecm.out
 then
   echo "############### ERROR ###############"
   echo "Expected -param 2 curves by default"
