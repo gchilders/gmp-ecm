@@ -16,6 +16,10 @@
 #   old  the defaults before: -param 3 curves (sigma 3:1000) and the CPU's
 #        choice of S (choose_S); the GPU run is given the S that the CPU
 #        run printed
+#   edw  -param 4 (Edwards stage 1 on the GPU, opt-in): bench.py's sigma
+#        4:1000 save (the Montgomery x of the Edwards result) and the GPU's
+#        own S, as "new"; the CPU run takes the residues as Montgomery
+#        curves (ecm.c's -param 4)
 # EXTRA: more ecm options for both runs (e.g. "-dickson 3"); an S given
 # there is used by both runs in either mode.
 set -e
@@ -40,6 +44,7 @@ for mode in $MODES; do
   case $mode in
     new) param=2 ;;
     old) param=3 ;;
+    edw) param=4 ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
   esac
   case " $EXTRA " in
@@ -57,7 +62,7 @@ with open(src) as fi, open('$f', 'w') as fo:
     for i, line in zip(range($n), fi):
         fo.write(rebase_save.rebase(line, $B1))
 "
-    if [ "$mode" = new ] || [ -n "$given" ]; then
+    if [ "$mode" != old ] || [ -n "$given" ]; then
       $lock $ECM -gpu $EXTRA -v -v -v -resume $f $B1 > $tmp/gout || true
       s=""
       [ -z "$given" ] && s=$(sflag $tmp/gout)

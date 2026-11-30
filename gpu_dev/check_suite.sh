@@ -6,15 +6,18 @@
 #            60-300 digits and forced kernel shapes) equal to the CPU's
 #            ecm -param 3 residues; the same for -gpu -param 2 and 1,
 #            resumed -param 2 / 1 batches, and the -gpu default (no
-#            -param: -param 2 curves, random sigma)               (~2 min)
+#            -param: -param 2 curves, random sigma); -param 4 (Edwards)
+#            residues against the CPU's, a resumed batch, factors met
+#            while making the curves                              (~3 min)
 #  planted   planted ~25-digit factors found by -gpu end to end in stage 1,
 #            in stage 2 (polynomial) and in stage 2 (-gpubsgs), as
 #            recorded in gpu_dev/check/planted.tsv, and for -param 2 / 1
-#            in planted_p2.tsv / planted_p1.tsv                   (~1.5 min)
-#  products  check_products.sh on a few cells, in both of its modes: the
-#            -gpu defaults (-param 2, the GPU's own Brent-Suyama degree)
-#            and the old ones (-param 3, the CPU's choice of S): GPU
-#            stage-2 values equal to the CPU's                  (~45 s)
+#            in planted_p2.tsv / planted_p1.tsv / planted_p4.tsv  (~2 min)
+#  products  check_products.sh on a few cells, in its three modes: the
+#            -gpu defaults (-param 2, the GPU's own Brent-Suyama degree),
+#            the old ones (-param 3, the CPU's choice of S) and -param 4
+#            (Edwards stage 1): GPU stage-2 values equal to the CPU's
+#                                                               (~70 s)
 #  gpuecm    the repository's test.gpuecm                   (~3 min)
 #
 # Default: all four (~5 min).  ECM=path overrides the binary (./ecm).
@@ -41,10 +44,10 @@ fi
 case " $what " in
   *" products "*)
     t0=$(date +%s)
-    if LOCK=$GPU_LOCK MODES="new old" gpu_dev/check_products.sh \
+    if LOCK=$GPU_LOCK MODES="new old edw" gpu_dev/check_products.sh \
          60:3e6:4 155:3e6:2 300:11e6:2 > gpu_dev/bench/work/products.log 2>&1
     then
-      echo "ok   check_products new + old defaults, 3 cells ($(( $(date +%s) - t0 )) s)"
+      echo "ok   check_products new + old defaults + -param 4, 3 cells ($(( $(date +%s) - t0 )) s)"
     else
       echo "FAIL check_products (log: gpu_dev/bench/work/products.log)"
       rc=1

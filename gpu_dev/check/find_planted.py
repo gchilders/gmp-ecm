@@ -18,6 +18,14 @@ Environment: PARAM=1 or 2 does the same for -param 1 / 2 (same composites,
 sigmas of that parametrization; writes planted_pPARAM.tsv; SIZES, e.g.
 "60:0 155:1 300:1", picks sizes and whether to find a bsgs case);
 GPU_LOCK=FILE holds flock FILE around every GPU run.
+PARAM=4 (-param 4, Edwards curves) finds the sigmas with the CPU reference
+instead of GPU batches: planted_p4.gp computes the order of each curve's
+starting point mod p (PARI point counting on the curves of edwards.c), so
+a stage-1 finder is a curve whose order divides s(B1) and a stage-2 finder
+one whose order is such a number times one prime q <= 100 B1 (found by the
+polynomial and the BSGS stage 2 alike); each is then confirmed with the
+CPU's ecm -param 4 as above.  The windows of 32 sigmas hold no stage-1
+finder.
 """
 import os, random, re, subprocess, sys
 import gmpy2
@@ -45,6 +53,60 @@ def gpu_finds(out, step):
         % (step, PARAM), out)]
 
 
+def p4_scan(p, k0, n):
+    """(stage-1 finders, {sigma: q} stage-2 finders with q <= 100 B1) among
+    k0 .. k0+n-1, from planted_p4.gp"""
+    g = subprocess.run(["gp", "-q", "-D", "parisizemax=1000000000",
+                        os.path.join(HERE, "planted_p4.gp")],
+                       input="p4scan(%d, %d, %d, %d, %d)\n"
+                       % (p, B1, 100 * B1, k0, n), text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    s1, s2 = [], {}
+    for line in g.stdout.split("\n"):
+        f = line.split()
+        if len(f) >= 2 and f[1] == "1":
+            s1.append(int(f[0]))
+        elif len(f) == 3 and f[1] == "2":
+            s2[int(f[0])] = int(f[2])
+    return s1, s2
+
+
+def p4_rows(d, n, p, bsgs):
+    """the rows of one size for PARAM=4 (CPU reference search)"""
+    s1, s2, k0 = [], {}, 1000
+    while True:
+        a, b = p4_scan(p, k0, 2000)
+        s1 += a
+        s2.update(b)
+        k0 += 2000
+        win = None
+        for w0 in range(1000, k0 - W, W):
+            if any(w0 <= s < w0 + W for s in s1):
+                continue
+            c = [s for s in sorted(s2) if w0 <= s < w0 + W]
+            if c:
+                win = (w0, c[0])
+                break
+        if s1 and win:
+            break
+        assert k0 < 100000, "no finders for c%d" % d
+    print("c%d: stage-1 finders %s, stage-2 window %d sigma %d (q = %d)"
+          % (d, s1[:5], win[0], win[1], s2[win[1]]), file=sys.stderr)
+    cpu = ecm(["-param", "4", "-sigma", "4:%d" % s1[0], str(B1), "0"], n)
+    assert re.search(r"Factor found in step 1: %d" % p, cpu), cpu
+    rows = [(d, n, p, B1, s1[0], s1[0], 1, "step1")]
+    w0, s = win
+    c = ecm(["-param", "4", "-sigma", "4:%d" % s, "-ntt", str(B1)], n)
+    assert re.search(r"Factor found in step 2: %d" % p, c), c
+    rows.append((d, n, p, B1, w0, s, 2, "poly"))
+    if bsgs:
+        c = ecm(["-param", "4", "-sigma", "4:%d" % s, "-power", "1", str(B1),
+                 str(100 * B1)], n)
+        assert re.search(r"Factor found in step 2: %d" % p, c), c
+        rows.append((d, n, p, B1, w0, s, 2, "bsgs"))
+    return rows
+
+
 def main():
     rng = random.Random(4242)
     rows = []
@@ -64,6 +126,9 @@ def main():
         if want and d not in want:
             continue
         bsgs = want.get(d, bsgs)
+        if PARAM == 4:
+            rows += p4_rows(d, n, p, bsgs)
+            continue
         # stage-1 finders in one full default batch from sigma 1000
         # (more batches until there is one; ncur = sigmas covered)
         s1, ncur = [], 0

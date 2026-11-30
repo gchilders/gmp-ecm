@@ -14,10 +14,20 @@
  (a'') the -gpu default (no -param, no sigma): the curves must be -param 2
      ones (PARAM=2 in the save file, "sigma=2:" printed) whose residues equal
      the CPU's ecm -param 2 at the save file's sigmas.
+ (a4) -param 4 (Edwards stage 1, opt-in): GPU residues (the Montgomery x
+     of the Edwards result) against the CPU's ecm -param 4 (Montgomery
+     stage 1) at 60-300 digits, default and 32-curve batches (and forced
+     shapes where the build has them, EDW_SHAPES below); a batch resumed
+     from B1/2 (continued on the -param 2 ladder); curve making that meets
+     a factor (N = 1000003 * c60, the multiples of Q pass through the
+     point at infinity mod 1000003) and a tiny factor found by every curve
+     in stage 1 (N = 1009 * c60): the GPU's finders = the CPU's, sigma by
+     sigma.
  (b) planted factors (planted.tsv, from find_planted.py): a GPU batch of 32
      curves from the window start must report p found in the given step
      by the given sigma; "bsgs" rows run with -gpubsgs.  planted_p2.tsv /
-     planted_p1.tsv: the same with -param 2 / 1 (PARAM=2 find_planted.py).
+     planted_p1.tsv / planted_p4.tsv: the same with -param 2 / 1 / 4
+     (PARAM=2 find_planted.py; PARAM=4 finds them with the CPU reference).
 Exit status 1 on any failure.  Environment: ECM (default ./ecm), GPU_LOCK
 (a lock file: every GPU run holds flock on it).
 """
@@ -114,7 +124,11 @@ def check_residues(tmp):
 
 def check_residues_param(tmp, param):
     """-param 1 / 2: GPU residues against the CPU's, as check_residues"""
-    if param == 2:
+    if param == 4:
+        cases = [(d, None, None) for d in (60, 100, 155, 200, 250, 270, 300)]
+        cases += [(d, None, 32) for d in (60, 155, 200, 300)]
+        cases += [(d, None, 32, sh) for d, sh in EDW_SHAPES]
+    elif param == 2:
         cases = [(60, None, None), (155, None, None), (300, None, None),
                  (60, None, 32), (200, None, 32), (270, None, 32),
                  (155, "1:18", 32), (200, "1:22", 32), (100, "1:13", 32),
@@ -124,7 +138,12 @@ def check_residues_param(tmp, param):
         cases = [(155, None, None), (100, None, 32), (250, None, 32),
                  (200, "1:22", 32), (300, "4", 32)]
     cpu_cache = {}
-    for d, shape, curves in cases:
+    for case in cases:
+        d, shape, curves = case[:3]
+        env = {"GMPECM_GPU_KERNEL": shape} if shape else None
+        if len(case) > 3:
+            shape = case[3]
+            env = {EDW_SHAPE_ENV: shape}
         n_txt = open(os.path.join(BENCH, "c%d" % d)).read()
         n = int(n_txt)
         g = os.path.join(tmp, "g%d_p%d.save" % (d, param))
@@ -133,8 +152,10 @@ def check_residues_param(tmp, param):
         out = ecm(["-gpu", "-v"] + (["-gpucurves", str(curves)] if curves
                                     else [])
                   + ["-sigma", "%d:1000" % param, "-save", g, str(B1), "0"],
-                  n_txt, {"GMPECM_GPU_KERNEL": shape} if shape else None)
+                  n_txt, env)
         m = re.search(r"GPU: (\d+-bit arithmetic \(TPI=\d+, L=\d+\))", out)
+        if param == 4:
+            m = re.search(EDW_SHAPE_RE, out)
         used = m.group(1) if m else "?"
         if not os.path.exists(g):
             fails.append("residues -param %d c%d %s: no GPU save file\n%s"
@@ -158,7 +179,7 @@ def check_residues_param(tmp, param):
             fails.append("residues -param %d c%d shape=%s curves=%s"
                          % (param, d, shape, curves))
     # resumed: GPU save at B1/2, GPU -resume to B1, against the CPU at B1
-    for d in ((155, 300) if param == 2 else (200,)):
+    for d in ((155, 300) if param in (2, 4) else (200,)):
         n_txt = open(os.path.join(BENCH, "c%d" % d)).read()
         n = int(n_txt)
         g0 = os.path.join(tmp, "r%d_p%d.save" % (d, param))
@@ -179,6 +200,47 @@ def check_residues_param(tmp, param):
             "ok  " if ok else "FAIL", param, d, B1 // 2, B1))
         if not ok:
             fails.append("resumed -param %d c%d\n%s" % (param, d, out[-1500:]))
+
+
+# forced Edwards kernel shapes (size, GMPECM_EDW_KERNEL=TPI[:L]): solo odd
+# and even L, distributed TPI 2..32 (gpu_edw.cu edw_plan), and how the -v
+# output names the shape used
+EDW_SHAPES = [(155, "1:18"), (200, "1:22"), (100, "1:13"), (300, "1:32"),
+              (200, "4"), (300, "8:4"), (300, "32:2"), (60, "2:4")]
+EDW_SHAPE_ENV = "GMPECM_EDW_KERNEL"
+EDW_SHAPE_RE = (r"GPU: Edwards stage 1, (\d+-bit arithmetic \(TPI=\d+, "
+                r"L=\d+\))")
+
+
+def gpu_finders(out, step, param):
+    return sorted((int(f), int(s)) for f, s in re.findall(
+        r"GPU: factor (\d+) found in Step %d with curve \d+ "
+        r"\(-sigma %d:(\d+)\)" % (step, param), out))
+
+
+def check_setup_p4(tmp):
+    """-param 4: factors met while making the curves, and a tiny factor
+    found by every curve in stage 1: GPU finders = CPU finders"""
+    c60 = int(open(os.path.join(BENCH, "c60")).read())
+    for p, k0, b1, what in ((1000003, 250236, 10, "curve making"),
+                            (1009, 5000, 10000, "tiny factor, stage 1")):
+        n = p * c60
+        out = ecm(["-gpu", "-gpucurves", "32", "-sigma", "4:%d" % k0, str(b1),
+                   "0"], "%d\n" % n)
+        g = [s for f, s in gpu_finders(out, 1, 4) if f == p]
+        c = []
+        for k in range(k0, k0 + 32):
+            o = ecm(["-param", "4", "-sigma", "4:%d" % k, str(b1), "0"],
+                    "%d\n" % n)
+            if re.search(r"Factor found in step 1: %d\b" % p, o):
+                c.append(k)
+        ok = g == c and len(c) > 0
+        print("%s -param 4 %s: N = %d * c60, sigma 4:%d.., B1=%d: GPU %d "
+              "finders, CPU %d" % ("ok  " if ok else "FAIL", what, p, k0, b1,
+                                   len(g), len(c)))
+        if not ok:
+            fails.append("-param 4 %s: GPU %s CPU %s\n%s"
+                         % (what, g, c, out[-1500:]))
 
 
 def check_residues_default(tmp):
@@ -223,7 +285,7 @@ def cpu_x(tmp, d, s, param, b1, n_txt):
 
 def check_planted():
     for name, param in (("planted.tsv", 3), ("planted_p2.tsv", 2),
-                        ("planted_p1.tsv", 1)):
+                        ("planted_p1.tsv", 1), ("planted_p4.tsv", 4)):
         if os.path.exists(os.path.join(HERE, name)):
             check_planted_file(name, param)
 
@@ -262,6 +324,8 @@ def main():
             check_residues_param(tmp, 2)
             check_residues_param(tmp, 1)
             check_residues_default(tmp)
+            check_residues_param(tmp, 4)
+            check_setup_p4(tmp)
         if "planted" in what:
             check_planted()
     print("check: %d failure(s), %.0f s" % (len(fails), time.monotonic() - t0))
