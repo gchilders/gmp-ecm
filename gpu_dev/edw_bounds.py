@@ -3,6 +3,13 @@
 # Edwards stage-1 prototype (gpu_dev/edw_bench.cu), in the lazy
 # representation of gpu_mont.cuh: R = 2^(32L) >= 16N, nothing is ever
 # reduced below N.  Run it; an assert fails if a constraint can break.
+# The production kernels (gpu_edw_kernel.cuh) compute the same products
+# and sums in every layout (the rolled loops only reorder them and swap
+# the two factors of some products, which the bounds do not depend on);
+# their normalised table entries are reduced below N (edw_norm_kernel),
+# as the "affine" case below assumes, and the normalisation's own products
+# (X Q, Y Q, Z Q with Q < 2N, then x y and k x y with x, y, k < N) stay
+# far inside the product rule.
 #
 # Rules (as for gpu_dev/ladder_bounds.py):
 #   product  x*y/R + N  ->  x*y/16 + 1      (multiplicand x < R - N = 15N:

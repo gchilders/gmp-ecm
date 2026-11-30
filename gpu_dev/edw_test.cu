@@ -35,6 +35,7 @@
 extern "C" void __ecm_compute_s (mpz_t, unsigned long, int *);
 extern "C" int select_and_init_GPU (int, unsigned int *, int);
 extern "C" void __ecm_set_verbose (int);
+extern "C" FILE *__ecm_stdout, *__ecm_stderr;   /* libecm's output streams */
 static int verb = 0;   /* EDW_VERBOSE=1: the API's -v output */
 
 static gmp_randstate_t rs;
@@ -330,6 +331,8 @@ main (int argc, char **argv)
   if (getenv ("EDW_VERBOSE"))
     {
       verb = 2;   /* OUTPUT_VERBOSE */
+      __ecm_stdout = stdout;
+      __ecm_stderr = stderr;
       __ecm_set_verbose (2);
     }
   /* "planner BITS...": only the planner's own choice at these sizes */
@@ -365,7 +368,8 @@ main (int argc, char **argv)
               bits, nc);
     mpz_t sm;
     mpz_init (sm);
-    __ecm_compute_s (sm, bits > 8000 ? 30 : bits > 1020 ? 200 : 1000, NULL);
+    __ecm_compute_s (sm, getenv ("EDW_B1") ? atol (getenv ("EDW_B1"))
+                         : bits > 8000 ? 30 : bits > 1020 ? 200 : 1000, NULL);
     run_case (name, N, nc, sm, w, -1, NULL, bits > 8000 ? 1 : 3);
     mpz_clear (sm);
   };
