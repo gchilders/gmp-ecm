@@ -37,6 +37,9 @@ void GPU_KSET_NAME (GPU_KSET) (gpu_kernel_table *) {}
 
 #include "gpu_stage1_kernel.cuh"
 #include "gpu_stage2_kernel.cuh"
+#ifndef GPU_NO_EDW
+#include "gpu_edw_kernel.cuh"
+#endif
 
 template<int L, int HI, bool SOLO, bool DONE = (L > HI)>
 struct gpu_kset_fill {
@@ -51,6 +54,10 @@ struct gpu_kset_fill {
         t[L].s2_setup = s2_setup_kernel<L, SOLO>;
         t[L].s2_norm = s2_norm_kernel<L, SOLO>;
         t[L].s2_main = s2_main_kernel<L, SOLO>;
+#ifndef GPU_NO_EDW
+        if constexpr (SOLO || L >= 2)
+          gpu_edw_fill<L, SOLO> (&t[L].edw);
+#endif
       }
     gpu_kset_fill<L + 1, HI, SOLO>::run (t);
   }
