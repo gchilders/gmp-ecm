@@ -3088,3 +3088,20 @@ gpu_edw_max_bits); a = 1 curves (Z/12, Z/2xZ/8) have no production kernel
 (edw_bench keeps the prototype's a = 1 variants); the planner times one
 synthetic stream (16-entry table), not w; the doubling's register cap is
 fixed per L.
+
+### F-V. Coordinator verification of the merged Edwards work (-param 4)
+
+Merged tip 23a07da (host track + kernel track final commits be2b48f/bafaf6f),
+full kernel-set build.  `check_suite.sh`: PASS (105 ok lines, 0 failures).
+Same-session `tlevel.py --measure ... --smode gpu`, full bench:
+
+| run | weighted factors/hour | curves/s headline |
+|---|---|---|
+| verify_p2 (-param 2, the -gpu default) | 1.7727 | 4.5145 |
+| verify_p4 (-param 4, Edwards Z/6)      | 2.0298 | 4.9829 |
+| ratio                                  | x1.145 | x1.104 |
+
+The host track's own figure was x1.164 (its -param 2 run measured 1.7409);
+this independent run gives x1.145.  Against the campaign baseline (1.0050
+factors/hour) -param 4 is x2.02.  -param 4 remains opt-in; factors/hour rests
+on GMP-ECM's probability model with our measured constant 1.268 for this family.
