@@ -572,13 +572,17 @@ edw_tree_kernel (int down, uint32_t *in, uint32_t cnt_in, uint32_t *out,
       edw_ld<L, true> (v, out + io, so);
       if (hasb)
         {
+          /* v b, v a: one product in a 2-pass loop (compile time) */
           edw_ld<L, true> (b, in + ib, si);
-          gm_mul<L, SOLO> (g, r, v, b, N, np0);
-          gm_mul<L, SOLO> (g, b, v, a, N, np0);
-          if (live)
+#pragma unroll 1
+          for (int q = 0; q < 2; q++)
             {
-              edw_st<L> (in + ia, si, r);
-              edw_st<L> (in + ib, si, b);
+              gm_mul<L, SOLO> (g, r, v, b, N, np0);
+              if (live)
+                edw_st<L> (in + (q == 0 ? ia : ib), si, r);
+#pragma unroll
+              for (int k = 0; k < L; k++)
+                b[k] = a[k];
             }
         }
       else if (live)
@@ -632,8 +636,19 @@ edw_norm_kernel (uint32_t *tab, uint32_t *inv,
         iv[k] = t[k];
       edw_canon<L, SOLO> (g, x, x, N);
       edw_canon<L, SOLO> (g, y, y, N);
-      gm_mul<L, SOLO> (g, t, x, y, N, np0);
-      gm_mul<L, SOLO> (g, t, t, kd, N, np0);       /* k x y */
+      /* k x y: one product in a 2-pass loop (x y, then k) */
+#pragma unroll
+      for (int k = 0; k < L; k++)
+        t[k] = x[k];
+#pragma unroll 1
+      for (int q = 0; q < 2; q++)
+        {
+          uint32_t b[L];
+#pragma unroll
+          for (int k = 0; k < L; k++)
+            b[k] = q == 0 ? y[k] : kd[k];
+          gm_mul<L, SOLO> (g, t, t, b, N, np0);
+        }
       edw_canon<L, SOLO> (g, t, t, N);
       edw_st<L> (e + 2 * cs, nthr, t);
       if (A == -1)
@@ -670,7 +685,7 @@ struct gpu_edw_minb {
    of a loop whose two paths alternate, and the warps stalled on
    instruction fetch (ncu "no instruction" stalls, PERF_LOG F-K).  Layout
    (layout 2, gpu_edw_layout below):
-     doubling   front: 4S (GPU_EDW_ROLLSQR: one squaring in a 4-pass loop,
+     doubling   front: 4S (gpu_edw_rollsqr: one squaring in a 4-pass loop,
                 the operands rotating) -> E, F, G, H
      addition   front: T = E' H' of the doubling before it (E', H' saved in
                 the state buffer, which is free while the kernel runs), A, B,
@@ -678,28 +693,39 @@ struct gpu_edw_minb {
      both       the same 3M output stage X3 = E F, Y3 = G H, Z3 = F G
    so every product of the loop exists once or twice in the code, and no
    product runs only before an addition (the prototype's T3 = E H).
-   Layout 1: the shared output stage computes T3 = E H too and the
-   addition front has 3 passes; 0: the prototype's straight-line loop. */
-/* layout per L: rolled (2) from GPU_EDW_ROLL_MIN_L limbs, where the
-   straight-line loop no longer fits the instruction cache; below, the
-   straight-line loop (0) is faster (the rolled loops cost MOVs and the
-   overlap between products: L 17 0.873 against 0.833 of -param 2, L 22
-   0.831 against 0.815).  -DGPU_EDW_SPLIT=k forces layout k for every L
-   (benchmarks). */
-#ifndef GPU_EDW_ROLL_MIN_L
-#define GPU_EDW_ROLL_MIN_L 23
-#endif
+   Layout 1 (benchmarks only): the shared output stage computes T3 = E H
+   too (unrolled, 4M) and the addition front has 3 passes; 0 (L <= 22):
+   the prototype's straight-line loop (edw_dbl / edw_add). */
+/* Layout per L (gpu_edw_stage1 against the -param 2 ladder per bit, or
+   edw_bench with a libecm without Edwards kernels; see PERF_LOG F-K):
+     L <= 22    layout 0, the prototype's straight-line loop: fastest there
+                (layout 1, shared output stage + rolled squarings: L 11 /
+                17 / 21 / 22 0.881 / 0.864 / 0.828 / 0.850 against 0.840 /
+                0.833 / 0.811 / 0.823; layout 2: L 17 0.873, L 22 0.831;
+                rolled squarings alone at L 7: 0.920 against 0.842);
+     >= 23      layout 2, all rolled: the straight-line loop no longer fits
+                the instruction cache (L 26 0.824 against 0.885, L 27 0.830
+                against 0.925, L 32 0.839 against 0.913).
+   -DGPU_EDW_SPLIT=k / -DGPU_EDW_ROLLSQR=0|1 force a layout / the rolled
+   squarings for every L (benchmarks; a benchmark that instantiates the
+   kernels itself must link a libecm built with the same settings, or the
+   CUDA runtime may run either copy of a kernel). */
 template<int L>
 struct gpu_edw_layout {
 #ifdef GPU_EDW_SPLIT
   static constexpr int value = GPU_EDW_SPLIT;
 #else
-  static constexpr int value = L >= GPU_EDW_ROLL_MIN_L ? 2 : 0;
+  static constexpr int value = L >= 23 ? 2 : 0;
 #endif
 };
-#ifndef GPU_EDW_ROLLSQR
-#define GPU_EDW_ROLLSQR 1
+template<int L>
+struct gpu_edw_rollsqr {
+#ifdef GPU_EDW_ROLLSQR
+  static constexpr bool value = GPU_EDW_ROLLSQR;
+#else
+  static constexpr bool value = true;
 #endif
+};
 
 /* stores / loads the compiler cannot forward to each other (a forwarded
    value would stay in registers, which is what the store is for) */
@@ -730,7 +756,7 @@ GM_DEV void edw_dbl_front (const G &g, const uint32_t (&X)[L],
                            uint32_t np0)
 {
   uint32_t a[L];
-  if (GPU_EDW_ROLLSQR)
+  if (gpu_edw_rollsqr<L>::value)
     {
       /* H, Gg, E, F = X, Y, X + Y, Z, squared in place by one squaring in a
          4-pass loop, the slots rotating: then A, B, (X+Y)^2, Z^2 */

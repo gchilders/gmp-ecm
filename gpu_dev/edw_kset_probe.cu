@@ -12,6 +12,6 @@
 #define GPU_KSET 99
 #define GPU_KSET_SOLO_LO L_S
 #define GPU_KSET_SOLO_HI L_S
-#define GPU_KSET_DIST_LO L_D
+#define GPU_KSET_DIST_LO (L_D ? L_D : 1)
 #define GPU_KSET_DIST_HI L_D
 #include "gpu_kset.cuh"
