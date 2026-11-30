@@ -14,20 +14,32 @@ benchmark and both metrics are defined in "Benchmark definition" below):
   **2.9036 -> 4.3199 curves/s (x1.488)**; stage 1 x1.36 and stage 2 x1.65
   weighted.  Residues, planted factors and every stage-2 "Product of
   G(f_i)" checked equal to GMP-ECM's CPU code (section V).
-* **New -gpu defaults** (`final_defaults`: -param 2 and the GPU's own
-  Brent-Suyama degree, entry E): **1.0050 -> 1.7817 factors per hour
+* **-gpu defaults, -param 2 era** (`final_defaults`: -param 2 and the GPU's
+  own Brent-Suyama degree, entry E): **1.0050 -> 1.7817 factors per hour
   (x1.773)** against the baseline, x1.192 against `final_identical`
-  (1.4952); every cell gains.  Factors per hour rests on GMP-ECM's
-  probability model (rho.c, with ecm.c's smoothness corrections per
-  parametrization and its Brent-Suyama model: the "expected number of
-  curves" of ecm -v), which nothing here re-derives; curves/s of the new
-  defaults (4.5374) is not comparable, since they change the probability
-  per curve.
-* **Opt-in -param 4** (twisted Edwards curves with Z/6 torsion, Edwards
-  stage 1 on the GPU; entry F-H): **x1.164 factors per hour over -param 2**
-  measured in the same session (1.7409 -> 2.0266), better in all 35 cells;
-  by GMP-ECM's model with a smoothness constant we measured ourselves
-  (gpu_dev/curves/REPORT.md).  The -gpu default stays -param 2.
+  (1.4952); every cell gains.
+* **-gpu defaults now** (`final_defaults_p4`: -param 4, twisted Edwards
+  curves with Z/6 torsion and an Edwards stage 1 on the GPU, entries F-H /
+  F-K / F-V, made the default in entry G): **1.0050 -> 2.0606 factors per
+  hour (x2.050)** against the baseline, x1.157 against `final_defaults`
+  (an earlier session) and x1.180 against -param 2 measured in the same
+  session (1.7459; on a loaded machine, F-V's quiet x1.145 is the
+conservative figure); every one of the
+  35 cells gains.  Curves/s of the defaults (5.0586) is not comparable
+  with the baseline's, since they change the probability per curve.
+* Caveats.  Factors per hour rests on GMP-ECM's probability model (rho.c,
+  with ecm.c's smoothness corrections per parametrization and its
+  Brent-Suyama model: the "expected number of curves" of ecm -v), which
+  nothing here re-derives; for -param 4 the smoothness constant is our own
+  measurement (1.268, gpu_dev/curves/REPORT.md), not one of GMP-ECM's
+  derived ones, and no long planted-factor statistics at 40+ digits were
+  run.  The Edwards addition formulas are not complete: an exceptional
+  addition mod p (probability ~1/p per step) silently loses p for that
+  curve.  The Edwards kernels add ~39 % to the kernel build time
+  (-DGPU_NO_EDW is the opt-out; the default then is -param 2).  A resumed
+  unfinished -param 4 stage 1 (B1done < B1) continues on the -param 2
+  ladder (its speed, its 24572-bit limit).  -param 2 and -param 3 (or
+  -sigma 2:s / 3:s) still give exactly the earlier defaults' curves.
 
 ### Accepted changes, in order
 
@@ -52,6 +64,7 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | 12 | E | -param 2 is the -gpu default, -param 3 fallback above 24572 bits (cc27653) | +11 % f/h (Sc_cpu: 1.4952 -> 1.6599) | primary bench unchanged (pins 3:1000) | x0.88 (s1 time x1.14) / - | check.py default residues, test.gpuecm (default, fallback, save/resume), check_suite PASS |
 | 13 | E | the GPU's own default S: Dickson(3), Dickson(6) above B2 - B2min = 5e11 (f1c3c00) | the roots are a larger share of stage 2 on the GPU | primary bench unchanged (SMODE=cpu); f/h 1.6599 -> 1.7817 (final_defaults) | - / x1.55 against final_identical | check_products new + old modes, -power 1 / 2; test.gpuecm GPU vs CPU values both ways; check_suite PASS |
 | 14 | F-H | -param 4 (opt-in): twisted Edwards curves with Z/6 torsion (Starfish Thm 5.4), Edwards stage 1 on the GPU (kernel track 2ce5f08, 4f3d571), CPU reference in Montgomery form, stage 2 / save / resume via the Montgomery form (91298d1 .. 9fdd625) | smoother curves (x1.04 per curve) and a cheaper stage 1 | -gpu default unchanged; -param 4 vs -param 2 same session: f/h 1.7409 -> 2.0266 (x1.164), curves/s x1.122 | x0.83-0.88 (s1 time) / same | residues = CPU at 60-300 digits and 8 forced shapes, planted p4, factor during construction, check_products edw, test.gpuecm; -param 1/2/3 byte-identical; check_suite PASS |
+| 15 | G | -param 4 is the -gpu default; -param 2, then -param 3, where it cannot run (f53f41b); tlevel.py --measure follows it (68da730) | x1.145-1.18 f/h over -param 2 (F-V, G) | primary bench unchanged (pins 3:1000); f/h 1.7817 (final_defaults) -> 2.0606 (final_defaults_p4) | s1 x0.81-0.85 of -param 2 / same | check_suite (default residues = CPU -param 4, forced-shape fallbacks), check_products 17 cells x 3 modes, edw_test 112 OK, test.gpuecm |
 
 ### Tried and rejected (one line each; details in the sections)
 
@@ -93,7 +106,8 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | baseline (15188ce + build fix) | 2.9036 | 1.0050 | - |
 | final_identical (8c5b6b0, old defaults) | **4.3199 (x1.488)** | 1.4952 (x1.488) | identical (same curves, B2, dF, k, S; checked) |
 | final_defaults (f1c3c00, -param 2 + GPU S) | 4.5374 (other p per curve) | **1.7817 (x1.773)** | different curves and S by design |
-| -param 4, opt-in (entry F-H, FH_p4) | 4.9750 (other p per curve) | **2.0266** (x1.164 over -param 2 measured the same session, 1.7409; x2.02 over the baseline) | Edwards curves, by design |
+| -param 4, opt-in (entry F-H, FH_p4) | 4.9750 (other p per curve) | 2.0266 (x1.164 over -param 2 measured the same session, 1.7409) | Edwards curves, by design |
+| **final_defaults_p4** (68da730, -param 4 the default + GPU S; entry G) | 5.0586 (other p per curve) | **2.0606 (x2.050)**; x1.157 over final_defaults, x1.180 over -param 2 the same session (1.7459) | Edwards curves, by design |
 
 Per size, baseline -> final_identical (stage 1 has the same ratio at every
 level; stage 2 and curves/s as a geometric mean over the five levels and
@@ -2766,7 +2780,7 @@ Caveats:
 * Resumed -param 4 stage 1 (B1done < B1) runs on the -param 2 ladder, so
   it has -param 2's speed and size limit (24572 bits).
 * The CPU stage 1 prints "Lchain_codes.dat file failed to open, using
-  prac" like -param 0.
+  prac" like -param 0 (fixed in entry G).
 ### F-K. Edwards stage-1 kernel (GPU kernel track; gpu_edw.h / gpu_edw.cu / gpu_edw_kernel.cuh)
 
 What: the production GPU kernels and host driver for stage 1 on twisted
@@ -3105,3 +3119,117 @@ The host track's own figure was x1.164 (its -param 2 run measured 1.7409);
 this independent run gives x1.145.  Against the campaign baseline (1.0050
 factors/hour) -param 4 is x2.02.  -param 4 remains opt-in; factors/hour rests
 on GMP-ECM's probability model with our measured constant 1.268 for this family.
+
+### G. -param 4 is the -gpu default (f53f41b, 95edebb, 68da730)
+
+What (user decision; explicit flags keep every earlier behaviour):
+
+* With neither -param nor a -sigma i:s, `-gpu` takes -param 4
+  (gpu_default_param, cudawrapper.c).  Fallback (a), with one line "GPU:
+  using -param 2 (why)": an input above gpu_edw_max_bits () (24572 bits in
+  a full build), a -DGPU_NO_EDW build, GMPECM_GPU_KERNEL set (it forces a
+  Montgomery ladder shape, which -param 4 never uses), or a
+  GMPECM_EDW_KERNEL shape that does not exist (known only once the GPU is
+  initialised: gpu_edw_default_curves () = 0, checked right after
+  select_and_init_GPU).  Fallback (b), where -param 2 cannot run either
+  (gpu_ecm_stage1_param_unsupported: above 24572 bits, GPU_NO_PARAM12, an
+  NTT / wide GMPECM_GPU_KERNEL): -param 3 with "GPU: using -param 3 (why
+  -param 4; why -param 2)".  Since -param 4 and -param 2 have the same
+  24572-bit limit in a full build, an input above it goes straight to
+  -param 3 (one message naming both reasons).  An explicit -param 4 that
+  cannot run stays an error (test.gpuecm: 2^24572+1 and 2^24611-1).
+* The choice is written back to params->param, which is what the save
+  lines (PARAM=4), the "Using B1=..., sigma=4:a-b" line, the -v
+  expected-curves table (print_expcurves with -param 4's constant 1.268;
+  checked equal to the CPU's `ecm -v -param 4` table) and the later
+  batches of `-c` see; main.c's per-number reset (entry E) asks again for
+  each new input, so a large input does not change later ones (checked:
+  2^24600+3, c60, 2^24600+3 on stdin give -param 3, 4, 3).
+* Paths checked with the default: random sigma (the first sigma is drawn
+  in [2, 2^32 - 2 - n], so the last curve's k <= 2^32 - 2: no 32-bit
+  overflow, no k < 2; k = 1 is the only singular curve over Q, and t6_check
+  covers k = 2..120 for degenerate sigma; a degenerate k mod p is a factor,
+  as for -param 2); -gpucurves; -save (PARAM=4) and -resume on the GPU (one
+  batch, stage 1 continued on the -param 2 ladder) and on the CPU (same
+  residues as a run from scratch, test.gpuecm); -c with several batches
+  (each batch -param 4, its own random sigma); -cpustage2; -gpubsgs; the
+  stage-2 S rule (unchanged, the curves reach stage 2 in Montgomery form);
+  low free GPU memory (GMPECM_EDW_MEM=2e8 at c300: w = 7 instead of 12,
+  one sub-batch).
+* Cosmetic: the CPU -param 4 no longer prints the "Lchain_codes.dat file
+  failed to open, using prac" line of -param 0 (ecm_stage1 gets a
+  quiet_lchain flag; 95edebb).
+* Tests and tools: test.gpuecm (default sigma=4: and no fallback message;
+  GMPECM_GPU_KERNEL=1:12 and GMPECM_EDW_KERNEL=1:3 give -param 2 with the
+  message; explicit -param 2 and 3; above 24572 bits -param 3 and explicit
+  -param 4 an error, at 24571 bits -param 4; a default save resumed on the
+  GPU and on the CPU equals -sigma 4:S from scratch).  check.py (a''):
+  default residues against the CPU's -param 4 at c60 / c200 / c300, and
+  the two forced-shape fallbacks against the CPU's -param 2.
+  check_products.sh modes: new = -param 4 + the GPU's S ("edw" kept as an
+  alias), p2 = -param 2 + the GPU's S (the defaults of entry E), old =
+  -param 3 + the CPU's S; default "new p2 old", check_suite runs all three.
+  tlevel.py --measure without --param / --smode measures the -gpu
+  defaults (PARAM=4 SMODE=gpu); bench.py's own defaults stay the primary
+  bench (sigma 3:1000, the CPU's S), so the curves/s headline is unchanged.
+  README.gpu, the -h text and ARCH_BRIEF state the new default.
+
+Kept from the interrupted first attempt (an uncommitted diff of
+cudawrapper.c / ecm.c / main.c): gpu_default_param and the post-init
+GMPECM_EDW_KERNEL check as written, the Lchain flag and the -h text
+(reworded).  Changed: an empty GMPECM_GPU_KERNEL no longer counts as a
+forced shape; everything outside those three files (tests, gates, docs,
+tlevel) was not done and is new here.
+
+Correctness (full kernel-set build, f53f41b + 95edebb): check_suite.sh
+PASS (106 ok lines; test.gpuecm failed once in the first run on my own new
+case GMPECM_GPU_KERNEL=1:11, a shape too small for the 349-bit input,
+fixed to 1:12); check_products.sh PASS on all 17 cells in each of the
+three modes (51 ok); gpu_dev/edw_test 112 cases ALL OK; smoke matrix
+c60..c300 at B1 = 5e4 with default B2 (sigma=4:, polynomial stage 2, c60
+finds both p30 in stage 2), 2^24600+3 (-param 3 with both reasons),
+GMPECM_GPU_KERNEL=1:21 (-param 2), =64:11 (-param 3), GMPECM_EDW_KERNEL=1:3
+(-param 2; with an explicit -param 4 still an error).  Not run: a
+-DGPU_NO_EDW build (its path is the gpu_edw_max_bits () == 0 test, not
+exercised here).  -param 1/2/3 are unchanged by construction (the new code
+only runs when params->param is ECM_PARAM_DEFAULT; ecm.c only silences a
+message for -param 4), and their residue, planted and product checks pass.
+
+Measurement (full bench, REPS = S2REPS = 3, binary of 68da730):
+`tlevel.py --measure final_defaults_p4` (the default configuration:
+-param 4, the GPU's S) and, right after, `--measure final_defaults_p4_p2
+--param 2 --smode gpu`.  The machine was not quiet: other agents' jobs ran
+GPU work under the same lock (alternating with these runs, which made them
+slow) and kept the CPU load at 12-20; the -param 2 run has ten cells with
+a run-to-run spread of 1.5-3.7 % (the -param 4 run none above 2.6 %).  A
+second pair in the opposite order (-param 2 first) was started to check
+the ratio and abandoned: the other jobs held the lock for minutes at a
+time (one cell per ~20 min); its first 18 -param 2 cells (c60-c200) gave curves/s
+-3.3 .. +1.1 % of final_defaults_p4_p2's (no faster, so the first -param 2
+run was not depressed relative to the second), but the full second pair
+was not measured.
+
+| run | weighted factors/hour | curves/s headline |
+|---|---|---|
+| baseline (15188ce) | 1.0050 | 2.9036 |
+| final_identical (-param 3, CPU S) | 1.4952 | 4.3199 |
+| final_defaults (entry E: -param 2 default, earlier session) | 1.7817 | 4.5374 |
+| verify_p2 / verify_p4 (F-V, earlier session) | 1.7727 / 2.0298 | 4.5145 / 4.9829 |
+| final_defaults_p4_p2 (-param 2, this session) | 1.7459 | 4.4464 |
+| **final_defaults_p4 (-param 4, the new default)** | **2.0606** | 5.0586 |
+
+Ratios of final_defaults_p4: **x2.050 over the baseline** (per cell
+x1.80 .. x2.72), x1.378 over final_identical, **x1.157 over
+final_defaults** (per cell x1.098 .. x1.197), x1.015 over verify_p4 (the
+same computation an earlier session), **x1.180 over -param 2 in the same
+session** (every cell, x1.100 .. x1.219; per size c60 1.130, c100 1.161,
+c155 1.176, c200 1.198, c250 1.178, c270 1.185, c300 1.175; per level 3e6
+1.152, 11e6 1.161, 43e6 1.171, 110e6 1.191, 260e6 1.186, unweighted
+geometric means).  Stage 1 per curve is 0.81-0.85 of -param 2's (0.808-
+0.849; c250-c300 0.84-0.85, better than F-H's 0.86-0.88: the kernel
+track's per-L layout trait, be2b48f), stage 2 the same within ±3.5 %, and
+the per-curve probability x1.034-1.044.  The x1.180 is above F-V's x1.145
+and F-H's x1.164: part of it is the -param 2 run being 1.5 % below
+verify_p2 in this loaded session; the conservative figure is F-V's x1.145
+(quiet machine), and the gain over the -param 2 era's own measurement
+(final_defaults) is x1.157.
