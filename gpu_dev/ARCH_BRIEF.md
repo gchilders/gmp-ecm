@@ -6,11 +6,15 @@ Everything below was read from source, the docs and commit messages; nothing was
 **Update at the end of the campaign (after 9385a94; read with gpu_dev/PERF_LOG.md,
 whose "Summary" lists what changed).**  The line numbers below are those of
 15188ce and have moved.  What is stale in the text below:
-- -param 1 and 2 run on the GPU (entry D), and with -gpu the default
-  parametrization is now -param 2 (gpu_ecm in cudawrapper.c: -param 3 when the
-  input is above 24572 bits, the build has no -param 1/2 kernels, or
-  GMPECM_GPU_KERNEL forces an NTT / wide shape; gpu_ecm_stage1_param_unsupported
-  in gpu_stage1.cu).  main.c resets params->param for each new number.
+- -param 1 and 2 run on the GPU (entry D).  With -gpu the default
+  parametrization is now -param 4 (entry G; gpu_default_param in
+  cudawrapper.c): -param 2 with a "GPU: using -param 2 (...)" message when the
+  input is above gpu_edw_max_bits (), the build has -DGPU_NO_EDW,
+  GMPECM_GPU_KERNEL forces a ladder shape or GMPECM_EDW_KERNEL a missing
+  Edwards shape; -param 3 where -param 2 cannot run either (above 24572 bits,
+  no -param 1/2 kernels, an NTT / wide GMPECM_GPU_KERNEL;
+  gpu_ecm_stage1_param_unsupported in gpu_stage1.cu).  main.c resets
+  params->param for each new number.  (Entry E had made -param 2 the default.)
 - The polynomial GPU stage 2 has its own default Brent-Suyama degree when no
   -power / -dickson is given (gpu_choose_S, cudawrapper.c; see PERF_LOG entry E);
   -cpustage2, -gpubsgs and CPU runs keep GMP-ECM's choose_S (BSGS: S = 1).  The
@@ -23,10 +27,11 @@ whose "Summary" lists what changed).**  The line numbers below are those of
   a rewritten RNS engine (S3, S4).
 - Benchmarks: gpu_dev/bench_suite.sh (curves/s, pins -sigma 3:1000 and, through
   bench.py's SMODE cpu, the CPU's choice of S) and gpu_dev/bench/tlevel.py
-  (factors per hour; `--measure L --param 2 --smode gpu` measures the GPU defaults).
-  Gates: gpu_dev/check_suite.sh, gpu_dev/check_products.sh (both test the new
-  and the old defaults).
-- **-param 4 (ECM_PARAM_EDWARDS_Z6, opt-in; PERF_LOG entry F-H).**  Twisted
+  (factors per hour; `--measure L` measures the -gpu defaults, -param 4 and
+  the GPU's S; `--param 2` the previous ones).  Gates: gpu_dev/check_suite.sh,
+  gpu_dev/check_products.sh (both test the default -param 4 and explicit
+  -param 2 and -param 3).
+- **-param 4 (ECM_PARAM_EDWARDS_Z6, the -gpu default since entry G; PERF_LOG entry F-H).**  Twisted
   Edwards curves a = -1 with Z/6 torsion (Starfish Thm 5.4).  Host side:
   edwards.c (curve k from k Q on the rank-1 auxiliary curve, batched
   construction, batched Edwards -> Montgomery x, GMP reference of the
@@ -42,7 +47,7 @@ whose "Summary" lists what changed).**  The line numbers below are those of
   Save lines PARAM=4; SIGMA=k; X=Montgomery x (main.c batches them).
   Smoothness correction 1.268 (ecm.c EXTRA_SMOOTHNESS_EDWARDS_Z6, measured
   in gpu_dev/curves/REPORT.md).  Checks: check.py (a4), planted_p4.tsv,
-  check_products.sh mode edw, test.gpuecm, gpu_dev/edw_curve_test.c,
+  check_products.sh mode new (alias edw), test.gpuecm, gpu_dev/edw_curve_test.c,
   gpu_dev/curves/t6_check.gp.
 Figures quoted from gpu_dev/poly_stage2_design.md are the authors' A10 measurements, not re-checked.
 

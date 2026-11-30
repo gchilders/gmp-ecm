@@ -147,9 +147,9 @@ usage (void)
 #ifdef WITH_GPU
     printf ("  -gpu         Use the GPU for stage 1 and stage 2 (stage 2: the FFT\n"
             "               continuation, GMP-ECM's default B2, the GPU's own\n"
-            "               default -dickson/-power).  Default -param 2 (-param 3\n"
-            "               above 24572 bits).  -gpu -param 4: Edwards curves,\n"
-            "               opt-in (README.gpu).\n");
+            "               default -dickson/-power).  Default -param 4 (Edwards\n"
+            "               curves); -param 2 where it cannot run, -param 3 above\n"
+            "               24572 bits (README.gpu).\n");
     printf ("  -gpubsgs     With -gpu, a baby-step giant-step stage 2 on the GPU\n"
             "               (default B2 = %d*B1).\n", GPU_STAGE2_DEFAULT_B2_FACTOR);
     printf ("  -cpustage2   With -gpu, do stage 2 on the CPU (FFT continuation).\n");

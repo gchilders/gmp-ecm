@@ -366,6 +366,57 @@ gpu_edw_run_stage1 (mpz_t *factors, int *array_found, const int *skip,
   return youpi;
 }
 
+/* The -gpu default parametrization for N (neither -param nor -sigma i:s
+   given): -param 4 where its Edwards kernels can run, else -param 2 with a
+   one-line "GPU: using -param 2 (why)", else -param 3 (its kernels take
+   every size the GPU takes), with "GPU: using -param 3 (why; why)".
+   EDW_WHY: a reason found by the caller why -param 4 cannot run (NULL:
+   only the checks that need no GPU are made here: the build, the size,
+   GMPECM_GPU_KERNEL).  An explicit -param 4 never comes here: what it
+   cannot run is an error. */
+static int
+gpu_default_param (const mpz_t n, const char *edw_why)
+{
+  char why4[192], why2[128];
+  size_t bits = mpz_sizeinbase (n, 2), lim = gpu_edw_max_bits ();
+  const char *env = getenv ("GMPECM_GPU_KERNEL");
+  int why;
+
+  if (edw_why != NULL)
+    snprintf (why4, sizeof why4, "%s", edw_why);
+  else if (lim == 0)
+    snprintf (why4, sizeof why4, "this build has no -param 4 kernels: "
+              "GPU_NO_EDW");
+  else if (bits > lim)
+    snprintf (why4, sizeof why4, "the default -param 4 takes inputs of at "
+              "most %zu bits; this one has %zu", lim, bits);
+  else if (env != NULL && *env != '\0')
+    /* GMPECM_GPU_KERNEL forces a shape of the Montgomery ladder kernels
+       (-param 1/2/3), which -param 4 does not use; its own shapes are
+       forced with GMPECM_EDW_KERNEL */
+    snprintf (why4, sizeof why4, "GMPECM_GPU_KERNEL=%s forces a Montgomery "
+              "ladder kernel, which -param 4 does not use", env);
+  else
+    return ECM_PARAM_EDWARDS_Z6;
+
+  why = gpu_ecm_stage1_param_unsupported (n, ECM_PARAM_BATCH_2, &lim);
+  if (why == 0)
+    {
+      outputf (OUTPUT_NORMAL, "GPU: using -param 2 (%s)\n", why4);
+      return ECM_PARAM_BATCH_2;
+    }
+  if (why == 1)
+    snprintf (why2, sizeof why2, "-param 2 takes at most %zu bits", lim);
+  else if (why == 2)
+    snprintf (why2, sizeof why2, "this build has no -param 2 kernels: "
+              "GPU_NO_PARAM12");
+  else
+    snprintf (why2, sizeof why2, "no -param 2 kernel for "
+              "GMPECM_GPU_KERNEL=%s", env);
+  outputf (OUTPUT_NORMAL, "GPU: using -param 3 (%s; %s)\n", why4, why2);
+  return ECM_PARAM_BATCH_32BITS_D;
+}
+
 int
 gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, double B1)
 {
@@ -403,7 +454,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   mpz_t *As = NULL;           /* every curve's A (stage 2) */
   mpz_t *a24s = NULL;         /* and a24 = (A+2)/4, for -param 1 and 2 */
   int *curve_found = NULL;    /* making curve i found a factor (-param 2) */
-  int param;                  /* the parametrization: 2 (default), 1, 3, 4 */
+  int param;                  /* the parametrization: 4 (default), 1, 2, 3 */
+  int param_default;          /* chosen here (no -param, no -sigma i:s) */
   int edw;                    /* -param 4: Edwards stage 1 (gpu_edw.h) */
   mpz_t *edw_d = NULL, *edw_x = NULL, *edw_y = NULL; /* its curves */
   /* A resumed batch (B1done set): params->x holds the saved residues and
@@ -431,31 +483,17 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       return ECM_ERROR;
     }
 
-  /* The GPU takes the batch parametrizations: ECM_PARAM_BATCH_2 (2, the
-     default), ECM_PARAM_BATCH_32BITS_D (3) and ECM_PARAM_BATCH_SQUARE (1),
-     with 32-bit sigmas */
-  if (params->param == ECM_PARAM_DEFAULT)
-    {
-      /* The default is -param 2: about 1.2 times as likely per curve to
-         find a factor as -param 3 for an 11-14 % slower step 1, so more
-         factors per hour (gpu_dev/PERF_LOG.md, entry D).  Where it has no
-         kernel, -param 3 (which main.c asks for again for the next
-         number). */
-      size_t lim = 0;
-      int why = gpu_ecm_stage1_param_unsupported (n, ECM_PARAM_BATCH_2, &lim);
-      mutable_params->param = why ? ECM_PARAM_BATCH_32BITS_D
-                                  : ECM_PARAM_BATCH_2;
-      if (why == 1)
-        outputf (OUTPUT_NORMAL, "GPU: using -param 3 (the default -param 2 "
-                 "takes inputs of at most %zu bits; this one has %zu)\n", lim,
-                 mpz_sizeinbase (n, 2));
-      else if (why == 2)
-        outputf (OUTPUT_NORMAL, "GPU: using -param 3 (this build has no "
-                 "-param 2 kernels: GPU_NO_PARAM12)\n");
-      else if (why == 3)
-        outputf (OUTPUT_NORMAL, "GPU: using -param 3 (no -param 2 kernel "
-                 "for GMPECM_GPU_KERNEL=%s)\n", getenv ("GMPECM_GPU_KERNEL"));
-    }
+  /* The GPU takes ECM_PARAM_EDWARDS_Z6 (4, the default) and the batch
+     parametrizations ECM_PARAM_BATCH_2 (2), ECM_PARAM_BATCH_32BITS_D (3)
+     and ECM_PARAM_BATCH_SQUARE (1), with 32-bit sigmas */
+  param_default = (params->param == ECM_PARAM_DEFAULT);
+  if (param_default)
+    /* The default is -param 4 (gpu_dev/PERF_LOG.md, entries F-H and G:
+       about 1.15 times the factors per hour of -param 2), else -param 2,
+       else -param 3.  The choice is written back to params->param (save
+       files, the printed sigma=4:..., the expected-curves table, the next
+       batch of -c); main.c asks again for each new number. */
+    mutable_params->param = gpu_default_param (n, NULL);
 
   if (params->param != ECM_PARAM_BATCH_32BITS_D
       && params->param != ECM_PARAM_BATCH_SQUARE
@@ -468,7 +506,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
     }
   param = params->param;
 
-  /* -param 4 is opt-in: inputs it cannot take are an error (no fallback) */
+  /* an explicit -param 4: inputs it cannot take are an error (the default
+     was checked by gpu_default_param) */
   edw = (param == ECM_PARAM_EDWARDS_Z6);
   if (edw)
     {
@@ -615,6 +654,23 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       /* TRICKS: If initialization of the device is too long (few seconds), */
       /* try running 'nvidia-smi -q -l' on the background .                 */
       mutable_params->gpu_device_init = 1;
+    }
+
+  /* the default -param 4 needs an Edwards kernel shape for this size
+     (planned now that the GPU is set up): GMPECM_EDW_KERNEL may force one
+     that does not exist, then the default falls back as above */
+  if (edw && param_default
+      && gpu_edw_default_curves (mpz_sizeinbase (n, 2)) == 0)
+    {
+      char why[128];
+      const char *env = getenv ("GMPECM_EDW_KERNEL");
+      if (env != NULL)
+        snprintf (why, sizeof why, "no -param 4 kernel for "
+                  "GMPECM_EDW_KERNEL=%s", env);
+      else
+        snprintf (why, sizeof why, "no -param 4 kernel for this size");
+      param = mutable_params->param = gpu_default_param (n, why);
+      edw = 0;
     }
 
   /* Pick the kernel for this size of n; if the number of curves wasn't

@@ -6,7 +6,8 @@
 #            60-300 digits and forced kernel shapes) equal to the CPU's
 #            ecm -param 3 residues; the same for -gpu -param 2 and 1,
 #            resumed -param 2 / 1 batches, and the -gpu default (no
-#            -param: -param 2 curves, random sigma); -param 4 (Edwards)
+#            -param: -param 4 curves, random sigma; -param 2 where a
+#            forced kernel shape leaves -param 4 out); -param 4 (Edwards)
 #            residues against the CPU's, a resumed batch, factors met
 #            while making the curves                              (~3 min)
 #  planted   planted ~25-digit factors found by -gpu end to end in stage 1,
@@ -14,9 +15,10 @@
 #            recorded in gpu_dev/check/planted.tsv, and for -param 2 / 1
 #            in planted_p2.tsv / planted_p1.tsv / planted_p4.tsv  (~2 min)
 #  products  check_products.sh on a few cells, in its three modes: the
-#            -gpu defaults (-param 2, the GPU's own Brent-Suyama degree),
-#            the old ones (-param 3, the CPU's choice of S) and -param 4
-#            (Edwards stage 1): GPU stage-2 values equal to the CPU's
+#            -gpu defaults (-param 4, Edwards stage 1, the GPU's own
+#            Brent-Suyama degree), -param 2 with the GPU's S (the defaults
+#            before) and -param 3 with the CPU's choice of S (the original
+#            ones): GPU stage-2 values equal to the CPU's
 #                                                               (~70 s)
 #  gpuecm    the repository's test.gpuecm                   (~3 min)
 #
@@ -44,10 +46,10 @@ fi
 case " $what " in
   *" products "*)
     t0=$(date +%s)
-    if LOCK=$GPU_LOCK MODES="new old edw" gpu_dev/check_products.sh \
+    if LOCK=$GPU_LOCK MODES="new p2 old" gpu_dev/check_products.sh \
          60:3e6:4 155:3e6:2 300:11e6:2 > gpu_dev/bench/work/products.log 2>&1
     then
-      echo "ok   check_products new + old defaults + -param 4, 3 cells ($(( $(date +%s) - t0 )) s)"
+      echo "ok   check_products -param 4 (default), 2 and 3, 3 cells ($(( $(date +%s) - t0 )) s)"
     else
       echo "FAIL check_products (log: gpu_dev/bench/work/products.log)"
       rc=1

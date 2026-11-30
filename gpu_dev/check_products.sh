@@ -9,24 +9,24 @@
 # from gpu_dev/bench/work (bench.py's s1 save, rebased to B1).  The GPU runs
 # take the lock in gpu_dev/bench/.gpu.lock when LOCK is set (a path).
 #
-# MODES (default "new old"): each cell is checked in each mode
-#   new  the -gpu defaults: -param 2 curves (bench.py's sigma 2:1000 save)
-#        and the GPU's own default Brent-Suyama degree S; the CPU run is
-#        given the S that the GPU run printed
-#   old  the defaults before: -param 3 curves (sigma 3:1000) and the CPU's
-#        choice of S (choose_S); the GPU run is given the S that the CPU
-#        run printed
-#   edw  -param 4 (Edwards stage 1 on the GPU, opt-in): bench.py's sigma
-#        4:1000 save (the Montgomery x of the Edwards result) and the GPU's
-#        own S, as "new"; the CPU run takes the residues as Montgomery
-#        curves (ecm.c's -param 4)
+# MODES (default "new p2 old"): each cell is checked in each mode
+#   new  the -gpu defaults: -param 4 curves (Edwards stage 1 on the GPU;
+#        bench.py's sigma 4:1000 save, the Montgomery x of the Edwards
+#        result) and the GPU's own default Brent-Suyama degree S; the CPU
+#        run is given the S that the GPU run printed and takes the residues
+#        as Montgomery curves (ecm.c's -param 4).  "edw" is the same mode.
+#   p2   the -gpu defaults before -param 4 (an explicit -param 2 now):
+#        -param 2 curves (sigma 2:1000) and the GPU's own S, as "new"
+#   old  the defaults before those: -param 3 curves (sigma 3:1000) and the
+#        CPU's choice of S (choose_S); the GPU run is given the S that the
+#        CPU run printed
 # EXTRA: more ecm options for both runs (e.g. "-dickson 3"); an S given
 # there is used by both runs in either mode.
 set -e
 cd "$(dirname "$0")/.."
 ECM=${ECM:-./ecm}
 EXTRA=${EXTRA:-}
-MODES=${MODES:-new old}
+MODES=${MODES:-new p2 old}
 W=gpu_dev/bench/work
 cells="$*"
 [ -z "$cells" ] && cells="60:3e6:4 100:3e6:4 155:3e6:4 200:3e6:4 250:3e6:4 270:3e6:4 300:3e6:4 60:11e6:4 100:11e6:4 155:11e6:4 200:11e6:4 250:11e6:4 270:11e6:4 300:11e6:4 155:110e6:2 200:110e6:2 300:110e6:2"
@@ -42,9 +42,9 @@ rc=0
 tmp=$(mktemp -d)
 for mode in $MODES; do
   case $mode in
-    new) param=2 ;;
+    new|edw) param=4 ;;
+    p2) param=2 ;;
     old) param=3 ;;
-    edw) param=4 ;;
     *) echo "unknown mode $mode" >&2; exit 2 ;;
   esac
   case " $EXTRA " in

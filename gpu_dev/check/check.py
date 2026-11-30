@@ -11,10 +11,13 @@
      covering solo odd and even L and distributed TPI; and a -param 2 / 1
      batch resumed from a GPU save file at B1/2 (stage 1 continued from
      B1done, sigmas from the file) against the CPU run from scratch.
- (a'') the -gpu default (no -param, no sigma): the curves must be -param 2
-     ones (PARAM=2 in the save file, "sigma=2:" printed) whose residues equal
-     the CPU's ecm -param 2 at the save file's sigmas.
- (a4) -param 4 (Edwards stage 1, opt-in): GPU residues (the Montgomery x
+ (a'') the -gpu default (no -param, no sigma): the curves must be -param 4
+     ones (PARAM=4 in the save file, "sigma=4:" printed) whose residues equal
+     the CPU's ecm -param 4 at the save file's sigmas; with a forced kernel
+     shape that -param 4 has no kernel for (GMPECM_GPU_KERNEL, or a
+     GMPECM_EDW_KERNEL shape that does not exist), -param 2 ones and a
+     "GPU: using -param 2" message.
+ (a4) -param 4 (Edwards stage 1, the -gpu default): GPU residues (the Montgomery x
      of the Edwards result) against the CPU's ecm -param 4 (Montgomery
      stage 1) at 60-300 digits, default and 32-curve batches (and forced
      shapes where the build has them, EDW_SHAPES below); a batch resumed
@@ -244,28 +247,38 @@ def check_setup_p4(tmp):
 
 
 def check_residues_default(tmp):
-    """-gpu without -param or sigma: -param 2 curves (random sigma)"""
-    for d, curves in ((60, 32), (200, 32), (300, None)):
+    """-gpu without -param or sigma: -param 4 curves (random sigma); where
+    a forced kernel shape leaves -param 4 out, -param 2 with a message"""
+    for d, curves, env, param in (
+            (60, 32, None, 4), (200, 32, None, 4), (300, None, None, 4),
+            # a Montgomery ladder shape forced: the default is -param 2
+            (200, 32, {"GMPECM_GPU_KERNEL": "1:21"}, 2),
+            # an Edwards shape that does not exist forced: -param 2
+            (60, 32, {"GMPECM_EDW_KERNEL": "1:3"}, 2)):
         n_txt = open(os.path.join(BENCH, "c%d" % d)).read()
         n = int(n_txt)
         g = os.path.join(tmp, "g%d_def.save" % d)
         if os.path.exists(g):
             os.unlink(g)
         out = ecm(["-gpu"] + (["-gpucurves", str(curves)] if curves else [])
-                  + ["-save", g, str(B1), "0"], n_txt)
+                  + ["-save", g, str(B1), "0"], n_txt, env)
         gx = saved_x(g) if os.path.exists(g) else {}
-        ok = (len(gx) > 0 and saved_param(g) == {2}
-              and re.search(r"sigma=2:\d+-\d+", out) is not None)
+        ok = (len(gx) > 0 and saved_param(g) == {param}
+              and re.search(r"sigma=%d:\d+-\d+" % param, out) is not None
+              and (param == 4) == ("GPU: using -param" not in out))
         if ok:
             for s in (min(gx), max(gx)):
-                cx = cpu_x(tmp, d, s, 2, B1, n_txt)
+                cx = cpu_x(tmp, d, s, param, B1, n_txt)
                 if cx is None or (gx[s] - cx) % n != 0:
                     ok = False
-        print("%s residues default param c%d %s curves (-param 2, sigma "
+        what = " ".join("%s=%s" % kv for kv in env.items()) if env else ""
+        print("%s residues default param c%d %s curves %s(-param %d, sigma "
               "%s..%s)" % ("ok  " if ok else "FAIL", d, curves or "default",
+                           what + " " if what else "", param,
                            min(gx) if gx else "?", max(gx) if gx else "?"))
         if not ok:
-            fails.append("residues default param c%d\n%s" % (d, out[-1500:]))
+            fails.append("residues default param c%d %s\n%s"
+                         % (d, what, out[-1500:]))
 
 
 def saved_param(path):
