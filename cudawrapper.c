@@ -10,7 +10,7 @@
 #include "gpu_stage1.h"
 #include "gpu_stage2.h"
 #include "gpu_s2poly.h"
-#include "gpu_edw_stub.h"
+#include "gpu_edw.h"
 
 
 #define TWO32 4294967296 /* 2^32 */
