@@ -8,7 +8,8 @@ that B1 is the usual level for (B1 = 3e6/11e6/43e6/110e6/260e6 -> 40/45/50/
 model, exactly what "ecm -v" prints as "Expected number of curves" (1/p):
 ecmprob (B1, B2, 10^(digits-0.5)/c, dF^2 k, S), c the parametrization's
 smoothness correction (print_expcurves, ecm.c; via tlevel_prob.c linked
-with .libs/libecm.a), with the param, B2, dF, k and Brent-Suyama S that the
+with .libs/libecm.a; for -param 4 the value 1.268 measured in
+gpu_dev/curves/REPORT.md), with the param, B2, dF, k and Brent-Suyama S that the
 GPU run used (recorded per cell by bench.py).  With t the measured seconds
 per curve (stage 1 + stage 2) of the cell:
 
@@ -32,6 +33,7 @@ Usage:
                                    evaluate it.  The GPU's own defaults
                                    (-param 2 and its S):
                                    --measure L --param 2 --smode gpu
+                                   (-param 4: --param 4 --smode gpu)
   tlevel.py --validate [SIZE:B1:PARAM ...]
                                    check the model against the "Expected
                                    number of curves" table that a CPU
@@ -246,7 +248,7 @@ def cpu_table(size, b1, param):
 def validate(specs):
     if not specs:
         specs = ["155:3e6:3", "200:11e6:3", "300:43e6:3", "200:110e6:2",
-                 "250:43e6:1", "100:260e6:2"]
+                 "250:43e6:1", "100:260e6:2", "60:3e6:4", "270:110e6:4"]
     worst = 0.0
     for sp in specs:
         size, b1, param = sp.split(":")
