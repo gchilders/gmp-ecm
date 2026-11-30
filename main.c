@@ -97,7 +97,9 @@ usage (void)
     printf ("\nOptions:\n");
     printf ("  -x0 x        use x as initial point\n"); 
     printf ("  -y0 y        use y as initial point (Weierstrass form)\n"); 
-    printf ("  -param i     which parametrization should be used [ecm]\n");
+    printf ("  -param i     which parametrization should be used [ecm]\n"
+            "               (4: twisted Edwards curves with torsion Z/6, see\n"
+            "               README.gpu)\n");
     printf ("  -sigma s     use s as parameter to compute curve's coefficients"
           "\n               can use -sigma i:s to specify -param i at the same"
                                                               " time [ecm]\n");
@@ -1515,6 +1517,7 @@ main (int argc, char *argv[])
         }
       else if (param != ECM_PARAM_DEFAULT && !IS_BATCH_MODE (param) 
                && param != ECM_PARAM_SUYAMA && param != ECM_PARAM_WEIERSTRASS
+               && param != ECM_PARAM_EDWARDS_Z6
                && param != ECM_PARAM_HESSIAN
 	       && param != ECM_PARAM_TWISTED_HESSIAN)
         {
