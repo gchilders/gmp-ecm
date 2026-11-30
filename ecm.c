@@ -1071,13 +1071,15 @@ void max_continuation( chain_element *Lchain, uint8_t *chain_length, uint8_t i )
 	   B1done is set to B1 if stage 1 completed normally,
 	   or to the largest prime processed if interrupted, but never
 	   to a smaller value than B1done was upon function entry.
-   Return value: ECM_FACTOR_FOUND_STEP1 if a factor, otherwise 
+   Return value: ECM_FACTOR_FOUND_STEP1 if a factor, otherwise
            ECM_NO_FACTOR_FOUND
+   quiet_lchain: no "Lchain_codes.dat file failed to open" message (the
+           CPU reference of -param 4 runs here too; the message is -param 0's)
 */
 static int
 ecm_stage1 (mpz_t f, mpres_t x, mpres_t A, mpmod_t n, double B1, 
             double *B1done, mpz_t go, int (*stop_asap)(void), 
-            char *chkfilename)
+            char *chkfilename, int quiet_lchain)
 {
   mpres_t b, z, u, v, w, xB, zB, xC, zC, xT, zT, xT2, zT2;
   uint64_t p, r, last_chkpnt_p;
@@ -1144,7 +1146,7 @@ ecm_stage1 (mpz_t f, mpres_t x, mpres_t A, mpmod_t n, double B1,
       Lchain[2].comp_offset_2 = 1;
       Lchain[2].dif_offset = 1;
     }
-    else
+    else if (!quiet_lchain)
     {
       outputf (OUTPUT_NORMAL, "Lchain_codes.dat file failed to open, using prac\n");
     }
@@ -2278,7 +2280,8 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
 	    if(E->type == ECM_EC_TYPE_MONTGOMERY)
 #endif
             youpi = ecm_stage1 (f, P.x, P.A, modulus, B1, B1done, go, 
-                                stop_asap, chkfilename);
+                                stop_asap, chkfilename,
+                                param == ECM_PARAM_EDWARDS_Z6);
 #ifdef HAVE_ADDLAWS
 	    else{
 		ell_point_init (PE, E, modulus);
