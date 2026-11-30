@@ -109,7 +109,10 @@ curves/s figures from measurement only.
    GPU's sigma range; large work (new stage-1 kernels, curve construction,
    a stage-2 entry point; the roots are Edwards already), and GMP-ECM's
    probability model has no correction for these families, so the gain
-   needs its own validation first.
+   needs its own validation first.  (In progress: the Z/6 family, a = -1,
+   gpu_dev/EDW_PROTOTYPE.md; its production stage-1 kernels are entry F-K:
+   0.835x the -param 2 ladder's stage-1 time, size-weighted, 0.83-0.85 at
+   250-300 digits.)
 2. CPU threads assisting stage 2 (15 idle cores; a core does stage 2 ~80x
    slower than the GPU, so ~15-18 % more stage-2 capacity, which is now
    25-30 % of the time): +3-5 %, medium work (curve hand-off, sync thread
@@ -2543,3 +2546,325 @@ check_products.sh PASS in both modes on all 17 cells (new: Dickson(3) at
 (30), -param 3 saves), and in the new mode with EXTRA="-power 1" (17
 cells) and "-power 2" (3 cells).  The roots / RNS / polynomial code did not
 change after section V (rns_test, polyalg_test, roots_test ALL OK there).
+
+### F-K. Edwards stage-1 kernel (GPU kernel track; gpu_edw.h / gpu_edw.cu / gpu_edw_kernel.cuh)
+
+What: the production GPU kernels and host driver for stage 1 on twisted
+Edwards curves -x^2 + y^2 = 1 + d x^2 y^2 (a = -1, the Z/6 family's form;
+curve generation, recoding policy, integration, stage-2 hand-off and
+save/resume are the host track's).  Why: the prototype
+(gpu_dev/EDW_PROTOTYPE.md) measured 0.80-0.93x the -param 2 ladder's time
+per bit, worth about x1.14 factors per hour for T6 (curves/REPORT.md), and
+left the L >= 27 addition at ~40 % of the multiply rate unexplained.
+
+API (gpu_edw.h, plain C, documented there):
+
+    int gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
+                        const mpz_t N, const mpz_t *x0, const mpz_t *y0,
+                        const mpz_t *d, unsigned ncurves,
+                        const uint32_t *ops, size_t nops, int w, int verbose,
+                        float *gputime, float *buildtime);
+    uint32_t *gpu_edw_recode (const mpz_t s, int w, size_t *nops,
+                              uint64_t *ndbl, uint64_t *nadd);
+    size_t gpu_edw_max_bits (void);
+    unsigned gpu_edw_default_curves (size_t bits);
+    int gpu_edw_choose_w (size_t bits, unsigned ncurves, size_t free_mem);
+    size_t gpu_edw_bytes_per_curve (size_t bits, int w);
+
+* Scalar format ("op stream", one owner: gpu_edw_recode, width-w NAF):
+  s = (...(e_0 2^n_1 + e_1) 2^n_2 ...) 2^n_m + e_m, one 32-bit word per k:
+  bits 16-31 n_k (doublings before the addition, <= 65535), bit 13 NOADD
+  (e_k = 0), bit 12 NEG, bits 0-11 (|e_k| - 1) / 2 < 2^(w-2).  op 0 is the
+  leading digit (n_0 = 0, positive); every later addition has n_k >= 1 (the
+  kernel takes the addition's T from the doubling before it; checked).
+  w = 2 .. 14 (12 bits of index).
+* Results: (X : Y : Z) = [s] P per curve, canonical residues mod N, and
+  factors[i] = 0; a curve whose table inversion meets a non-invertible
+  element gets factors[i] = gcd (that curve's product of table Z's, N) > 1
+  (possibly N) and X = Y = Z = 0, the other curves unaffected.  Return:
+  number of such curves (>= 0), or -1 no kernel, -2 N too big, -3 not even
+  one block fits in memory, -4 bad argument.  The device is selected and
+  initialised by the caller exactly as for gpu_ecm_stage1
+  (select_and_init_GPU, cudacommon.cu); the API uses the current device.
+
+How (gpu_edw.cu, gpu_edw_kernel.cuh):
+
+1. Table: edw_build_kernel computes P_(j+1) = P_j + 2P (extended
+   coordinates, add-2008-hwcd-3 with 2P precomputed, dbl-2008-hwcd for
+   2P) for the 2^(w-2) odd multiples and stores (X_j Q_(j-1), Y_j Q_(j-1),
+   Z_j) with Q_j = Z_0 .. Z_j, plus Q_last per curve; paced launches
+   (gpu_pace, ~100 ms, the state between launches in a scratch buffer).
+   Its products are rolled (one product per short loop; compile time: the
+   L 29 build kernel 44176 -> 17736 instructions), as are the tree's and
+   the normalisation's.
+2. Batched inversion over the whole batch (all curves share N): a product
+   tree of the Q_last on the GPU (edw_tree_kernel, up and down), one
+   mpz_invert on the host (the "final gcd"; no other host GMP).  If the
+   top is not invertible, the per-curve Q_last are read back, the curves
+   with gcd > 1 get it as their result and their Q_last := 1, and the tree
+   is redone (tested: the other curves stay right).
+3. edw_norm_kernel (paced, top down): x_j, y_j from one running inverse,
+   entries (y - x, y + x, 2d x y), each reduced below N (the prototype's
+   bounds, gpu_dev/edw_bounds.py, assume entries < N).
+4. edw_stage1_kernel over the op stream in ~100 ms launches (gpu_pace on
+   the doubling count), the state X, Y, Z in global memory between them.
+5. Shapes: solo L 1..32 (every L; even/odd products of entry C1) and
+   distributed TPI 2..32 x L 2..24 (gm_mul_dist, no new arithmetic), timed
+   against each other on a synthetic "12 doublings + 1 addition" stream
+   like gpu_ecm_stage1_plan (solo L and L + 1 both timed);
+   GMPECM_EDW_KERNEL=TPI[:L] forces a shape.  Curves by default: the
+   kernel's occupancy fill (blocks/SM x SMs x 128 / TPI).
+6. Memory: per curve (3 x 2^(w-2) + 17) n words (table 12 KB x L at
+   w = 12, plus points, state, scratch, tree).  gpu_edw_choose_w takes the
+   largest w <= 12 whose batch fits in the free memory (cudaMemGetInfo less
+   64 MB, x 0.95); gpu_edw_stage1 runs sub-batches if the given w does not
+   fit (GMPECM_EDW_MEM=bytes simulates a smaller GPU: tested).
+7. Kernel sets: every gpu_kset_NN.cu instantiates the four Edwards kernels
+   for its L (gpu_kernels.h: gpu_kernel_set.edw); GPU_KSETS=dev as before
+   (solo 1..32, distributed 1..16: max 16380 bits); -DGPU_NO_EDW leaves
+   them out (gpu_edw_max_bits () = 0).  The non-Edwards SASS of the sets is
+   unchanged (cuobjdump of gpu_kset_00 / 16 / 21: all 94 / 10 / 10
+   non-Edwards functions identical, whitespace-normalised).
+
+#### The L >= 27 slowdown: instruction fetch (ncu)
+
+ncu (`--set full`, one launch of ~1024 doublings of the real w = 12
+stream at B1 = 2000, 11776 curves; ncu locks the clocks at 1.5 GHz) on the
+prototype kernel, a=-1 affine, L = 22 against L = 27:
+
+| counter | L = 22 | L = 27 |
+|---|---|---|
+| duration | 37.68 ms | 61.32 ms |
+| sm__pipe_fmaheavy_cycles_active (the IMAD.WIDE pipe), % of peak | 95.5 | 87.9 |
+| issued instructions per cycle per SM / issue slots busy | 1.21 / 30.2 % | 1.12 / 27.8 % |
+| stall per issued instruction: wait (fixed latency) | 5.07 | 5.01 |
+| stall: no_instruction | **0.019** | **0.562** |
+| stall: long_scoreboard / math_pipe_throttle / dispatch | 0.003 / 0.126 / 0.353 | 0.005 / 0.156 / 0.383 |
+| local memory (spills): L1 hit rate | - (none) | 98.9 % |
+| L2 sectors from the SM's instruction / constant path (lts__t_sectors_srcnode_gpc - srcunit_tex) | 4.7 M | **38.8 M** |
+
+Source-level sampling (SASS grouped by execution count): at L = 27 the
+loop is 382 KB of SASS, the addition 200 KB (12543 instructions, 6
+products, 82 LDG) and the doubling 182 KB (11407); 29 % of the addition's
+stall samples are no_instruction against 4.3 % in the doubling.  At L = 22
+the addition is 132 KB and the doubling 121 KB, with 1.0 % / 0.2 %.  The
+same split on synthetic streams (doubling-only; alternating 1 doubling + 1
+addition):
+
+| stream | L | fmaheavy % | no_instruction | instruction-path L2 sectors |
+|---|---|---|---|---|
+| doubling only | 22 | 95.3 | 0.01 | 0.03 M |
+| doubling only | 27 | 93.7 | 0.06 | 35.7 M |
+| alternating | 22 | 91.7 | 0.40 | 49.5 M |
+| alternating | 27 | **61.7** | **3.80** | 74.4 M |
+
+Diagnosis: the instruction working set.  A 121 KB doubling loop runs
+entirely from the SM's instruction caches (no L2 instruction traffic); a
+182 KB one streams from L2 but its sequential misses stay hidden (93.7 %);
+when the two paths of a 254-382 KB loop alternate, each comes in cold and
+the warps (2 per scheduler) wait on instruction fetch.  Not the cause
+(already ruled out by the prototype, confirmed here): table loads
+(long_scoreboard 0.005), spills (L1 hits), divergence (none), issue
+slots (28 % busy).
+
+Fix (gpu_edw_kernel.cuh, "layout 2", from L = 23): shrink the code that a
+step executes, without changing the products or their bounds:
+
+* doubling front: the 4 squarings as one squaring in a 4-pass loop (the
+  four slots X, Y, X+Y, Z rotate by register moves);
+* the doubling and the addition share one output stage X3 = EF, Y3 = GH,
+  Z3 = FG, itself one product in a 3-pass loop on four rotating slots
+  (H, G, F, E): S0 <- S0 S1 then rotate gives HG, GF, FE;
+* the doubling before an addition no longer computes T3 = EH (that product
+  ran only there, once per ~13 doublings, always cold): it parks E, H in
+  the state buffer (free while the kernel runs; st/ld.global.cg, which the
+  compiler cannot forward) and the addition front computes T, A, B, C as
+  one product in a 4-pass loop (operands rotating through three slots, the
+  second one loaded: H, then the entry's y-x, y+x, 2dxy).
+
+The L = 27 stage-1 kernel shrinks from 382 KB to 111 KB of SASS.  Steps, at
+L = 27 in bench mode (`edw_bench` ONLY=1, w = 12, 11776 curves, linked with
+a libecm without Edwards kernels; ratio = time per bit / adjacent -param 2
+ladder runs):
+
+| variant | addition (incl. T) vs in-register rate, alternating stream | stage 1 vs p2 |
+|---|---|---|
+| prototype (layout 0) | 39.7 % | 0.925 |
+| shared 4M output stage, 3-pass addition front (layout 1) | 48.5 % | 0.912 |
+| T moved into a 4-pass addition front, 3M output stage (squarings, output unrolled) | 49.5 % | 0.900 |
+| + rolled squarings | 74.6 % | 0.846 |
+| + rolled output stage (**layout 2, final**) | **90.5 %** (doubling 97.4 %) | **0.830** |
+
+ncu on the final kernel (L = 27, same launches as above): no_instruction
+0.562 -> **0.01** per issued instruction (real stream; alternating 3.80 ->
+0.01), instruction-path L2 sectors 38.8 M -> 0.02 M, fmaheavy 87.8 % ->
+**94.8 %** (alternating 61.7 -> 93.9 %), launch 61.3 -> 56.8 ms, 6.6 %
+more instructions (the moves; issue slots stay ~30 % busy).  L = 32:
+0.913 -> 0.839 (addition 87.2 %, doubling 95.5 %, 392 B of spills).
+
+Where the rolled loops do not pay: they cost moves and the overlap
+between consecutive products, so below the instruction-cache limit the
+straight-line loop is faster: layout 2 at L 17 / 22: 0.873 / 0.831
+against 0.833 / 0.815; layout 1 with rolled squarings (production path, L
+11 / 17 / 21 / 22): 0.881 / 0.864 / 0.828 / 0.850 against 0.840 / 0.833 /
+0.811 / 0.823; rolled squarings alone at L 7: 0.920 against 0.842.  At L
+24 / 26 layout 2 gives 0.828 / 0.824 against 0.831 / 0.885.  So: layout 0
+up to L = 22, layout 2 from 23 (gpu_edw_layout; -DGPU_EDW_SPLIT=k forces
+one).  Pitfall found on the way: a benchmark that instantiates the same
+kernel template as libecm and links libecm.a gets two copies of the
+kernel under one host stub, and the CUDA runtime may run either; such
+A/B runs must link a libecm built with the same settings (or none).
+
+#### The ladders (ncu, for the record; not changed)
+
+One 1024-bit launch of gpu_stage1_kernel, 11776 curves:
+
+| kernel | fmaheavy (IMAD.WIDE pipe) | ALU pipe | issue slots | wait / no_instruction / dispatch stall | local (spill) sectors |
+|---|---|---|---|---|---|
+| -param 2, L = 21 | 92.8 % | 12.6 % | 29.9 % | 4.92 / 0.08 / 0.43 | 0 |
+| -param 3, L = 21 | 93.4 % | 13.9 % | 30.6 % | 4.75 / 0.08 / 0.46 | 0 |
+| -param 2, L = 32 | 93.9 % | 7.3 % | 27.5 % | 5.67 / 0.11 / 0.24 | 67.8 M |
+| -param 3, L = 32 | 95.4 % | 8.0 % | 28.2 % | 5.65 / 0.04 / 0.25 | 30.2 M |
+
+So the "92 % of the IMAD.WIDE peak" of entry C2 holds (92.8-93.4 % at
+L = 21, measured).  Headroom: ~5-7 % at most, spread over dispatch stalls
+(the IMAD.WIDE issue cadence at 2 warps per scheduler) and, for -param 2 at
+L = 32, its spills and the d read per step (long_scoreboard 0.10).
+
+#### Timing (production path, `edw_bench L api 3000000 12`)
+
+gpu_edw_stage1 itself (table build, GPU inversion and normalisation
+included) on a prefix of the w = 12 stream of s(3e6) with >= ~400 ms of
+ladder time, at its own default curve count, 3 runs alternating with the
+ladders; p2 / p3: the -param 2 / -param 3 ladder kernels in the same
+process (medians of 3, measured before the API runs, see below), at their
+own full-GPU count.  Totals: time per bit x bits(s) (4.33e6 / 1.59e8 at
+B1 = 3e6 / 110e6) + the build once.
+
+| L | curves (Edwards / ladders) | w | Edwards ns/curve-bit | build ns/curve | p2 | p3 | B1=3e6 vs p2 | vs p3 | B1=110e6 vs p2 | vs p3 | build share at 3e6 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 7 | 29440 / 35328 | 12 | 0.2797 | 966 | 0.3244 | 0.2899 | **0.863** | 0.966 | 0.862 | 0.965 | 0.08 % |
+| 11 | 23552 / 23552 | 12 | 0.6460 | 1909 | 0.7637 | 0.6756 | **0.846** | 0.957 | 0.846 | 0.956 | 0.07 % |
+| 17 | 11776 / 11776 | 12 | 1.4688 | 4160 | 1.7521 | 1.5486 | **0.839** | 0.949 | 0.838 | 0.948 | 0.07 % |
+| 21 | 11776 / 11776 | 12 | 2.2044 | 6040 | 2.7233 | 2.3847 | **0.810** | 0.925 | 0.809 | 0.924 | 0.06 % |
+| 22 | 11776 / 11776 | 12 | 2.4237 | 6586 | 2.9512 | 2.6010 | **0.822** | 0.932 | 0.821 | 0.932 | 0.06 % |
+| 27 | 11776 / 11776 | 12 | 3.6878 | 9644 | 4.4020 | 3.8994 | **0.838** | 0.946 | 0.838 | 0.946 | 0.06 % |
+| 29 | 11776 / 11776 | 12 | 4.2336 | 11073 | 5.1094 | 4.4687 | **0.829** | 0.948 | 0.829 | 0.947 | 0.06 % |
+| 32 | 11776 / 11776 | 12 | 5.2089 | 14080 | 6.1388 | 5.4157 | **0.849** | 0.962 | 0.849 | 0.962 | 0.06 % |
+
+Weighted with the bench's size weights (c60..c300 on L 7, 11, 17, 21, 27,
+29, 32), stage 1 costs **0.835x** of -param 2 (prototype 0.874) and 0.947x
+of -param 3; at 250-300 digits (L 27-32) 0.83-0.85 (target ~0.85 met;
+prototype 0.913-0.926).  The prototype's projection "0.832 if the L >= 27
+addition ran at 90 %" is what was measured.  Table build, GPU inversion and
+normalisation: 1-14 us per curve, <= 0.08 % of stage 1 at 3e6.  Values of
+an earlier session of the same kernels (and of the bench-mode runs above)
+agree within ~1 % (L 27: 0.833 / 0.838; drift of the whole GPU, both
+kernels slower by ~2 % in the later session).
+
+Observation: with the first version of the table build (straight-line,
+~1 KB of spills per thread at L >= 27), the -param 2 ladder at L = 32 ran
+~7 % slower in the same process after the Edwards kernels had run (6.05 ->
+6.51 ns per curve-bit; -param 3 and the other L unchanged), presumably
+through the larger local-memory reservation.  With the rolled build the
+effect is gone (6.139 before, 6.139 interleaved).
+
+Occupancy: L 7 runs 5 blocks/SM (92 registers, 29440 curves; a cap of 6
+blocks was tried: same speed at 35328 curves, dropped), L 11 4 blocks (cap
+4, as the prototype measured), L >= 17 2 blocks.  Registers / spills of the
+stage-1 kernel: L 21 246 / 0, L 22 254 / 0, L 27 254 / 0, L 29 255 / 0,
+L 32 255 / 392 B.
+
+Distributed shapes (planner's choice; dev kernel sets, B1 = 5000, ns per
+curve-bit excluding the build, against `ecm -gpu -param 2` on the same
+size, each at its own default curve count):
+
+| bits | Edwards shape (curves) | Edwards | -param 2 shape (curves) | -param 2 | ratio |
+|---|---|---|---|---|---|
+| 1100 | 4 x 9 (5888) | 9.59 | 4 x 9 (4416) | 11.15 | 0.86 |
+| 2000 | 4 x 16 (2944) | 27.4 | 4 x 16 (2944) | 32.7 | 0.84 |
+| 4000 | 8 x 16 (1472) | 107 | 8 x 16 (1472) | 128 | 0.84 |
+| 8000 | 16 x 16 (736) | 424 | 16 x 16 (736) | 506 | 0.84 |
+| 16380 | 32 x 16 (368) | 1673 | 32 x 16 (368) | 2028 | 0.83 |
+
+So the distributed kernels (gm_mul_dist, no new arithmetic) keep the
+solo ratio; limit 32 x 24 limbs = 24572 bits, as -param 2 (full kernel
+sets; the dev sets stop at 16380).  The table build is a larger share
+there (3.7 ms per curve at 16380 bits, 0.05 % of stage 1 at 3e6).
+
+#### Correctness
+
+gpu_dev/edw_test.cu (`flock ... ./edw_test`, 5-9 min, most of it the host
+reference at 24572 bits): the API's points against a host GMP scalar
+multiplication with the unified projective addition add-2007-bl (11M,
+nothing shared with the GPU formulas), compared projectively, and every
+coordinate canonical (< N); random N = p q, random curves.  Cases: the op
+stream sums back to s (200 scalars x w 2..14); solo L 2..32, every L, at
+s(1e4) with w 12 / 10 / 8 / 6 (256 curves, 4 checked each);
+distributed 2x2, 2x7, 4x4, 4x6, 8x3, 8x8, 16x2, 32x2, 2x16, 4x13, 32x5,
+16x16, 32x24; w 2..12 at L 21; edge scalars 1, 2, 3, 4, 5, 7, 8, 1023,
+1024, 2047, 2049, 4095, 65536 at w 2 / 4 / 12, 2^70001 + 1 and 2^70001
+(doubling runs above 65535), random << 100; the factor-in-inversion path:
+N = p q with one curve whose entry 3P = P + 2P meets the exceptional case
+of the addition law mod p (d x1 y1 x2 y2 = 1, constructed: 3B^2 - (2A +
+4)B - A^2 = 0 with A = x^2, B = y^2), at solo L 5 / 17 / 32 and 8 x 4: the
+return value is 1, that curve gets a multiple of p and Z = 0, every other
+curve is right; sub-batches (GMPECM_EDW_MEM: 1000 curves, 300 fit) with and
+without a planted factor; the planner's own shape and curve count at 200 ..
+24572 bits.  Final tree, full kernel sets: **112 cases ALL OK** (110 with
+the dev sets).  The prototype's check (`edw_bench check`, now on the
+shared kernels) passes for all four variants (a = +-1, extended /
+affine) at L 11 and for the production one at L 17-32.
+
+Existing kernels: cuobjdump of gpu_kset_00 / 16 / 21 before and after:
+all 94 / 10 / 10 non-Edwards functions have identical SASS
+(whitespace-normalised).  Stage-1 GPU time of the -param 2 / 3 ladders,
+`gpu_dev/edw_s1_ab.sh` (old = the tip before this work, B1 = 5e4, medians
+of 3, interleaved): c200 -param 2 2364 / 2363 ms, -param 3 2056 / 2056;
+c300 -param 2 5313 / 5314, -param 3 4692 / 4714 (+0.5 %, within the
+run-to-run spread; final full-kernel-set tree: 2301 / 2301, 2026 / 2030,
+5236 / 5239, 4598 / 4608 ms, all within 0.2 %).  check_suite.sh (full kernel sets, GPU_LOCK):
+PASS (residues, planted, check_products both modes, test.gpuecm).
+
+#### Compile time
+
+Per kernel set, nvcc of one gpu_kset_NN.cu with and without
+-DGPU_NO_EDW, the two side by side (four sets at once, so absolute times
+are contended; final tree):
+
+| set | contents | without | with Edwards | growth |
+|---|---|---|---|---|
+| gpu_kset_00 | solo 1-8, distributed + wide 1-8 | 99 s | 174 s | +76 % |
+| gpu_kset_16 | solo 21-22 | 165 s | 197 s | +19 % |
+| gpu_kset_10 | distributed + wide 21 | 174 s | 216 s | +24 % |
+| gpu_kset_20 | solo 29-30 | 283 s | 303 s | +7 % |
+| sum | | 721 s | 889 s | +23 % |
+
+ptxas time over a full build (its -v log): 605 s for the Edwards kernels
+against 1569 s for all others (+39 %); full build `make -j16` 11:20 here,
+on a machine shared with another agent (the log's 7:07 was quiet).  What
+costs: the straight-line stage-1 kernel at L <= 22 (14 products of code;
+at L 22 it compiles as long as s2_setup) and, in gpu_kset_00, the
+distributed kernels of L 1-8 next to the solo ones.  Rolled layouts at
+L <= 22 would halve the growth of those sets (probe: solo L 22 alone
+44 s -> 64 s straight-line, 52-55 s rolled) at 2-5 % of stage-1 speed,
+so the straight-line loop was kept; the table build, tree and
+normalisation are rolled (L 29: 68.8k -> 38.4k Edwards instructions per
+L), and the rolled layout from L 23 is also the smaller code
+(gpu_kset_20: +7 %).  -DGPU_NO_EDW in NVCCFLAGS removes all of it.
+
+#### Tried and dropped
+
+* Layout 1 (shared output stage only) and layout 2 without rolled
+  squarings: 0.912 / 0.900 at L 27 (table above).
+* Rolled loops at L <= 22: slower (above).
+* A register cap of 6 blocks at L 7: no gain.
+* Forcing w = 12 when it does not fit: the sub-batches halve the
+  occupancy and double the time (L 27 under memory pressure: 1.63x p2);
+  gpu_edw_choose_w picks the window from the free memory instead.
+
+Not done / limits: wide (TPI 64/128) and NTT shapes (N > 24572 bits:
+gpu_edw_max_bits); a = 1 curves (Z/12, Z/2xZ/8) have no production kernel
+(edw_bench keeps the prototype's a = 1 variants); the planner times one
+synthetic stream (16-entry table), not w; the doubling's register cap is
+fixed per L.

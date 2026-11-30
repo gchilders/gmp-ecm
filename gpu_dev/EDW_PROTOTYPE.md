@@ -8,6 +8,13 @@ thresholds: a time per bit <= 0.93x param 2 justifies the full
 implementation, <= 0.987x gives +5 % factors/hour (T6 family), and > 1.055x
 loses.
 
+**Update (production kernels, gpu_dev/PERF_LOG.md entry F-K):** the
+L >= 27 addition slowdown of section 5 is instruction fetch (ncu: warps
+stalled on "no instruction", 8x the instruction-path L2 traffic of L 22);
+a rolled loop from L 23 fixes it: L 27 / 29 / 32 now 0.84 / 0.83 / 0.85 of
+-param 2, size-weighted 0.835 (production path, table build included).
+The kernels below now live in gpu_edw_kernel.cuh.
+
 **Answer (measured, RTX 3070, same binary, same curve count, back to back).**
 
 | L (bench size) | best kernel | stage-1 time vs p2 | vs p3 |
