@@ -9,6 +9,7 @@
         -o edw_bench_21 edw_bench.cu ../.libs/libecm.a -lgmp -lgomp
    flock bench/.gpu.lock ./edw_bench_21 check 10000 6,8,10,12
    flock bench/.gpu.lock ./edw_bench_21 bench 3000000 6,8,10,12 [ms]
+   flock bench/.gpu.lock ./edw_bench_21 api 3000000 12   (production path)
 
    Curves: a = -1 (-x^2 + y^2 = 1 + d x^2 y^2) and a = 1, random x, y mod
    N, d solved from them.  Scalar: s = compute_s (B1) of libecm (the batch
@@ -26,7 +27,8 @@
    its private copy of the kernels (git 1426fea has them); -DGPU_EDW_MINB=k
    sets the register cap.
 
-   Env: CURVES (count; default = the -param 2 kernel's full-GPU count),
+   Env: ONLY=1 (only the production a = -1 affine kernel),
+   CURVES (count; default = the -param 2 kernel's full-GPU count),
    TBITS (scalar bits per timing run; default from a target time). */
 
 #include <stdio.h>
@@ -411,7 +413,7 @@ main (int argc, char **argv)
       fprintf (stderr, "table of w=%d (%.2f GB) does not fit\n", wmax, tabw * 4e-9);
       return 1;
     }
-  CK (cudaMalloc (&gscr, (size_t) 4 * L * nc * 4));
+  CK (cudaMalloc (&gscr, (size_t) 9 * L * nc * 4));
   CK (cudaMalloc (&gstate, (size_t) 3 * L * nc * 4));
   CK (cudaMalloc (&gdata, (size_t) 4 * L * nc * 4));
   CK (cudaMalloc (&gdd, (size_t) L * nc * 4));
@@ -498,8 +500,9 @@ main (int argc, char **argv)
     CK (cudaMemcpy (gpts, pts[ai].data (), pts[ai].size () * 4,
                     cudaMemcpyHostToDevice));
     CK (cudaEventRecord (e0));
-    bfn[ai][aff]<<<gblocks, GPU_TPB>>> (gpts, gtab, gscr, gstate, NULL, nent,
-                                        top, nc, gN, gN + L, np0, 1, kc);
+    bfn[ai][aff]<<<gblocks, GPU_TPB>>> (gpts, gtab, gscr, gstate, NULL, 0,
+                                        nent, nent, top, nc, gN, gN + L, np0,
+                                        1, kc);
     CK (cudaEventRecord (e1));
     CK (cudaGetLastError ());
     double ms = elapsed ();
@@ -648,6 +651,78 @@ main (int argc, char **argv)
   if (!check)
     ladders (3);
 
+  /* "api": the production path (gpu_edw_stage1, table build and GPU
+     normalisation included) on a prefix of s(B1) with >= tbits doublings,
+     at its own default curve count and window, 3 runs alternating with the
+     ladders; per curve-bit, and totals for B1 = 3e6 / 110e6 (bits of s:
+     4.33e6 / 1.59e8) with the build added once */
+  if (strcmp (argv[1], "api") == 0)
+    {
+      unsigned dummy = 0;
+      select_and_init_GPU (-1, &dummy, 0);
+      char shape[32];
+      snprintf (shape, sizeof shape, "1:%d", L);
+      setenv ("GMPECM_EDW_KERNEL", shape, 1);
+      const size_t bits = mpz_sizeinbase (N, 2);
+      const unsigned enc = getenv ("ECURVES") ? atoi (getenv ("ECURVES"))
+                                              : gpu_edw_default_curves (bits);
+      const int ew = getenv ("EW") ? atoi (getenv ("EW"))
+                                   : gpu_edw_choose_w (bits, enc, 0);
+      size_t nops;
+      uint32_t *ops = gpu_edw_recode (s, ew, &nops, NULL, NULL);
+      size_t o1 = 1;
+      uint64_t nd = 0;
+      while (o1 < nops && nd < tbits)
+        nd += ops[o1++] >> GPU_EDW_OP_SHIFT;
+      std::vector<__mpz_struct> cx (enc), cy (enc), cd (enc), cX (enc),
+        cY (enc), cZ (enc), cf (enc);
+      for (unsigned i = 0; i < enc; i++)
+        {
+          mpz_inits (&cx[i], &cy[i], &cd[i], &cX[i], &cY[i], &cZ[i], &cf[i],
+                     NULL);
+          do
+            {
+              mpz_urandomm (&cx[i], rs, N);
+              mpz_urandomm (&cy[i], rs, N);
+              mpz_mul (t, &cx[i], &cx[i]); mpz_mul (u, &cy[i], &cy[i]);
+              mpz_mul (&cd[i], t, u); mpz_mod (&cd[i], &cd[i], N);
+              mpz_sub (u, u, t); mpz_sub_ui (u, u, 1);
+            }
+          while (!mpz_invert (&cd[i], &cd[i], N));
+          mpz_mul (&cd[i], &cd[i], u); mpz_mod (&cd[i], &cd[i], N);
+        }
+#define MZ(v) ((mpz_t *) (v).data ())
+      std::vector<double> te, tb, tp2, tp3;
+      for (int rep = 0; rep < 3; rep++)
+        {
+          tp2.push_back (time_ladder (2, tbits));
+          float ms, bms;
+          int r = gpu_edw_stage1 (MZ (cX), MZ (cY), MZ (cZ), MZ (cf), N,
+                                  MZ (cx), MZ (cy), MZ (cd), enc, ops, o1, ew,
+                                  0, &ms, &bms);
+          if (r < 0)
+            {
+              printf ("gpu_edw_stage1 returned %d\n", r);
+              return 1;
+            }
+          te.push_back ((ms - bms) * 1e6 / ((double) nd * enc));
+          tb.push_back (bms * 1e6 / enc);
+          tp3.push_back (time_ladder (3, tbits));
+        }
+      const double e = median3 (te), b = median3 (tb), p2 = median3 (tp2),
+        p3 = median3 (tp3);
+      const double bits3 = 4.33e6, bits110 = 1.59e8;
+      printf ("API L=%d curves %u (ladders %u) w=%d %lu dbl: edw %.4f ns/curve-bit,"
+              " build %.0f ns/curve; p2 %.4f p3 %.4f; per-bit vs p2 %.4f vs p3"
+              " %.4f; B1=3e6 vs p2 %.4f vs p3 %.4f; B1=110e6 vs p2 %.4f vs p3"
+              " %.4f\n", L, enc, nc, ew, (unsigned long) nd, e, b, p2, p3,
+              e / p2, e / p3, (e * bits3 + b) / (p2 * bits3),
+              (e * bits3 + b) / (p3 * bits3), (e * bits110 + b) / (p2 * bits110),
+              (e * bits110 + b) / (p3 * bits110));
+      free (ops);
+      return 0;
+    }
+
   int fails = 0;
   bool did_rates[2][2] = {};
   for (int w : ws)
@@ -677,6 +752,9 @@ main (int argc, char **argv)
       for (int ai = 0; ai < 2; ai++)
         for (int aff = 0; aff < 2; aff++)
           {
+            /* ONLY=1: the production kernel (a = -1, affine table) only */
+            if (getenv ("ONLY") && atoi (getenv ("ONLY")) && (ai || !aff))
+              continue;
             double bms = build (ai, aff, w, st.top);
             double bns = bms * 1e6 / nc;
             size_t tbytes = (size_t) (1u << (w - 2)) * (aff ? 3 : 4) * L * 4;
@@ -714,6 +792,38 @@ main (int argc, char **argv)
             uint64_t na = 0;
             for (size_t o = 0; o < o1; o++)
               na += !(st.ops[o] & OP_NOADD);
+            /* PROF=dbl|alt|add|real: run that stream once (for ncu) */
+            if (getenv ("PROF"))
+              {
+                const std::string pm = getenv ("PROF");
+                stream sp;
+                uint32_t nent = 1u << (w - 2), rr = 12345;
+                if (pm == "real")
+                  sp = st;
+                else
+                  for (uint64_t b = 0; b < tbits / 2; b++)
+                    {
+                      rr = rr * 1103515245u + 12345u;
+                      sp.dbl_before.push_back (pm == "add" ? b * 8 : b);
+                      uint32_t op = (pm == "add" ? 0 : (1u << 16))
+                                    | ((rr >> 16) % nent)
+                                    | ((rr >> 8) & 1 ? OP_NEG : 0);
+                      if (pm == "dbl")
+                        op = (1u << 16) | OP_NOADD;
+                      sp.ops.push_back (op);
+                    }
+                if (pm != "real")
+                  sp.dbl_before.push_back (pm == "add" ? sp.ops.size () * 8
+                                                       : sp.ops.size ());
+                size_t o1 = 0;
+                while (o1 < sp.ops.size () && sp.dbl_before[o1] < tbits)
+                  o1++;
+                upload_ops (sp);
+                double ms = run_ops (efn[ai][aff], aff, sp, 0, o1);
+                printf ("PROF %s: %zu ops, %.1f ms\n", pm.c_str (), o1, ms);
+                upload_ops (st);
+                continue;
+              }
             if (!did_rates[ai][aff])
               {
                 /* doubling-only and "doubling with T + addition" rates */

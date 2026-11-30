@@ -41,7 +41,9 @@
  *     bit 13       GPU_EDW_OP_NOADD: e_k = 0 (doublings only)
  *     bit 12       GPU_EDW_OP_NEG: e_k < 0
  *     bits 0..11   idx = (|e_k| - 1) / 2, which must be < 2^(w-2)
- * ops[0] is the leading digit: n_0 = 0, e_0 > 0 (an addition).  The table
+ * ops[0] is the leading digit: n_0 = 0, e_0 > 0 (an addition); every
+ * later addition has n_k >= 1 (the kernel takes the T coordinate the
+ * addition needs from the doubling just before it).  The table
  * on the GPU holds the 2^(w-2) points P, 3P, ..., (2^(w-1) - 1) P.
  * gpu_edw_recode writes the width-w NAF of s in this form (any stream that
  * follows the rules gives the right [s] P).  s = 1 gives one op.
