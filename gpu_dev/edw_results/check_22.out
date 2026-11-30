@@ -1,0 +1,33 @@
+KERNEL L=22 param2 ladder          regs 226  local    0 B  smem      0 B  blocks/SM 2 x 128 threads
+KERNEL L=22 param3 ladder          regs 244  local    0 B  smem      0 B  blocks/SM 2 x 128 threads
+KERNEL L=22 edw a=-1 ext           regs 254  local    0 B  smem      0 B  blocks/SM 2 x 128 threads
+KERNEL L=22 edw a=-1 aff           regs 254  local    0 B  smem      0 B  blocks/SM 2 x 128 threads
+KERNEL L=22 edw a=+1 ext           regs 250  local    0 B  smem      0 B  blocks/SM 2 x 128 threads
+KERNEL L=22 edw a=+1 aff           regs 250  local    0 B  smem      0 B  blocks/SM 2 x 128 threads
+KERNEL L=22 edw build a=-1         regs 255  local  328 B  smem      0 B  blocks/SM 2 x 128 threads
+KERNEL L=22 mulrate mul            regs 154  local    0 B  smem      0 B  blocks/SM 3 x 128 threads
+KERNEL L=22 mulrate sqr            regs 218  local    0 B  smem      0 B  blocks/SM 2 x 128 threads
+L=22 curves 11776 (param-2 kernel: 2 blocks/SM x 46 SMs x 128); EDW_PREFETCH 0 EDW_MINB 1 EDW_TABTEST 0 EDW_TPB 128 EDW_SYNC 0
+B1=10000: s has 14447 bits
+RATE L=22 ns per product 0.3488, per squaring 0.2705 (S/M 0.776; in registers, GPU-wide, 11776 curves)
+w=6: 14446 doublings, 2047 additions (1 per 7.057 bits), 2048 ops, table 16 points
+CHECK L=22 edw a=-1 ext w=6: 6/6 curves equal to GMP
+CHECK L=22 edw a=-1 aff w=6: 6/6 curves equal to GMP
+CHECK L=22 edw a=+1 ext w=6: 6/6 curves equal to GMP
+CHECK L=22 edw a=+1 aff w=6: 6/6 curves equal to GMP
+w=8: 14447 doublings, 1597 additions (1 per 9.046 bits), 1598 ops, table 64 points
+CHECK L=22 edw a=-1 ext w=8: 6/6 curves equal to GMP
+CHECK L=22 edw a=-1 aff w=8: 6/6 curves equal to GMP
+CHECK L=22 edw a=+1 ext w=8: 6/6 curves equal to GMP
+CHECK L=22 edw a=+1 aff w=8: 6/6 curves equal to GMP
+w=10: 14439 doublings, 1302 additions (1 per 11.090 bits), 1303 ops, table 256 points
+CHECK L=22 edw a=-1 ext w=10: 6/6 curves equal to GMP
+CHECK L=22 edw a=-1 aff w=10: 6/6 curves equal to GMP
+CHECK L=22 edw a=+1 ext w=10: 6/6 curves equal to GMP
+CHECK L=22 edw a=+1 aff w=10: 6/6 curves equal to GMP
+w=12: 14446 doublings, 1104 additions (1 per 13.085 bits), 1105 ops, table 1024 points
+CHECK L=22 edw a=-1 ext w=12: 6/6 curves equal to GMP
+CHECK L=22 edw a=-1 aff w=12: 6/6 curves equal to GMP
+CHECK L=22 edw a=+1 ext w=12: 6/6 curves equal to GMP
+CHECK L=22 edw a=+1 aff w=12: 6/6 curves equal to GMP
+CHECK L=22 ALL OK

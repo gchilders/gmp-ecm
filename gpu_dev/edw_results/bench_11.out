@@ -1,0 +1,44 @@
+KERNEL L=11 param2 ladder          regs 118  local    0 B  blocks/SM 4
+KERNEL L=11 param3 ladder          regs 128  local    0 B  blocks/SM 4
+KERNEL L=11 edw a=-1 ext           regs 140  local    0 B  blocks/SM 3
+KERNEL L=11 edw a=-1 aff           regs 130  local    0 B  blocks/SM 3
+KERNEL L=11 edw a=+1 ext           regs 126  local    0 B  blocks/SM 4
+KERNEL L=11 edw a=+1 aff           regs 126  local    0 B  blocks/SM 4
+KERNEL L=11 edw build a=-1         regs 168  local    0 B  blocks/SM 3
+KERNEL L=11 mulrate mul            regs  72  local    0 B  blocks/SM 7
+KERNEL L=11 mulrate sqr            regs  96  local    0 B  blocks/SM 5
+L=11 curves 23552 (param-2 kernel: 4 blocks/SM x 46 SMs x 128)
+B1=3000000: s has 4328086 bits
+RATE L=11 ns per product 0.0909, per squaring 0.0731 (S/M 0.804; in registers, GPU-wide, 23552 curves)
+timing 22197 bits per run (~400 ms for the -param 2 ladder)
+LADDER L=11 p2 0.7640 p3 0.6758 ns/curve-bit (medians of 3)
+w=6: 4328081 doublings, 618482 additions (1 per 6.998 bits), 618483 ops, table 16 points
+OPRATE L=11 edw a=-1 ext: doubling 0.5937 ns, doubling+T+addition 1.4157 ns -> addition (incl. T) 0.8220 ns per curve; products/s: doubling 1.179e+10, addition 9.732e+09
+ROOF L=11 edw a=-1 ext: doubling at 95.2 % of the in-register product rate, addition 88.5 %
+RES L=11 a=-1 ext w=6 ns/bit 0.7076 p2adj 0.7697 ratio 0.9192 adds/bit 0.14257 build_ns_per_curve 21.4 table_B_per_curve 2816 host_norm_s 0.00
+OPRATE L=11 edw a=-1 aff: doubling 0.5930 ns, doubling+T+addition 1.3232 ns -> addition (incl. T) 0.7302 ns per curve; products/s: doubling 1.18e+10, addition 9.586e+09
+ROOF L=11 edw a=-1 aff: doubling at 95.3 % of the in-register product rate, addition 87.1 %
+RES L=11 a=-1 aff w=6 ns/bit 0.6951 p2adj 0.7696 ratio 0.9032 adds/bit 0.14257 build_ns_per_curve 14.2 table_B_per_curve 2112 host_norm_s 0.10
+OPRATE L=11 edw a=+1 ext: doubling 0.5918 ns, doubling+T+addition 1.5000 ns -> addition (incl. T) 0.9082 ns per curve; products/s: doubling 1.183e+10, addition 9.909e+09
+ROOF L=11 edw a=+1 ext: doubling at 95.5 % of the in-register product rate, addition 90.1 %
+RES L=11 a=+1 ext w=6 ns/bit 0.7168 p2adj 0.7736 ratio 0.9265 adds/bit 0.14257 build_ns_per_curve 17.6 table_B_per_curve 2816 host_norm_s 0.00
+OPRATE L=11 edw a=+1 aff: doubling 0.5911 ns, doubling+T+addition 1.4040 ns -> addition (incl. T) 0.8128 ns per curve; products/s: doubling 1.184e+10, addition 9.842e+09
+ROOF L=11 edw a=+1 aff: doubling at 95.6 % of the in-register product rate, addition 89.5 %
+RES L=11 a=+1 aff w=6 ns/bit 0.7044 p2adj 0.7742 ratio 0.9098 adds/bit 0.14257 build_ns_per_curve 15.7 table_B_per_curve 2112 host_norm_s 0.10
+w=8: 4328085 doublings, 481033 additions (1 per 8.997 bits), 481034 ops, table 64 points
+RES L=11 a=-1 ext w=8 ns/bit 0.6820 p2adj 0.7697 ratio 0.8861 adds/bit 0.11091 build_ns_per_curve 80.3 table_B_per_curve 11264 host_norm_s 0.00
+RES L=11 a=-1 aff w=8 ns/bit 0.6732 p2adj 0.7693 ratio 0.8751 adds/bit 0.11091 build_ns_per_curve 50.2 table_B_per_curve 8448 host_norm_s 0.45
+RES L=11 a=+1 ext w=8 ns/bit 0.6850 p2adj 0.7696 ratio 0.8900 adds/bit 0.11091 build_ns_per_curve 63.3 table_B_per_curve 11264 host_norm_s 0.00
+RES L=11 a=+1 aff w=8 ns/bit 0.6741 p2adj 0.7699 ratio 0.8756 adds/bit 0.11091 build_ns_per_curve 56.1 table_B_per_curve 8448 host_norm_s 0.44
+w=10: 4328077 doublings, 393609 additions (1 per 10.996 bits), 393610 ops, table 256 points
+RES L=11 a=-1 ext w=10 ns/bit 0.6613 p2adj 0.7664 ratio 0.8628 adds/bit 0.09065 build_ns_per_curve 319.1 table_B_per_curve 45056 host_norm_s 0.00
+RES L=11 a=-1 aff w=10 ns/bit 0.6581 p2adj 0.7693 ratio 0.8556 adds/bit 0.09065 build_ns_per_curve 195.1 table_B_per_curve 33792 host_norm_s 2.26
+RES L=11 a=+1 ext w=10 ns/bit 0.6674 p2adj 0.7698 ratio 0.8670 adds/bit 0.09065 build_ns_per_curve 247.7 table_B_per_curve 45056 host_norm_s 0.00
+RES L=11 a=+1 aff w=10 ns/bit 0.6584 p2adj 0.7696 ratio 0.8555 adds/bit 0.09065 build_ns_per_curve 218.4 table_B_per_curve 33792 host_norm_s 2.25
+w=12: 4328081 doublings, 332998 additions (1 per 12.997 bits), 332999 ops, table 1024 points
+RES L=11 a=-1 ext w=12 ns/bit 0.6500 p2adj 0.7642 ratio 0.8507 adds/bit 0.07681 build_ns_per_curve 1252.7 table_B_per_curve 180224 host_norm_s 0.00
+RES L=11 a=-1 aff w=12 ns/bit 0.6439 p2adj 0.7638 ratio 0.8431 adds/bit 0.07681 build_ns_per_curve 770.4 table_B_per_curve 135168 host_norm_s 10.08
+RES L=11 a=+1 ext w=12 ns/bit 0.6552 p2adj 0.7696 ratio 0.8513 adds/bit 0.07681 build_ns_per_curve 985.0 table_B_per_curve 180224 host_norm_s 0.00
+RES L=11 a=+1 aff w=12 ns/bit 0.6470 p2adj 0.7697 ratio 0.8405 adds/bit 0.07681 build_ns_per_curve 869.3 table_B_per_curve 135168 host_norm_s 9.98
+LADDER L=11 p2 0.7691 p3 0.6801 ns/curve-bit (medians of 3)
+LADDER_ALL L=11 p2 median of 54: 0.7696; p3 median of 6: 0.6800; p3/p2 0.8835

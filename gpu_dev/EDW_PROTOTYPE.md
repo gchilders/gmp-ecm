@@ -41,7 +41,7 @@ threshold (1.055) and from the +5 % threshold (0.987).
 Correctness: at B1 = 1e4 (14447-bit s), the final point of 6 curves per
 configuration equals a host GMP affine Edwards scalar multiplication. This
 covers all 8 limb counts x 4 windows x {a=-1, a=1} x {extended, affine}:
-768/768 curves equal (`edw_results/check_*.txt`; checked again on the
+768/768 curves equal (`edw_results/check_*.out`; checked again on the
 committed source).
 
 ## 1. What was built
@@ -162,8 +162,8 @@ conditional subtraction against N is needed anywhere.
 
 ## 4. Results per (L, w)
 
-The raw outputs are `edw_results/bench_L.txt`; `python3 gpu_dev/edw_fph.py
-gpu_dev/edw_results/bench_*.txt` regenerates every table below
+The raw outputs are `edw_results/bench_L.out`; `python3 gpu_dev/edw_fph.py
+gpu_dev/edw_results/bench_*.out` regenerates every table below
 (`edw_results/fph.md`).
 
 **Rates.** All times are ns per curve-bit (or per curve-operation), GPU-wide,
@@ -183,7 +183,7 @@ at the production curve count.
 The p2 and p3 values are medians of 54 (p2, all runs of the session) and 6
 runs. Doubling rates of the other three kernels are within 2 % of the a=-1
 affine one, except a=+1 extended at L = 29 (+5 %); full lines are in
-bench_L.txt. Ratio checks: p3/p2 = 0.87-0.89
+bench_L.out. Ratio checks: p3/p2 = 0.87-0.89
 here, against 1/1.106-1.136 = 0.88-0.90 in entry D's whole-program bench.
 
 **Stage-1 time per bit.** Each cell gives ns: ratio vs p2 (adjacent) / ratio
@@ -422,7 +422,7 @@ validation (REPORT.md).
 * The sweep binaries predate the diagnostic switches and the additions-only
   rate in edw_bench.cu; with the defaults the kernels are the same code.
   The committed source was rebuilt for every L and re-checked (ALL OK,
-  edw_results/check_*.txt), and spot timings at L = 21 and 27 (w = 12)
+  edw_results/check_*.out), and spot timings at L = 21 and 27 (w = 12)
   match the sweep within 0.2 %.
 * Nothing in the existing source or build was changed. The files are
   gpu_dev/edw_bench.cu, edw_bounds.py, edw_fph.py, edw_results/ and this
