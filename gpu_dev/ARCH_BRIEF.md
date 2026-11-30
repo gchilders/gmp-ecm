@@ -3,7 +3,7 @@
 Scope: branch perf-loop, HEAD 15188ce. File:line refs are repo-relative (/home/harryw/gmp-ecm).
 Everything below was read from source, the docs and commit messages; nothing was run.
 
-**Update at the end of the campaign (after 9385a94; read with gpu_dev/PERF_LOG.md,
+**Update at the end of the campaign (after f7f84dd; read with gpu_dev/PERF_LOG.md,
 whose "Summary" lists what changed).**  The line numbers below are those of
 15188ce and have moved.  What is stale in the text below:
 - -param 1 and 2 run on the GPU (entry D).  With -gpu the default

@@ -9,7 +9,7 @@ the B1 levels used for 40-70 digit factors (150-300 digits weighted most).
 End result on this machine (60-300 digit inputs, B1 = 3e6 .. 260e6; the
 benchmark and both metrics are defined in "Benchmark definition" below):
 
-* **Same results, faster** (`final_identical`, the merged tip 8c5b6b0;
+* **Same results, faster** (`final_identical`, the merged tip abf0d8f;
   -param 3 and the CPU's choice of S, exactly the baseline's computation):
   **2.9036 -> 4.3199 curves/s (x1.488)**; stage 1 x1.36 and stage 2 x1.65
   weighted.  Residues, planted factors and every stage-2 "Product of
@@ -49,22 +49,22 @@ stage-1 / stage-2 time per curve, x = speedup.)
 
 | # | track | what (commits) | why | headline | s1 / s2 | correctness evidence |
 |---|---|---|---|---|---|---|
-| 1 | stage 2 | S2-A: sub-batch sized by device memory (40fe02b) | 2^18/dF curves per sub-batch left the GPU idle | 2.9036 -> 3.1354 (+8.0 %) | - / x1.18 weighted (0.98-1.66) | same computation regrouped; check_suite PASS |
-| 2 | stage 1 | A: solo kernels to L = 32, N and 2N from kernel parameters (d4fc686) | 270/300 digits ran TPI 2 at ~70 % of the IMAD peak | 2.9036 -> 3.0410 (+4.7 %) | x1.20 / x1.26 at c270 / c300 / - | check_suite PASS (incl. 1x30, 1x32 residues) |
-| 3 | stage 1 | B: even/odd squaring for solo even L (e125775) | squarings used the full product | 3.0410 -> 3.2846 (+8.0 %) | x1.13-1.23 / - | same quotient digits as the product; gpu_arith_test, check_suite PASS |
-| 4 | stage 1 | C1: even/odd product and squaring for odd solo L (b57068d) | odd limb counts ran as L + 1 | 3.2846 -> 3.4129 (+3.9 %) | x1.07-1.22 / - | gpu_arith_test, check_suite PASS |
-| 5 | stage 1 | C2: register cap and constant-N table for solo L <= 16 (1863b01) | 4-9 % stage 1 at 380-510 bits (no bench size) | 3.4129 -> 3.4046 (noise) | x1.04-1.09 at L 12-16 / - | check_suite PASS |
-| 6 | stage 2 | S2-B: solo roots kernels, timed shapes, window 8, solo Z/N tree (11f3153) | the roots step ran on distributed shapes | 3.1354 -> 3.2097 (+2.4 %); merged with 2-5: 3.4046 -> 3.8219 (S2_final) | - / x1.06 (x1.25 merged) | check_products 17 cells PASS, check_suite PASS |
-| 7 | D | factors-per-hour metric (e640070); -param 2 and 1 opt-in (5a307b5, a6d2a1a) | a -param 2 curve is ~1.2x as likely to find a factor | p3 unchanged (3.3890 vs 3.4046, noise); f/h at -param 2 +12.7 % (1.1730 -> 1.3222) | -param 2 s1 x0.88-0.90 / - | -param 3 SASS identical; -param 1/2 residues = CPU's, planted factors, check_suite PASS |
-| 8 | S3 RNS | k_from_z_p, k_conv_fused, long transforms, 16/32-point columns, negmap, k_to_z_mm RN 3 (7b8f2b0 .. cd1f067) | conversions and small transforms were launch / DRAM bound | 3.8219 -> 4.0318 (+5.5 %) | - / x1.07-1.30 | rns_test, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
-| 9 | S3 Z/N | S3-1 lazy Z/N levels, crossover 64/32 (4489ece); S3-2 Q F at length n (319ebda); S3-3 no rev(I) transforms, Z/N products of the values (1c50b29) | one REDC per term; half-length products | 3.8219 -> 3.9084 (+2.3 %); merged with 8: 4.1416 (verify_s3) | - / x1.01-1.15 | zn_lazy_bench, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
-| 10 | S4 | S4-1 to_z from the inverse transforms' t_i, RN 4 (fa92a80); S4-3 evaluation additions in to_z (031b6b2); S4-6 RN 1/2 for 60-100 digits (b29621d) | to_z was instruction bound at c300; zn_lin passes | 4.1416 -> 4.1660 (+0.6 %, before S4-6) | - / x1.01-1.04 (default S); -1.4..-4.8 % s2 at -dickson 3 | rns_test, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
-| 11 | S5 | S5-1 team step (1761a51; S = 1 roots fix a10ca9a); S5-2 fixed-base tables in rounds (5c067aa) | the roots step was bound by its table traffic | 4.1416 -> 4.2829 (+3.4 %) | - / x1.20-1.44 at 110e6 / 260e6; -8 % s2 at -dickson 3 (c200) | roots_test ALL OK; check_products default and 6 S variants; check_suite PASS |
-| - | V | merged tip verified (9385a94) | | 2.9036 -> 4.3199 (+48.8 %) | x1.36 / x1.65 weighted | all gates PASS, no fix needed |
-| 12 | E | -param 2 is the -gpu default, -param 3 fallback above 24572 bits (cc27653) | +11 % f/h (Sc_cpu: 1.4952 -> 1.6599) | primary bench unchanged (pins 3:1000) | x0.88 (s1 time x1.14) / - | check.py default residues, test.gpuecm (default, fallback, save/resume), check_suite PASS |
-| 13 | E | the GPU's own default S: Dickson(3), Dickson(6) above B2 - B2min = 5e11 (f1c3c00) | the roots are a larger share of stage 2 on the GPU | primary bench unchanged (SMODE=cpu); f/h 1.6599 -> 1.7817 (final_defaults) | - / x1.55 against final_identical | check_products new + old modes, -power 1 / 2; test.gpuecm GPU vs CPU values both ways; check_suite PASS |
-| 14 | F-H | -param 4 (opt-in): twisted Edwards curves with Z/6 torsion (Starfish Thm 5.4), Edwards stage 1 on the GPU (kernel track 2ce5f08, 4f3d571), CPU reference in Montgomery form, stage 2 / save / resume via the Montgomery form (91298d1 .. 9fdd625) | smoother curves (x1.04 per curve) and a cheaper stage 1 | -gpu default unchanged; -param 4 vs -param 2 same session: f/h 1.7409 -> 2.0266 (x1.164), curves/s x1.122 | x0.83-0.88 (s1 time) / same | residues = CPU at 60-300 digits and 8 forced shapes, planted p4, factor during construction, check_products edw, test.gpuecm; -param 1/2/3 byte-identical; check_suite PASS |
-| 15 | G | -param 4 is the -gpu default; -param 2, then -param 3, where it cannot run (f53f41b); tlevel.py --measure follows it (68da730) | x1.145-1.18 f/h over -param 2 (F-V, G) | primary bench unchanged (pins 3:1000); f/h 1.7817 (final_defaults) -> 2.0606 (final_defaults_p4) | s1 x0.81-0.85 of -param 2 / same | check_suite (default residues = CPU -param 4, forced-shape fallbacks), check_products 17 cells x 3 modes, edw_test 112 OK, test.gpuecm |
+| 1 | stage 2 | S2-A: sub-batch sized by device memory (e135e76) | 2^18/dF curves per sub-batch left the GPU idle | 2.9036 -> 3.1354 (+8.0 %) | - / x1.18 weighted (0.98-1.66) | same computation regrouped; check_suite PASS |
+| 2 | stage 1 | A: solo kernels to L = 32, N and 2N from kernel parameters (12e4bad) | 270/300 digits ran TPI 2 at ~70 % of the IMAD peak | 2.9036 -> 3.0410 (+4.7 %) | x1.20 / x1.26 at c270 / c300 / - | check_suite PASS (incl. 1x30, 1x32 residues) |
+| 3 | stage 1 | B: even/odd squaring for solo even L (a9396be) | squarings used the full product | 3.0410 -> 3.2846 (+8.0 %) | x1.13-1.23 / - | same quotient digits as the product; gpu_arith_test, check_suite PASS |
+| 4 | stage 1 | C1: even/odd product and squaring for odd solo L (1cd5eb8) | odd limb counts ran as L + 1 | 3.2846 -> 3.4129 (+3.9 %) | x1.07-1.22 / - | gpu_arith_test, check_suite PASS |
+| 5 | stage 1 | C2: register cap and constant-N table for solo L <= 16 (60a4585) | 4-9 % stage 1 at 380-510 bits (no bench size) | 3.4129 -> 3.4046 (noise) | x1.04-1.09 at L 12-16 / - | check_suite PASS |
+| 6 | stage 2 | S2-B: solo roots kernels, timed shapes, window 8, solo Z/N tree (03fdc0c) | the roots step ran on distributed shapes | 3.1354 -> 3.2097 (+2.4 %); merged with 2-5: 3.4046 -> 3.8219 (S2_final) | - / x1.06 (x1.25 merged) | check_products 17 cells PASS, check_suite PASS |
+| 7 | D | factors-per-hour metric (49c3cd2); -param 2 and 1 opt-in (b12808f, 7db6237) | a -param 2 curve is ~1.2x as likely to find a factor | p3 unchanged (3.3890 vs 3.4046, noise); f/h at -param 2 +12.7 % (1.1730 -> 1.3222) | -param 2 s1 x0.88-0.90 / - | -param 3 SASS identical; -param 1/2 residues = CPU's, planted factors, check_suite PASS |
+| 8 | S3 RNS | k_from_z_p, k_conv_fused, long transforms, 16/32-point columns, negmap, k_to_z_mm RN 3 (473536e .. cd16129) | conversions and small transforms were launch / DRAM bound | 3.8219 -> 4.0318 (+5.5 %) | - / x1.07-1.30 | rns_test, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
+| 9 | S3 Z/N | S3-1 lazy Z/N levels, crossover 64/32 (b0bbd6b); S3-2 Q F at length n (89e32e6); S3-3 no rev(I) transforms, Z/N products of the values (676ba79) | one REDC per term; half-length products | 3.8219 -> 3.9084 (+2.3 %); merged with 8: 4.1416 (verify_s3) | - / x1.01-1.15 | zn_lazy_bench, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
+| 10 | S4 | S4-1 to_z from the inverse transforms' t_i, RN 4 (06a670a); S4-3 evaluation additions in to_z (b21be89); S4-6 RN 1/2 for 60-100 digits (94fd3c4) | to_z was instruction bound at c300; zn_lin passes | 4.1416 -> 4.1660 (+0.6 %, before S4-6) | - / x1.01-1.04 (default S); -1.4..-4.8 % s2 at -dickson 3 | rns_test, polyalg_test, check_products (default, -dickson 3), check_suite PASS |
+| 11 | S5 | S5-1 team step (28a21ea; S = 1 roots fix 7e1a9c0); S5-2 fixed-base tables in rounds (5025175) | the roots step was bound by its table traffic | 4.1416 -> 4.2829 (+3.4 %) | - / x1.20-1.44 at 110e6 / 260e6; -8 % s2 at -dickson 3 (c200) | roots_test ALL OK; check_products default and 6 S variants; check_suite PASS |
+| - | V | merged tip verified (f7f84dd) | | 2.9036 -> 4.3199 (+48.8 %) | x1.36 / x1.65 weighted | all gates PASS, no fix needed |
+| 12 | E | -param 2 is the -gpu default, -param 3 fallback above 24572 bits (3b90024) | +11 % f/h (Sc_cpu: 1.4952 -> 1.6599) | primary bench unchanged (pins 3:1000) | x0.88 (s1 time x1.14) / - | check.py default residues, test.gpuecm (default, fallback, save/resume), check_suite PASS |
+| 13 | E | the GPU's own default S: Dickson(3), Dickson(6) above B2 - B2min = 5e11 (da3e1ed) | the roots are a larger share of stage 2 on the GPU | primary bench unchanged (SMODE=cpu); f/h 1.6599 -> 1.7817 (final_defaults) | - / x1.55 against final_identical | check_products new + old modes, -power 1 / 2; test.gpuecm GPU vs CPU values both ways; check_suite PASS |
+| 14 | F-H | -param 4 (opt-in): twisted Edwards curves with Z/6 torsion (Starfish Thm 5.4), Edwards stage 1 on the GPU (kernel track d34537d, 0d8a56d), CPU reference in Montgomery form, stage 2 / save / resume via the Montgomery form (4051679 .. 2ada80a) | smoother curves (x1.04 per curve) and a cheaper stage 1 | -gpu default unchanged; -param 4 vs -param 2 same session: f/h 1.7409 -> 2.0266 (x1.164), curves/s x1.122 | x0.83-0.88 (s1 time) / same | residues = CPU at 60-300 digits and 8 forced shapes, planted p4, factor during construction, check_products edw, test.gpuecm; -param 1/2/3 byte-identical; check_suite PASS |
+| 15 | G | -param 4 is the -gpu default; -param 2, then -param 3, where it cannot run (a0d5b77); tlevel.py --measure follows it (4a4e763) | x1.145-1.18 f/h over -param 2 (F-V, G) | primary bench unchanged (pins 3:1000); f/h 1.7817 (final_defaults) -> 2.0606 (final_defaults_p4) | s1 x0.81-0.85 of -param 2 / same | check_suite (default residues = CPU -param 4, forced-shape fallbacks), check_products 17 cells x 3 modes, edw_test 112 OK, test.gpuecm |
 
 ### Tried and rejected (one line each; details in the sections)
 
@@ -104,10 +104,10 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | | curves/s headline | factors per hour (weighted) | results |
 |---|---|---|---|
 | baseline (15188ce + build fix) | 2.9036 | 1.0050 | - |
-| final_identical (8c5b6b0, old defaults) | **4.3199 (x1.488)** | 1.4952 (x1.488) | identical (same curves, B2, dF, k, S; checked) |
-| final_defaults (f1c3c00, -param 2 + GPU S) | 4.5374 (other p per curve) | **1.7817 (x1.773)** | different curves and S by design |
+| final_identical (abf0d8f, old defaults) | **4.3199 (x1.488)** | 1.4952 (x1.488) | identical (same curves, B2, dF, k, S; checked) |
+| final_defaults (da3e1ed, -param 2 + GPU S) | 4.5374 (other p per curve) | **1.7817 (x1.773)** | different curves and S by design |
 | -param 4, opt-in (entry F-H, FH_p4) | 4.9750 (other p per curve) | 2.0266 (x1.164 over -param 2 measured the same session, 1.7409) | Edwards curves, by design |
-| **final_defaults_p4** (68da730, -param 4 the default + GPU S; entry G) | 5.0586 (other p per curve) | **2.0606 (x2.050)**; x1.157 over final_defaults, x1.180 over -param 2 the same session (1.7459) | Edwards curves, by design |
+| **final_defaults_p4** (4a4e763, -param 4 the default + GPU S; entry G) | 5.0586 (other p per curve) | **2.0606 (x2.050)**; x1.157 over final_defaults, x1.180 over -param 2 the same session (1.7459) | Edwards curves, by design |
 
 Per size, baseline -> final_identical (stage 1 has the same ratio at every
 level; stage 2 and curves/s as a geometric mean over the five levels and
@@ -769,7 +769,7 @@ only the headline counts.
 
 Correctness: check_suite PASS (full build).
 
-Bench `C2_final` (git 1863b01, all of A, B, C1, C2) vs `C1_oddeo`: 3.4129
+Bench `C2_final` (git 60a4585, all of A, B, C1, C2) vs `C1_oddeo`: 3.4129
 -> 3.4046 (-0.24 %, noise: every size's stage 1 moved 0.1-1.3 % the same
 way, including L that C2 did not touch; c60 +0.4 %).  vs `baseline`:
 **2.9036 -> 3.4046 curves/s (+17.3 %)**.  Stage 1 per size vs baseline
@@ -856,7 +856,7 @@ their 0.6-1.5 % is this run's clock/thermal state):
 
 ```
 old: # label=baseline git=15188ce+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=2.903588 elapsed_s=621 noise_med=0.0038 noise_max=0.0124
-new: # label=itemA git=741976a+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.135392 elapsed_s=1583 noise_med=0.0021 noise_max=0.0080
+new: # label=itemA git=989304f+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.135392 elapsed_s=1583 noise_med=0.0021 noise_max=0.0080
  size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
    60   3e+06 |      1.53      1.51  1.015 |      3.69      3.31  1.114 |   191.568   207.431  1.083
    60 1.1e+07 |      5.58      5.50  1.015 |     12.75     10.37  1.230 |    54.538    63.001  1.155
@@ -979,8 +979,8 @@ sizes; 110e6 at 155/200/300 digits) PASS; check_suite PASS.
 Result (itemB vs itemA):
 
 ```
-old: # label=itemA git=741976a+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.135392 elapsed_s=1583 noise_med=0.0021 noise_max=0.0080
-new: # label=itemB git=40fe02b+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.209741 elapsed_s=1431 noise_med=0.0020 noise_max=0.0088
+old: # label=itemA git=989304f+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.135392 elapsed_s=1583 noise_med=0.0021 noise_max=0.0080
+new: # label=itemB git=e135e76+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=3.209741 elapsed_s=1431 noise_med=0.0020 noise_max=0.0088
  size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
    60   3e+06 |      1.51      1.52  0.994 |      3.31      2.97  1.116 |   207.431   222.832  1.074
    60 1.1e+07 |      5.50      5.54  0.994 |     10.37      8.86  1.170 |    63.001    69.440  1.102
@@ -1055,8 +1055,8 @@ stage-2 branch; bench S2_final against C2_final (stage 1 is the same
 code, so its columns are noise; stage 2 against C2_final is A + B):
 
 ```
-old: # label=C2_final git=1863b01 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.404631 elapsed_s=634 noise_med=0.0034 noise_max=0.1587
-new: # label=S2_final git=260f0b6 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
+old: # label=C2_final git=60a4585 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.404631 elapsed_s=634 noise_med=0.0034 noise_max=0.1587
+new: # label=S2_final git=2f5deae quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
  size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
    60   3e+06 |      1.29      1.28  1.008 |      3.69      2.96  1.246 |   200.903   235.896  1.174
    60 1.1e+07 |      4.68      4.65  1.007 |     12.44      8.87  1.402 |    58.405    73.962  1.266
@@ -1136,7 +1136,7 @@ item comes from the same session as its predecessor where possible (base,
 
 Marginal stage-2 ms per curve:
 
-| cell | base (6a06851) | 1 from_z | 2 fused | 3 long | 4 cols | 5 negmap | 2^13 NV16 | 8 to_z |
+| cell | base (7922202) | 1 from_z | 2 fused | 3 long | 4 cols | 5 negmap | 2^13 NV16 | 8 to_z |
 |---|---|---|---|---|---|---|---|---|
 | c200 11e6 d3 | 29.82 | 27.86 | 26.32 (2b: 25.30) | 24.05 | 24.08 | 24.00 | 23.78 | 23.64 |
 | c200 110e6 d3 | 170.06 | 161.39 | 153.11 (148.00) | 140.94 | 132.12 | 132.06 | 132.25 | 129.44 |
@@ -1159,7 +1159,7 @@ track); stage 2 2823 -> 2149 ms.
 
 Items (one commit each):
 
-1. k_from_z_p (7b8f2b0): Z/N -> RNS with all primes in one tile (P <= 72,
+1. k_from_z_p (473536e): Z/N -> RNS with all primes in one tile (P <= 72,
    RN = ceil (P / 8)), the constants 2^(32 j + 64) mod p loaded into
    shared memory once per persistent block, coefficient tiles copied by
    cp.async into a second buffer (one contiguous run of NV NL words when
@@ -1182,7 +1182,7 @@ Items (one commit each):
    IMAD.WIDE accumulate loop runs at 1.8-2.4e12/s on this GPU (not 2.9e12),
    so k_from_z_p is at ~50-60 % of it.
 
-2. k_conv_fused (50f55bb, e547f4f): for transform lengths 2^6..2^13 one
+2. k_conv_fused (755ec5f, 32adc36): for transform lengths 2^6..2^13 one
    kernel per convolution: each thread group loads its row's first
    operand (entries past NX zero, a 1 at NX for the monic product),
    transforms it in shared memory, keeps its entries in registers,
@@ -1204,7 +1204,7 @@ Items (one commit each):
    faster (c200 110e6 d3: 2164 vs 2158 ms); kept as GMPECM_RNS_SEG
    (opt-in).
 
-3. Long transforms (81b39f0): the first pass of a forward transform
+3. Long transforms (3924723): the first pass of a forward transform
    (k_ntt_rad, k_ntt_cols, k_ntt_small) takes the entries past the operand
    as zero without reading them (and the monic 1), so from_z writes no
    padding; the first pass of the inverse multiplies by the other
@@ -1214,7 +1214,7 @@ Items (one commit each):
    path (no pass to fold into).  GMPECM_RNS_NOFIRST: the old way.
    Stage 2: d3 -4.9 / -4.8 % (c200), -4.5 / -4.1 % (c300); S -1.7 .. -3.2 %.
 
-4. Column passes of 16 and 32 points (c9726a6, cd1f067): k_ntt_cols
+4. Column passes of 16 and 32 points (7489c99, cd16129): k_ntt_cols
    for C = 4, 5 (16 / 32 entries per thread in registers; 63 / 128
    registers, no spills), so 2^17 and 2^18 no longer use k_ntt_small for
    their columns: rns_ntt_bench 664 bits 2^17 1.52 -> 1.17 ms, 2^18 3.09 ->
@@ -1225,7 +1225,7 @@ Items (one commit each):
    Stage 2 at 110e6: d3 -6.3 % (c200), -6.7 % (c300); S -3.0 / -2.3 %;
    11e6 unchanged (dF 2^15).
 
-5. negmap (07f3b92): the position of -f now comes from the order the
+5. negmap (579d8d4): the position of -f now comes from the order the
    transforms are built to leave (bit-reversed in a block; four-step:
    frequency k1 + R1 k2 at row bitrev (k1), column bitrev (k2)), checked
    entry by entry against the transform of x with one table of powers of
@@ -1246,7 +1246,7 @@ Items (one commit each):
    < 1 %; dropped.
 
 8. k_to_z_mm, RN = 3 (NL4 <= 24, up to ~730 bits) at five blocks per SM
-   (7080a6b; 48 registers, a few spills): its phases (residue loads,
+   (febc888; 48 registers, a few spills): its phases (residue loads,
    products, the one-thread-per-coefficient digit pass) overlap better
    across blocks: 664 bits 1.69 -> 1.35 ms, 400 bits 0.51 -> 0.44 ms; RN 5
    (c300) at four blocks spills and is slower, unchanged.  Stage 2: c200
@@ -1265,13 +1265,13 @@ all ok.  Every "Product of G(f_i)" identical to GMP-ECM's CPU stage 2.
 Memory: no allocation grows (conv_monic's scratch shrinks; k_ntt_cols
 tables unchanged); s2p_bytes unchanged.
 
-Full bench `S3_rns` (binary of 7080a6b, items 1-5, 2^13, 8; cd1f067 only
+Full bench `S3_rns` (binary of febc888, items 1-5, 2^13, 8; cd16129 only
 moves the long-column twiddles to the existing tables, same speed) vs
 `S2_final` (default B2 and S, as every bench so far):
 
 ```
-old: # label=S2_final git=260f0b6 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
-new: # label=S3_rns git=cd1f067 quick=0 reps=3 s2reps=3 headline_curves_per_s=4.031842 elapsed_s=1281 noise_med=0.0019 noise_max=0.0115
+old: # label=S2_final git=2f5deae quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
+new: # label=S3_rns git=cd16129 quick=0 reps=3 s2reps=3 headline_curves_per_s=4.031842 elapsed_s=1281 noise_med=0.0019 noise_max=0.0115
  size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
    60   3e+06 |      1.28      1.31  0.979 |      2.96      2.30  1.287 |   235.896   277.286  1.175
    60 1.1e+07 |      4.65      4.75  0.979 |      8.87      7.03  1.261 |    73.962    84.860  1.147
@@ -1543,12 +1543,12 @@ cache if the build used scratch for those levels: about 1 % at 110e6.
 
 #### S3 final: Z/N levels and polynomial algorithm layer (S3-1 .. S3-3)
 
-Bench S3_final (git 1c50b29, full) against S2_final (stage 1 is the same
+Bench S3_final (git 676ba79, full) against S2_final (stage 1 is the same
 code, its 0.7-1.6 % are this run's clock state):
 
 ```
-old: # label=S2_final git=260f0b6 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
-new: # label=S3_final git=1c50b29 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.908421 elapsed_s=1473 noise_med=0.0016 noise_max=0.0145
+old: # label=S2_final git=2f5deae quick=0 reps=3 s2reps=3 headline_curves_per_s=3.821920 elapsed_s=1438 noise_med=0.0017 noise_max=0.0088
+new: # label=S3_final git=676ba79 quick=0 reps=3 s2reps=3 headline_curves_per_s=3.908421 elapsed_s=1473 noise_med=0.0016 noise_max=0.0145
  size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
    60   3e+06 |      1.28      1.30  0.984 |      2.96      2.57  1.151 |   235.896   258.317  1.095
    60 1.1e+07 |      4.65      4.73  0.984 |      8.87      7.92  1.119 |    73.962    79.048  1.069
@@ -1747,7 +1747,7 @@ C and T(2C) / 2C, C = two full sub-batches, one run each
 about 1-2 %, so kernel-level effects are also given from nsys (kernel sums
 of one run of C curves, same binary pair back to back).
 
-Fresh profile (git e4b5c96 + nothing, dev ksets).  Phases (GMPECM_S2POLY_PROF,
+Fresh profile (git 0bab27b + nothing, dev ksets).  Phases (GMPECM_S2POLY_PROF,
 synchronising; ms per curve at C curves):
 
 | cell | roots setup | roots F | F, tree | 1/F, prep | roots G | G | G H mod F | eval | gcd | total |
@@ -1943,13 +1943,13 @@ committed).  Not kept either:
 
 #### S4-6. k_to_z_mm RN 1 and 2 (60-100 digits)
 
-The full bench below (binary of 031b6b2) showed c60 stage 2 2.4-3.8 % slower
+The full bench below (binary of b21be89) showed c60 stage 2 2.4-3.8 % slower
 than verify_s3: at 7 limbs (NL4 8) S4-1's kernel ran RN 3 (24 columns, 16 of
 them zero products) at 3 blocks per SM, where the old one ran 5.  tz_rn now
 takes the narrowest single column block up to 56 limbs: RN 1 (8 limbs, c60)
 and RN 2 (16, c100) are new instantiations (64 registers, 4 blocks per SM,
 15 KB of shared memory); 155-300 digits keep RN 3 / 4 as before.  Stage 2
-(param 3, marginal / at 2C), base (e4b5c96) -> S4-3 -> S4-6: c60 3e6
+(param 3, marginal / at 2C), base (0bab27b) -> S4-3 -> S4-6: c60 3e6
 2.03 / 2.06 -> 2.13 / 2.15 -> 2.00 / 2.03; c60 11e6 6.41 / 6.48 -> 6.63 /
 6.69 -> 6.30 / 6.37; c100 11e6 10.68 / 10.77 -> 10.73 / 10.87 -> 10.56 /
 10.65; c60 11e6 -dickson 3 5.49 / 5.58 -> 5.71 / 5.79 -> 5.38 / 5.46.
@@ -1958,13 +1958,13 @@ final (all PASS).
 
 #### S4 final
 
-Full bench `S4_final` (full kernel-set build of 031b6b2 = S4-1 + S4-3,
+Full bench `S4_final` (full kernel-set build of b21be89 = S4-1 + S4-3,
 before S4-6; default param 3 and S as every bench; GPU_LOCK per run on the
 shared GPU) against `verify_s3` (gpu_dev/bench/results of the main tree):
 
 ```
-old: # label=verify_s3 git=0c164ac quick=0 reps=3 s2reps=3 headline_curves_per_s=4.141623 elapsed_s=1334 noise_med=0.0013 noise_max=0.0088
-new: # label=S4_final git=031b6b2+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=4.165957 elapsed_s=1881 noise_med=0.0020 noise_max=0.0763
+old: # label=verify_s3 git=305d8e3 quick=0 reps=3 s2reps=3 headline_curves_per_s=4.141623 elapsed_s=1334 noise_med=0.0013 noise_max=0.0088
+new: # label=S4_final git=b21be89+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=4.165957 elapsed_s=1881 noise_med=0.0020 noise_max=0.0763
  size      B1 |    s2 old    s2 new      x |   c/s old   c/s new      x
    60   3e+06 |      2.04      2.12  0.962 |   302.092   293.742  0.972
    60 1.1e+07 |      6.42      6.61  0.971 |    90.619    88.746  0.979
@@ -2016,7 +2016,7 @@ default S: 30.97 -> 30.92, 278.53 -> 277.22, 57.44 -> 55.38 (-3.6 %),
 519.21 -> 509.71 (-1.8 %).
 
 Correctness: full kernel-set build check_suite PASS (residues, planted,
-test.gpuecm incl. 24571 bits) at 031b6b2 and again with S4-6; S4-6 on the
+test.gpuecm incl. 24571 bits) at b21be89 and again with S4-6; S4-6 on the
 dev build: check_products default S and -dickson 3 PASS (17 cells each).
 
 Remaining ideas (estimates, stage 2 at -dickson 3):
@@ -2044,7 +2044,7 @@ cells.sh, from -param 2 save files of sigma 2:1000; work/ is not
 committed); phases with GMPECM_S2POLY_PROF + GMPECM_ROOTS_PROF (which
 synchronise, so the roots lose their overlap with the polynomial work).
 
-Phases at perf-loop e4b5c96, ms per curve (synchronised):
+Phases at perf-loop 0bab27b, ms per curve (synchronised):
 
 | cell (dF, k, sub-batch) | roots setup | roots of F | roots of G | roots | stage 2 | share |
 |---|---|---|---|---|---|---|
@@ -2081,7 +2081,7 @@ KB.  The fill (W[k][j] = W[k][j-1] + W[k][1], one thread per (curve,
 digit): 532 threads, 254 dependent additions) ran at 87 ns per addition,
 two thirds of the setup.
 
-#### S5-1. Team step: a progression's table in registers (1761a51; fix a10ca9a)
+#### S5-1. Team step: a progression's table in registers (28a21ea; fix 7e1a9c0)
 
 What (gpu_roots_team.cuh; solo kernels in gpu_roots_solo1..4.cu,
 distributed TPI 2..32 kernels in the new gpu_roots_team.cu, compiled in
@@ -2138,12 +2138,12 @@ against 99.8), c200 team 1 x 22, c250 team 1 x 28 (66.7 against 117.2
 for 4 x 8), c270 team 1 x 30, c300 team 2 x 16; default S: old steps
 except c250 (team 1 x 28) and c200 at 110e6 (S = 30, team 1 x 22).
 
-Bug found on the way (a10ca9a): the old solo step at S = 1 staged fd[0]
+Bug found on the way (7e1a9c0): the old solo step at S = 1 staged fd[0]
 for the next addition before storing the new fd[0] (stale point; roots
 of G wrong in roots_test's new 1 x 32, S = 1 case).  S = 1 only comes
 from -power 1 / -dickson 1.
 
-Stage 2 marginal ms/curve (-param 2, same session, base = e4b5c96):
+Stage 2 marginal ms/curve (-param 2, same session, base = 0bab27b):
 
 | cell | base | team step (no model) | + model |
 |---|---|---|---|
@@ -2164,7 +2164,7 @@ Correctness: roots_test ALL OK (51 cases incl. 7 new solo/team ones: S =
 and "big"); every "Product of G(f_i)" of 76 curves at c200 11e6
 -dickson 3 identical to the base binary's.
 
-#### S5-2. Fixed-base tables filled in rounds (5c067aa)
+#### S5-2. Fixed-base tables filled in rounds (5025175)
 
 What: RS_CHAIN stores the doublings W[k][2^b] it passes (w - 1 more
 after the last digit), and RS_FILLR round b = 1 .. w-1 computes W[k][j] =
@@ -2218,7 +2218,7 @@ transfers per root of about nine).
 
 #### S5 final: roots of F and G (S5-1, S5-2)
 
-Stage 2 marginal ms/curve, -param 2, same session (e4b5c96 -> 5c067aa,
+Stage 2 marginal ms/curve, -param 2, same session (0bab27b -> 5025175,
 dev kset build; gpu_dev/bench/work/cells.sh):
 
 | cell | base | S5 | x |
@@ -2239,12 +2239,12 @@ instead of 4 x 8), c300 110e6 38.01 -> 32.87; default c300 110e6 F 94.6
 -> 62.8 but setup 39.4 -> 52.5 (the better F plan has 480 instead of 288
 progressions per curve, and the model counts only steps).
 
-Full bench S5_final (full kset build of 5c067aa, param 3 and default S as
+Full bench S5_final (full kset build of 5025175, param 3 and default S as
 every bench; GPU shared, every ecm run under the lock) against verify_s3:
 
 ```
-old: # label=verify_s3 git=0c164ac quick=0 reps=3 s2reps=3 headline_curves_per_s=4.141623 elapsed_s=1334 noise_med=0.0013 noise_max=0.0088
-new: # label=S5_final git=5c067aa quick=0 reps=3 s2reps=3 headline_curves_per_s=4.282951 elapsed_s=1255 noise_med=0.0014 noise_max=0.0061
+old: # label=verify_s3 git=305d8e3 quick=0 reps=3 s2reps=3 headline_curves_per_s=4.141623 elapsed_s=1334 noise_med=0.0013 noise_max=0.0088
+new: # label=S5_final git=5025175 quick=0 reps=3 s2reps=3 headline_curves_per_s=4.282951 elapsed_s=1255 noise_med=0.0014 noise_max=0.0061
  size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
    60   3e+06 |      1.27      1.28  0.991 |      2.04      2.06  0.993 |   302.092   299.668  0.992
    60 1.1e+07 |      4.61      4.65  0.991 |      6.42      6.43  0.999 |    90.619    90.221  0.996
@@ -2323,10 +2323,10 @@ Remaining ideas (estimates for stage 2):
   tree on M/8 numbers): ~1 % at the target (S5-3's fused level got
   0.1-0.4 %).
 
-### V. Verification of the merged tip (8c5b6b0): `final_identical`
+### V. Verification of the merged tip (abf0d8f): `final_identical`
 
 The five tracks (stage 1; stage 2 batch + roots S2; RNS engine S3/S4;
-Z/N levels S3-1..4; -param 1/2 D; roots S5) merged at 8c5b6b0 touched
+Z/N levels S3-1..4; -param 1/2 D; roots S5) merged at abf0d8f touched
 disjoint source files (only PERF_LOG.md and bench.py both), so this checks
 that the merged tree is correct with the defaults of the whole campaign
 (param 3, the CPU's choice of S): full kernel-set build (make -j14, 5 min
@@ -2348,7 +2348,7 @@ phase 0) against `baseline`:
 
 ```
 old: # label=baseline git=15188ce+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=2.903588 elapsed_s=621 noise_med=0.0038 noise_max=0.0124
-new: # label=final_identical git=8c5b6b0 quick=0 reps=3 s2reps=3 headline_curves_per_s=4.319856 elapsed_s=1236 noise_med=0.0015 noise_max=0.0074
+new: # label=final_identical git=abf0d8f quick=0 reps=3 s2reps=3 headline_curves_per_s=4.319856 elapsed_s=1236 noise_med=0.0015 noise_max=0.0074
  size      B1 |    s1 old    s1 new      x |    s2 old    s2 new      x |   c/s old   c/s new      x
    60   3e+06 |      1.53      1.27  1.202 |      3.69      2.00  1.848 |   191.568   305.736  1.596
    60 1.1e+07 |      5.58      4.64  1.204 |     12.75      6.31  2.022 |    54.538    91.361  1.675
@@ -2404,13 +2404,13 @@ has the same ratio at every level):
 | 270 | 1x29 (11776) | x1.594 | x1.54 (1.28-1.96) | x1.57 (1.48-1.72) |
 | 300 | 1x32 (11776) | x1.464 | x1.37 (1.27-1.51) | x1.43 (1.39-1.48) |
 
-Against S5_final (5c067aa, before S4-6) +0.86 % (S4-6's c60/c100 to_z
+Against S5_final (5025175, before S4-6) +0.86 % (S4-6's c60/c100 to_z
 kernels plus noise).  Factors per hour (tlevel.py, same p in both since
 nothing that sets the probability changed): baseline 1.0050 ->
 final_identical 1.4952 (x1.488, the same ratio as curves/s).
 
 
-### E. GPU defaults: -param 2 and the GPU's own Brent-Suyama degree (cc27653, f1c3c00)
+### E. GPU defaults: -param 2 and the GPU's own Brent-Suyama degree (3b90024, da3e1ed)
 
 What (user decision: the -gpu defaults change; explicit flags override and
 the old behaviour stays reachable, bit-identical):
@@ -2467,7 +2467,7 @@ level), so the rule depends on B2 only, and it is monotone (degree 1, 2,
 3, 6 as B2 grows).  Below a stage-2 length of 1e9 (B1 below about 6e5)
 nothing was measured and the rule keeps choose_S.  S = 1 and 2 were checked
 against the CPU (check_products -power 1 / -power 2 / -dickson 1, the S5
-fix a10ca9a) before being compared.  Rule vs the best candidate per level:
+fix 7e1a9c0) before being compared.  Rule vs the best candidate per level:
 it takes the best or a tie (< 0.2 %) at every level.
 
 B2 at the new defaults (not changed; `tlevel.py --measure B2xF --param 2
@@ -2495,7 +2495,7 @@ of 200 digits or more.  A k / dF retune at fixed B2 was not measured
 
 Final measurement of the new defaults, `final_defaults`: `tlevel.py
 --measure final_defaults --param 2 --smode gpu` (full bench, REPS =
-S2REPS = 3, binary of f1c3c00; the label says cc27653+dirty because the
+S2REPS = 3, binary of da3e1ed; the label says 3b90024+dirty because the
 commit was made while it ran).  Curves/s 4.5374 (final_identical 4.3199:
 -param 2 has the slower stage 1, the lower S the faster stage 2).  Factors
 per hour per cell (target digits as in the metric's definition; expected
@@ -2561,7 +2561,7 @@ the GPU's S; old: -param 3 saves and the CPU's S); check_suite.sh runs it
 on three cells.  The primary bench is unchanged (SMODE=cpu passes the old
 S, sigma 3:1000).
 
-Correctness (final tree f1c3c00, full kernel-set build): check_suite.sh
+Correctness (final tree da3e1ed, full kernel-set build): check_suite.sh
 PASS (311 s: the -param 3 / 2 / 1 residue and resume checks, the new
 default-param residues at c60 / c200 / c300, 12 + 9 + 6 planted factors,
 check_products on 3 cells in both modes, test.gpuecm 165 s);
@@ -2577,7 +2577,7 @@ What: a new, opt-in parametrization, `-param 4` / `-sigma 4:k`
 (ECM_PARAM_EDWARDS_Z6 = 4, the slot ecm.h.in kept spare): twisted Edwards
 curves -x^2 + y^2 = 1 + d x^2 y^2 (a = -1) with a rational point of order
 6, stage 1 on the GPU in Edwards form (the kernel track's gpu_edw.h /
-gpu_edw.cu / gpu_edw_kernel.cuh, merged at 2ce5f08 and 4f3d571), and
+gpu_edw.cu / gpu_edw_kernel.cuh, merged at d34537d and 0d8a56d), and
 everything around it here: the curves, the CPU reference, the GPU
 plumbing, the stage-2 hand-off, save/resume, the probability model and
 the tests.  The -gpu defaults are unchanged (-param 2; -param 1/2/3
@@ -2669,7 +2669,7 @@ effect.  Expected curves for 40..60 digits at the bench defaults: 2330 /
 
 **Measurement** (full bench, same binary for both except the kernel
 commit: `FH_p2` = `tlevel.py --measure FH_p2 --param 2 --smode gpu` at
-9a87aae, `FH_p4` = `--param 4` at 17a27fb (kernel 4f3d571); the Montgomery
+6006496, `FH_p4` = `--param 4` at 4ad28cd (kernel 0d8a56d); the Montgomery
 code is identical in the two; GPU shared, every ecm run under the lock;
 noise median 0.2 %).  Per cell (s1/s2: ms per curve; f/h: factors per
 hour at the cell's level):
@@ -2725,7 +2725,7 @@ x1.155, 43e6 x1.161, 110e6 x1.180, 260e6 x1.173.  Every one of the 35
 cells gains (x1.122 .. x1.204).  Stage 1 per curve is 0.828-0.850 of
 -param 2's at c60-c200 and 0.864-0.876 at c250-c300; stage 2 per curve is
 the same within ±2 % (same work); the remaining gain is the per-curve
-probability (x1.035-1.044).  With the first kernel version (2ce5f08,
+probability (x1.035-1.044).  With the first kernel version (d34537d,
 c250-c300 stage 1 at 0.98-0.99 before the kernel track's L >= 23 fix) the
 same measurement gave x1.121 weighted (c250-c300 x1.07-1.08).
 FH_p2 is 2.3 % below final_defaults (same computation, an earlier
@@ -2745,14 +2745,14 @@ final_identical (4.3199) from an earlier session: the same session-to-
 session drift as FH_p2 against final_defaults (-2.3 %), not a change
 (the A/B above shows none).
 
-Final kernel: the kernel track's b6702f1 (rolled table build, code size)
-was merged after the full measurement (made with 4f3d571).  -param 4
+Final kernel: the kernel track's ced66e5 (rolled table build, code size)
+was merged after the full measurement (made with 0d8a56d).  -param 4
 stage-1 GPU time at B1 = 5e4, new/old: c200 0.979, c300 0.971 (the
 table build is a larger share at this small B1; at the bench levels it
 is <= 0.1 % of stage 1), so the measurement above stands as a slight
 underestimate.  check_suite PASS again on the final tree.
 
-Correctness (final tree incl. b6702f1; full kernel-set build):
+Correctness (final tree incl. ced66e5; full kernel-set build):
 check_suite.sh PASS (105 ok lines)
 (-param 4 parts: residues = the CPU's at 60-300 digits, default and 32
 curves, forced Edwards shapes 1:13, 1:18, 1:22, 1:32, 2:4, 4, 8:4, 32:2,
@@ -3105,7 +3105,7 @@ fixed per L.
 
 ### F-V. Coordinator verification of the merged Edwards work (-param 4)
 
-Merged tip 23a07da (host track + kernel track final commits be2b48f/bafaf6f),
+Merged tip 36cb70f (host track + kernel track final commits 654ef86/85f6183),
 full kernel-set build.  `check_suite.sh`: PASS (105 ok lines, 0 failures).
 Same-session `tlevel.py --measure ... --smode gpu`, full bench:
 
@@ -3120,7 +3120,7 @@ this independent run gives x1.145.  Against the campaign baseline (1.0050
 factors/hour) -param 4 is x2.02.  -param 4 remains opt-in; factors/hour rests
 on GMP-ECM's probability model with our measured constant 1.268 for this family.
 
-### G. -param 4 is the -gpu default (f53f41b, 95edebb, 68da730)
+### G. -param 4 is the -gpu default (a0d5b77, 1632a77, 4a4e763)
 
 What (user decision; explicit flags keep every earlier behaviour):
 
@@ -3158,7 +3158,7 @@ What (user decision; explicit flags keep every earlier behaviour):
   one sub-batch).
 * Cosmetic: the CPU -param 4 no longer prints the "Lchain_codes.dat file
   failed to open, using prac" line of -param 0 (ecm_stage1 gets a
-  quiet_lchain flag; 95edebb).
+  quiet_lchain flag; 1632a77).
 * Tests and tools: test.gpuecm (default sigma=4: and no fallback message;
   GMPECM_GPU_KERNEL=1:12 and GMPECM_EDW_KERNEL=1:3 give -param 2 with the
   message; explicit -param 2 and 3; above 24572 bits -param 3 and explicit
@@ -3181,7 +3181,7 @@ GMPECM_EDW_KERNEL check as written, the Lchain flag and the -h text
 forced shape; everything outside those three files (tests, gates, docs,
 tlevel) was not done and is new here.
 
-Correctness (full kernel-set build, f53f41b + 95edebb): check_suite.sh
+Correctness (full kernel-set build, a0d5b77 + 1632a77): check_suite.sh
 PASS (106 ok lines; test.gpuecm failed once in the first run on my own new
 case GMPECM_GPU_KERNEL=1:11, a shape too small for the 349-bit input,
 fixed to 1:12); check_products.sh PASS on all 17 cells in each of the
@@ -3195,7 +3195,7 @@ exercised here).  -param 1/2/3 are unchanged by construction (the new code
 only runs when params->param is ECM_PARAM_DEFAULT; ecm.c only silences a
 message for -param 4), and their residue, planted and product checks pass.
 
-Measurement (full bench, REPS = S2REPS = 3, binary of 68da730):
+Measurement (full bench, REPS = S2REPS = 3, binary of 4a4e763):
 `tlevel.py --measure final_defaults_p4` (the default configuration:
 -param 4, the GPU's S) and, right after, `--measure final_defaults_p4_p2
 --param 2 --smode gpu`.  The machine was not quiet: other agents' jobs ran
@@ -3227,7 +3227,7 @@ c155 1.176, c200 1.198, c250 1.178, c270 1.185, c300 1.175; per level 3e6
 1.152, 11e6 1.161, 43e6 1.171, 110e6 1.191, 260e6 1.186, unweighted
 geometric means).  Stage 1 per curve is 0.81-0.85 of -param 2's (0.808-
 0.849; c250-c300 0.84-0.85, better than F-H's 0.86-0.88: the kernel
-track's per-L layout trait, be2b48f), stage 2 the same within ±3.5 %, and
+track's per-L layout trait, 654ef86), stage 2 the same within ±3.5 %, and
 the per-curve probability x1.034-1.044.  The x1.180 is above F-V's x1.145
 and F-H's x1.164: part of it is the -param 2 run being 1.5 % below
 verify_p2 in this loaded session; the conservative figure is F-V's x1.145
