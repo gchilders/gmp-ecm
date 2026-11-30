@@ -2716,11 +2716,27 @@ session): GPU drift / sharing, hence the same-session comparison.
 
 Existing parametrizations: -param 1, 2 and 3 residues and stage-2
 "Product of G(f_i)" (64 curves, c200, B1 = 2e4, default B2) are
-byte-identical between the binary before this work and the final one;
-check_suite's -param 1/2/3 parts and test.gpuecm pass; the primary bench
-(FH_primary below) is the speed check.
+byte-identical between the binary before this work (perf-loop + nothing)
+and the final one; check_suite's -param 1/2/3 parts and test.gpuecm pass.
+Speed, same session, interleaved (gpu_dev/edw_s1_ab.sh, stage-1 GPU ms at
+B1 = 5e4, medians of 3, new/old): c200 -param 2 0.993, -param 3 1.009;
+c300 -param 2 1.000, -param 3 0.983; stage 2 (c200 3e6, 328 curves
+-param 3 -dickson 6 / 332 curves -param 2): 2757 / 2485 ms before, 2753 /
+2486 ms after.  Unchanged within noise.  The primary bench (`FH_primary`,
+-param 3 and the CPU's S as always) gives 4.2255 curves/s, 2.2 % below
+final_identical (4.3199) from an earlier session: the same session-to-
+session drift as FH_p2 against final_defaults (-2.3 %), not a change
+(the A/B above shows none).
 
-Correctness (final tree; full kernel-set build): check_suite.sh PASS
+Final kernel: the kernel track's b6702f1 (rolled table build, code size)
+was merged after the full measurement (made with 4f3d571).  -param 4
+stage-1 GPU time at B1 = 5e4, new/old: c200 0.979, c300 0.971 (the
+table build is a larger share at this small B1; at the bench levels it
+is <= 0.1 % of stage 1), so the measurement above stands as a slight
+underestimate.  check_suite PASS again on the final tree.
+
+Correctness (final tree incl. b6702f1; full kernel-set build):
+check_suite.sh PASS (105 ok lines)
 (-param 4 parts: residues = the CPU's at 60-300 digits, default and 32
 curves, forced Edwards shapes 1:13, 1:18, 1:22, 1:32, 2:4, 4, 8:4, 32:2,
 two resumed batches; curve making that meets a factor, N = 1000003 *
