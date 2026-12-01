@@ -1,12 +1,13 @@
 #!/bin/sh
 # gpu_dev/edw_s1_ab.sh OLD NEW [B1]: stage-1 GPU time of two ecm binaries,
-# -param 2 and -param 3, c200 and c300, 3 runs each, interleaved (each run
-# holds the GPU lock); prints the medians and NEW/OLD.
+# -param 2 and -param 3 (PARAMS="4 2 3": also -param 4), c200 and c300,
+# 3 runs each, interleaved (each run holds the GPU lock); prints the
+# medians and NEW/OLD.
 cd "$(dirname "$0")/.."
 OLD=$1; NEW=$2; B1=${3:-50000}
 LOCK=/home/harryw/gmp-ecm/gpu_dev/bench/.gpu.lock
 for n in c200 c300; do
-  for p in 2 3; do
+  for p in ${PARAMS:-2 3}; do
     for b in OLD NEW; do eval "t_$b=''"; done
     for r in 1 2 3; do
       for b in OLD NEW; do

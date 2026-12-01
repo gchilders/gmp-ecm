@@ -177,6 +177,56 @@ then
 fi
 /bin/rm -f test.gpu10.save test.gpu11.save test.gpu12.save test.gpu13.save \
            test.gpu10.x test.gpu13.x
+# special-form inputs (N divides 2^n-1 or 2^n+1): the -param 4 stage 1 runs
+# modulo 2^n-1 / 2^n+1 where that is faster (always at these sizes, or
+# forced with -base2); -nobase2 runs the generic arithmetic; the residues
+# are the same, and the CPU's
+for n in "(2^1019+1)/3" "(2^512+1)/2424833" "(2^542-1)/74398521534177"
+do
+  /bin/rm -f test.gpu14.save test.gpu15.save test.gpu16.save
+  echo "$n" | $ECM -v -sigma 4:1000 -save test.gpu14.save 1e4 0 > test.gpuecm.out
+  checkcode $? 0
+  if ! grep -q "GPU: Edwards stage 1, [0-9]*-bit arithmetic modulo 2^" test.gpuecm.out
+  then
+    echo "############### ERROR ###############"
+    echo "Expected the special-form arithmetic for $n"
+    exit 1
+  fi
+  echo "$n" | $ECM -v -nobase2 -sigma 4:1000 -save test.gpu15.save 1e4 0 > test.gpuecm.out
+  checkcode $? 0
+  grep -o 'SIGMA=[0-9]*;.*X=0x[0-9a-f]*' test.gpu14.save | sed 's/;.*X=/ X=/' > test.gpu14.x
+  grep -o 'SIGMA=[0-9]*;.*X=0x[0-9a-f]*' test.gpu15.save | sed 's/;.*X=/ X=/' > test.gpu15.x
+  if grep -q "arithmetic modulo 2^" test.gpuecm.out \
+     || [ $(wc -l < test.gpu14.x) != 32 ] || ! cmp -s test.gpu14.x test.gpu15.x
+  then
+    echo "############### ERROR ###############"
+    echo "-nobase2 (generic arithmetic) differs from the special form for $n"
+    exit 1
+  fi
+  echo "$n" | $ECMnoGPU -sigma 4:1031 -save test.gpu16.save 1e4 0 > /dev/null
+  checkcode $? 0
+  x=$(sed -n -e "s/.*SIGMA=1031;.*X=\(0x[0-9a-f]*\).*/\1/p" test.gpu16.save)
+  if [ -z "$x" ] || ! grep -q "SIGMA=1031;.*X=$x" test.gpu14.save
+  then
+    echo "############### ERROR ###############"
+    echo "Special-form GPU residue differs from the CPU's for $n"
+    exit 1
+  fi
+done
+# -base2 forces it
+/bin/rm -f test.gpu15.save
+echo "(2^542-1)/74398521534177" | $ECM -v -base2 -542 -sigma 4:1000 -save test.gpu15.save 1e4 0 > test.gpuecm.out
+checkcode $? 0
+grep -o 'SIGMA=[0-9]*;.*X=0x[0-9a-f]*' test.gpu15.save | sed 's/;.*X=/ X=/' > test.gpu15.x
+if ! grep -q "GPU: stage 1 modulo 2^542-1 (special-form arithmetic, forced by -base2)" test.gpuecm.out \
+   || ! cmp -s test.gpu14.x test.gpu15.x
+then
+  echo "############### ERROR ###############"
+  echo "Expected the forced special-form arithmetic with -base2 -542"
+  exit 1
+fi
+/bin/rm -f test.gpu14.save test.gpu15.save test.gpu16.save test.gpuecm.out \
+           test.gpu14.x test.gpu15.x
 # an explicit -param 4 that cannot take an input is an error, not a fallback
 echo "2^24611-1" | $ECM -param 4 4 0
 checkcode $? 1

@@ -144,6 +144,30 @@ files record PARAM=4 and the Montgomery x; -resume takes them on the CPU
 or as GPU batches (a resumed step 1 from B1done < B1 continues on the
 -param 2 ladder's kernels, with the same results and -param 2's speed).
 
+Special-form inputs.  When N divides 2^n-1 or 2^n+1 (n >= 32), the
+-param 4 step 1 (the default or an explicit -param 4) can run modulo
+2^n-1 or 2^n+1 instead of N, with a Montgomery reduction that needs no
+multiplies (2.1-2.2 times the speed of the generic kernel at the same
+limb count from 12 limbs; 1.4-1.7 times the curves per hour end to end
+for a full-size input; gpu_dev/PERF_LOG.md entry H).  The form is detected as
+GMP-ECM's CPU code detects it (isbase2, here for any 2^n-/+1 with at most
+twice the bits of N), and the GPU times both kernels for the input and
+uses the special one only when it is faster: in practice when N has
+at least about 0.65-0.7 of the bits of 2^n-/+1 (e.g. a cofactor of 2^n-1 with
+known factors removed).  "-v" prints which arithmetic step 1 uses:
+
+  GPU: stage 1 modulo 2^1019+1 (special-form arithmetic, 2.29x the generic kernel's speed)
+  GPU: stage 1 with generic arithmetic (N divides 2^996+1, but its special-form kernel is 1.02x slower)
+
+"-nobase2" turns it off (generic arithmetic), "-base2 n" forces it for
+2^n+1 (n > 0) or 2^|n|-1 (n < 0) without timing.  The results are exactly
+those of the generic arithmetic (same curves, same residues mod N; step 2,
+save files and -resume are unchanged).  Limits: 2^n-/+1 of at most 1020 /
+1019 bits (one thread per curve, 32 limbs); larger forms, other bases
+(b^n-/+1, b > 2) and the other parametrizations run the generic code.
+-DGPU_NO_EDW_SP in NVCCFLAGS leaves these kernels out (they add about 12%
+to the kernel compile time).
+
 Where the default cannot run -param 4 it takes -param 2, with the message
 "GPU: using -param 2 (...)": inputs above gpu_edw_max_bits () (24572 bits
 in a full build; 16380 with GPU_KSETS=dev), a build with -DGPU_NO_EDW in

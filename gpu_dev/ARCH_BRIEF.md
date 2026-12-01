@@ -49,6 +49,15 @@ whose "Summary" lists what changed).**  The line numbers below are those of
   in gpu_dev/curves/REPORT.md).  Checks: check.py (a4), planted_p4.tsv,
   check_products.sh mode new (alias edw), test.gpuecm, gpu_dev/edw_curve_test.c,
   gpu_dev/curves/t6_check.gp.
+- **Special-form inputs (PERF_LOG entry H).**  N dividing 2^n -/+ 1: the
+  -param 4 op-stream kernel can run modulo F = 2^n -/+ 1 (gpu_sp.cuh:
+  full product + closed-form Montgomery quotient, no reduction
+  multiplies; four kernels per solo L, gpu_edw_fns.sp[sign][fold limb];
+  -DGPU_NO_EDW_SP leaves them out).  gpu_edw.cu gpu_edw_sp_choose times it
+  against the generic plan (cudawrapper.c gpu_edw_special: isbase2 (N, 2),
+  -nobase2, -base2 n); table build / inversion / normalisation stay modulo
+  N at the same R.  Gates: check.py part "special" (special.tsv,
+  planted_sp.tsv), gpu_dev/sp_test.cu, test.gpuecm.
 Figures quoted from gpu_dev/poly_stage2_design.md are the authors' A10 measurements, not re-checked.
 
 ## 1. Call flow

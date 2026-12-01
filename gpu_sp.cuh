@@ -27,8 +27,9 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
  * for 2^nb + 1 (R >= 16 F, the lazy rule of gpu_mont.cuh with N replaced
  * by F).  A product is the full 2L-limb product S = S_hi R + S_lo
  * (schoolbook, even/odd accumulators: every multiply is one aligned
- * IMAD.WIDE, for odd L too, since there is no row-by-row shift) followed
- * by a closed-form Montgomery quotient, with no multiply:
+ * IMAD.WIDE, for odd L too, since there is no row-by-row shift; from
+ * L = 24 one Karatsuba level, gpu_sp_kara) followed by a closed-form
+ * Montgomery quotient, with no multiply:
  *
  *   d = S_lo mod 2^s,   field = S_lo >> nb  (the top s bits of S_lo)
  *
@@ -52,7 +53,9 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
  * Instructions: the + F of the 2^nb + 1 case costs nothing: "- (Q >> s) +
  * 2^nb" is the subtraction of (Q >> s) with the bits above nb set (filled
  * in by the funnel shift of the top limb), and the + 1 is added to the
- * product as R (the product's accumulator starts at 1 at limb L).  So
+ * product as R (the schoolbook product's accumulator starts at 1 at limb
+ * L; after a Karatsuba product, sp_add_R adds it, rippling the carry
+ * only when there is one).  So
  * both cases are L funnel shifts and one L-limb addition (subtraction)
  * chain, plus ~8 instructions for d, field and kappa / beta.
  *
@@ -71,7 +74,8 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 
 #include "gpu_mont.cuh"
 
-/* the run-time word of F = 2^nb + sgn, R = 2^(32 L): s = 32 L - nb */
+/* the run-time word of F = 2^nb + sgn, R = 2^(32 L): s = 32 L - nb (the
+   kernels' np0 argument; the sign is the kernel's template parameter) */
 static inline uint32_t
 gpu_sp_word (uint32_t nb, int sgn, uint32_t L)
 {
@@ -79,7 +83,8 @@ gpu_sp_word (uint32_t nb, int sgn, uint32_t L)
   return 32 * L - nb;
 }
 
-/* r = s = 32 L - nb for a sign and an L: whether the kernels take it */
+/* whether the kernels of L take F = 2^nb + sgn: nb >= 32, s = 32 L - nb
+   in [4, 35] (2^nb - 1) or [5, 36] (2^nb + 1) */
 static inline int
 gpu_sp_ok (uint32_t nb, int sgn, uint32_t L)
 {

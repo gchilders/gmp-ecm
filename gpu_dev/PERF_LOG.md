@@ -65,6 +65,7 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | 13 | E | the GPU's own default S: Dickson(3), Dickson(6) above B2 - B2min = 5e11 (da3e1ed) | the roots are a larger share of stage 2 on the GPU | primary bench unchanged (SMODE=cpu); f/h 1.6599 -> 1.7817 (final_defaults) | - / x1.55 against final_identical | check_products new + old modes, -power 1 / 2; test.gpuecm GPU vs CPU values both ways; check_suite PASS |
 | 14 | F-H | -param 4 (opt-in): twisted Edwards curves with Z/6 torsion (Starfish Thm 5.4), Edwards stage 1 on the GPU (kernel track d34537d, 0d8a56d), CPU reference in Montgomery form, stage 2 / save / resume via the Montgomery form (4051679 .. 2ada80a) | smoother curves (x1.04 per curve) and a cheaper stage 1 | -gpu default unchanged; -param 4 vs -param 2 same session: f/h 1.7409 -> 2.0266 (x1.164), curves/s x1.122 | x0.83-0.88 (s1 time) / same | residues = CPU at 60-300 digits and 8 forced shapes, planted p4, factor during construction, check_products edw, test.gpuecm; -param 1/2/3 byte-identical; check_suite PASS |
 | 15 | G | -param 4 is the -gpu default; -param 2, then -param 3, where it cannot run (a0d5b77); tlevel.py --measure follows it (4a4e763) | x1.145-1.18 f/h over -param 2 (F-V, G) | primary bench unchanged (pins 3:1000); f/h 1.7817 (final_defaults) -> 2.0606 (final_defaults_p4) | s1 x0.81-0.85 of -param 2 / same | check_suite (default residues = CPU -param 4, forced-shape fallbacks), check_products 17 cells x 3 modes, edw_test 112 OK, test.gpuecm |
+| 16 | H | special-form inputs (N \| 2^n ± 1): the -param 4 stage 1 modulo 2^n ± 1 (gpu_sp.cuh: full product + closed-form quotient, no reduction multiplies; both signs, L 2..32, n at run time), used when it times faster (bb41526; progress lines 2a99de8) | Cunningham-style cofactors had no special arithmetic on the GPU | primary bench unchanged (-0.35 %, noise; generic SASS identical) | special inputs: s1 x2.05-2.22 at full size, x1.73-1.80 at 0.9, x1.37-1.54 at 0.8, break-even 0.62-0.68 of the bits; end to end x1.39-1.68 (3e6 / 43e6) / same | sp_test 8.1 M checks; check.py special (special = generic = CPU, L_F 5..32, both folds, resume, planted in stage 1 and both stage 2s); check_suite, check_products 51 ok, edw_test 112 OK |
 
 ### Tried and rejected (one line each; details in the sections)
 
@@ -3233,3 +3234,330 @@ and F-H's x1.164: part of it is the -param 2 run being 1.5 % below
 verify_p2 in this loaded session; the conservative figure is F-V's x1.145
 (quiet machine), and the gain over the -param 2 era's own measurement
 (final_defaults) is x1.157.
+
+### H. Special-form inputs (2^n ± 1) in GPU stage 1
+
+What: for N dividing F = 2^n - 1 or 2^n + 1, the -param 4 stage 1 (the
+-gpu default and an explicit -param 4) runs its op-stream kernel modulo F
+with a Montgomery reduction that has no multiplies, when that kernel is
+faster than the generic plan for N (timed at run time).  Results modulo N
+are identical to the generic path's.  Production port of the research
+round's T5/T7 prototypes (`research/t5_special`, `research/t7_latency`:
+"sps", 2.11x / 2.10x / 1.97x the Edwards kernel at L 16 / 22 / 32, 2^n - 1
+only, even L only, n fixed at compile time).
+
+Why: Cunningham-style inputs (cofactors of 2^n ± 1 with known factors
+removed) are a large share of what ECM is run on; the CPU has had
+base-2 arithmetic for them (mpmod.c, isbase2 / base2mod) for years, the GPU
+had none.
+
+#### Arithmetic (gpu_sp.cuh)
+
+R = 2^(32 L) as for the generic kernels; s = 32 L - n spare bits, 4..35 for
+2^n - 1 and 5..36 for 2^n + 1 (R >= 16F: the lazy rule of gpu_mont.cuh
+with N replaced by F).  A product is the full 2L-limb product S = S_hi R +
+S_lo, then (d = S_lo mod 2^s, field = the top s bits of S_lo):
+
+* 2^n - 1 (T7's sps): t = field + d, kappa = carry; Q = S_lo with the
+  field replaced by t mod 2^s (= -S F^-1 mod R); Y = S_hi + kappa +
+  (Q >> s) = (S + Q F) / R, bit for bit the generic CIOS result.
+* 2^n + 1 (new, the negated-quotient form in the same separated style):
+  t = field - d, beta = borrow; Q likewise (= +S F^-1 mod R); Y = S_hi -
+  beta - (Q >> s) + F = (S - Q F)/R + F.  The + 2^n is free (the funnel
+  shift of the top limb fills the bits above n with ones, so the
+  subtraction of (Q >> s) - 2^n is one L-limb borrow chain); the + 1 is a
+  bias R in the product (the schoolbook accumulator starts at 1 at limb
+  L; after a Karatsuba product a rippled add whose carry branch runs with
+  probability 2^-32).  Y is the generic result except when S_lo = 0 (then
+  Y = S_hi + F); in every case 0 < Y <= S/R + F, so products of inputs
+  below 16F^2 stay below 2F: gpu_dev/edw_bounds.py holds with N -> F.
+
+Both are L funnel shifts and one L-limb add (or subtract) chain plus ~8
+instructions; the T5 row-wise form for + 1 (1.64-1.81x in the prototype)
+was not needed.  Products: schoolbook with even/odd accumulators (every
+multiply one aligned IMAD.WIDE; odd L needs nothing special, because the
+full product has no row-by-row shift), from L = 24 one Karatsuba level
+(h = floor(L/2), both products and squarings) and a "fence" between the
+product and its reduction (a never-taken branch on the run-time word that
+ends the basic block; without it ptxas interleaved the two and spilled
+more: L 32 rolled 2.28 / 2.47 -> 2.21 ns, and the -1 / +1 kernels, which
+differ only in the tail, stopped differing by up to 15 % at L 28-32).
+n is a run-time value: the bit offset r = s mod 32 at run time (in the
+kernels' np0 argument), the fold limb (L-1 for s < 32, L-2 for s >= 32,
+i.e. n = 0 and 29..31 mod 32) a template parameter.  Run-time fold limb
+measured: one select per limb 4-7 % slower (L 16: 1.89x against 2.04x;
+L 22: 1.99x against 2.07x), a warp-uniform branch 8 % / 1-2 %; so four
+kernels per solo L (2 signs x 2 fold limbs).
+
+Checked by gpu_dev/sp_test.cu: products and squarings against GMP (the
+congruence and the bound Y <= ab/R + F) and against the generic gm_mul /
+gm_sqr with modulus F (bit-identical where S_lo != 0) for every L 2..32,
+every s both signs take, 2048 random and edge pairs each (inputs up to 4F,
+squares up to R/4, S_lo = 0 mod 2^s, a limb-L carry for the Karatsuba
+bias): 8,097,792 checks, ALL OK; with -DGPU_SP_KARA=8 (Karatsuba from L 8)
+another 4,194,304, ALL OK.
+
+#### Kernels (gpu_edw_kernel.cuh, gpu_kernels.h, gpu_kset.cuh)
+
+The Edwards stage-1 loop (edw_dbl / edw_add and the rolled pieces) takes
+an arithmetic policy (gpu_edw_ar_mont: gm_mul / gm_sqr, the default;
+gpu_sp_ar<sign, fold>).  The generic kernels' SASS is unchanged:
+cuobjdump of gpu_kset_00 / 16 / 21 against gpu-perf, names demangled:
+153 / 18 / 18 generic functions identical, plus 28 / 8 / 8 new special
+ones (the same with -DGPU_NO_EDW_SP: identical, none new).  Each kernel
+set instantiates edw_stage1_kernel<L, solo, -1, affine, gpu_sp_ar<±1,
+0|1>> for its solo L >= 2 (gpu_edw_fns.sp[2][2]); GPU_KSETS=dev has every
+solo L; -DGPU_NO_EDW_SP leaves them out.  Layout: straight line (layout 0)
+up to L 23, rolled (layout 2) from 24 (measured per L, below; the rolled
+one is ahead from L 24 together with Karatsuba).  Only the op-stream
+kernel is special: the table build, the batched inversion and the
+normalisation run modulo N with the generic solo kernels of the same L_F,
+so their R is the special kernel's and a residue x R mod N is already a
+valid lazy representative for the F-domain arithmetic (N | F): the
+"lift" of entries, start point and curve constant into the F domain is
+the identity, no conversion kernel.  The results (< 2F) are reduced mod N
+on the host (with the R^-1 multiplication that was there).
+
+Per L, the kernel alone (gpu_dev/sp_bench.cu: the planner's synthetic
+stream, 12 doublings + 1 addition per op, random 16-entry table, each
+kernel at its own full-GPU curve count, ns per curve-bit, one session,
+the generic kernel at the same L):
+
+| L | generic | 2^n-1, fold L-1 | 2^n+1, fold L-1 | 2^n-1, fold L-2 | 2^n+1, fold L-2 | layout / product | generic / special (-1, +1) |
+|---|---|---|---|---|---|---|---|
+| 4 | 0.0933 | 0.0653 | 0.0670 | 0.0706 | 0.0714 | 0, schoolbook | 1.43 / 1.39 |
+| 8 | 0.3277 | 0.1815 | 0.1836 | 0.1859 | 0.1889 | 0, schoolbook | 1.81 / 1.78 |
+| 12 | 0.7777 | 0.3619 | 0.3658 | 0.3719 | 0.3761 | 0, schoolbook | 2.15 / 2.13 |
+| 16 | 1.2130 | 0.5893 | 0.5840 | 0.6012 | 0.5971 | 0, schoolbook | 2.06 / 2.08 |
+| 17 | 1.3564 | 0.6493 | 0.6578 | 0.6663 | 0.6629 | 0, schoolbook | 2.09 / 2.06 |
+| 20 | 1.8575 | 0.8916 | 0.8989 | 0.9121 | 0.9110 | 0, schoolbook | 2.08 / 2.07 |
+| 22 | 2.2321 | 1.0690 | 1.0739 | 1.0753 | 1.0970 | 0, schoolbook | 2.09 / 2.08 |
+| 23 | 2.4859 | 1.1569 | 1.1722 | 1.1748 | 1.1813 | 0, schoolbook | 2.15 / 2.12 |
+| 24 | 2.6920 | 1.2394 | 1.2652 | 1.2459 | 1.2659 | 2, Karatsuba | 2.17 / 2.13 |
+| 25 | 2.9063 | 1.3591 | 1.3881 | 1.3651 | 1.3943 | 2, Karatsuba | 2.14 / 2.09 |
+| 26 | 3.1224 | 1.4399 | 1.4423 | 1.4490 | 1.4449 | 2, Karatsuba | 2.17 / 2.16 |
+| 28 | 3.6149 | 1.6382 | 1.6581 | 1.6459 | 1.6655 | 2, Karatsuba | 2.21 / 2.18 |
+| 30 | 4.1504 | 1.9519 | 1.9168 | 1.9512 | 1.9233 | 2, Karatsuba | 2.13 / 2.17 |
+| 31 | 4.4744 | 2.1040 | 2.1038 | 2.1107 | 2.1122 | 2, Karatsuba | 2.13 / 2.13 |
+| 32 | 4.7964 | 2.1941 | 2.1915 | 2.1997 | 2.1925 | 2, Karatsuba | 2.19 / 2.19 |
+
+At the same L the special kernel is 2.06-2.21x the generic one from L 12
+(prototype 2.11 / 2.10 / 1.97 at L 16 / 22 / 32), 1.43x at L 4 and 1.81x
+at L 8 (the reduction's fixed ~8 instructions and the 2L-limb product's
+extra additions weigh more there).  The four variants of an L are within
+3 % of each other.
+
+ncu (one real launch of the B1 = 1e5 stream, 11776 curves, ncu's locked
+1.5 GHz clock):
+
+| kernel | fmaheavy (IMAD.WIDE pipe) busy | ALU pipe | issue slots | no_instruction / wait / dispatch stall per issue | local-load sectors |
+|---|---|---|---|---|---|
+| generic L 16 | 94.5 % | 15.9 % | 32.4 % | 0.03 / 4.41 / 0.47 | 0 |
+| special L 16 (2^499-1) | 81.9 % | 32.2 % | 36.8 % | 0.01 / 3.09 / 0.79 | 0 |
+| special L 22, straight line (2^700-1) | 84.5 % | 24.3 % | 33.4 % | 0.02 / 3.86 / 0.72 | 13.9 M |
+| special L 23, straight line (2^703+1) | 83.5 % | 24.2 % | 33.1 % | 0.02 / 3.86 / 0.74 | 13.1 M |
+| generic L 32 | 94.1 % | 12.0 % | 30.0 % | 0.01 / 5.12 / 0.32 | 29.8 M |
+| special L 32, rolled + Karatsuba (2^1019+1) | 75.4 % | 33.7 % | 39.8 % | 0.03 / 2.71 / 0.62 | 1271 M |
+
+No instruction-fetch stalls (no_instruction <= 0.03 per issued
+instruction, against 0.56 for the straight-line generic loop at L 27
+before F-K's fix): the special straight-line loop at L 22-23 is about the
+size of the generic one at L 16 (half the multiplies).  The multiply pipe
+is 76-85 % busy instead of 94 %: the reduction tail, the Karatsuba
+additions and (L >= 27) spills are ALU / LSU work, which T7's cost model
+prices at ~1.2 multiply-pipe cycles per instruction; the special kernel
+does about half the IMAD.WIDE work and finishes in 0.46-0.48 of the time.
+Spills grow from L 27 (ptxas: 340-1170 bytes of spill stores at L 27-32,
+the rolled loop holds 7L words besides the product); the L 32 kernel is
+still 2.19x.
+
+#### Host side (gpu_edw.cu, cudawrapper.c)
+
+* Detection as the CPU's mpmod_init: -nobase2 (repr ECM_MOD_NOBASE2) off;
+  -base2 n (|repr| >= 16) forces F = 2^|n| ± 1 (mpmod_init has already
+  checked N | F), no timing; otherwise isbase2 (N, 2.0): the same function
+  with the widest threshold it can decide (F with at most twice the bits
+  of N; the CPU's BASE2_THRESHOLD 1.4 is a CPU cost rule and would hide
+  the 0.7 fractions).  N | F is checked again on the GPU side.  Not for
+  resumed batches (B1done < B1 continues on the -param 2 ladder; B1done =
+  B1 has no stage 1), GMPECM_EDW_REF or GMPECM_EDW_KERNEL (a forced shape
+  means the generic kernels).
+* Decision (gpu_edw_sp_choose): the special kernel at L_F (the smallest
+  solo L with the spare bits; above 32 limbs, i.e. n > 1020 / 1019, the
+  generic path silently) is timed with the planner's synthetic stream
+  (edw_time_plan) against the generic plan for N (its time recorded by
+  edw_plan, or timed now if the plan had one candidate); special iff
+  faster per curve-bit, each at its own full-GPU curve count.  Cached per
+  (bits, n, sign).  One OUTPUT_VERBOSE line:
+  `GPU: stage 1 modulo 2^1019+1 (special-form arithmetic, 2.26x the generic kernel's speed)`
+  or `GPU: stage 1 with generic arithmetic (N divides 2^996+1, but its
+  special-form kernel is 1.02x slower)` (forced: `..., forced by -base2),
+  L=18`); before it, at -v, the two timings (as the shape planner prints
+  its candidates), and later the run's "Edwards stage 1, ... arithmetic
+  modulo 2^n±1 (TPI=1, L=..)" line.
+* The default curve count and the window w follow the special plan
+  (gpu_edw_default_curves_sp, gpu_edw_choose_w_sp); table build,
+  inversion, normalisation, factor tests (table inversion, gcd (Z - Y,
+  N)), the Montgomery (A, x) hand-off to stage 2, save lines and -resume
+  are unchanged (they see the same residues mod N); stage 2 is unchanged.
+* API (gpu_edw.h): gpu_edw_sp_choose, gpu_edw_default_curves_sp,
+  gpu_edw_choose_w_sp, gpu_edw_stage1_sp (base2 = 0 is the generic path;
+  gpu_edw_stage1 and the others are unchanged wrappers).
+
+#### Measurement (full kernel-set build, same binary; special = -base2
+±n, generic = -nobase2; gpu_dev/bench/sp_measure.py)
+
+Stage-1 GPU time per curve at B1 = 3e5 ("ms of GPU time" / curves, the
+default curve count of each path, table build included), N = products of
+cyclotomic factors Phi_d(2) of 2^n ± 1 (n near 500 / 700 / 1000 with the
+same L_F, chosen to hit the fraction; prime factors < 1000 removed; the
+time depends on the bits only).  "default" is what the -gpu default chose
+(planner's ratio in parentheses):
+
+| n | sign | bits | fraction | L_F | special ms/curve (curves) | generic ms/curve (curves) | speedup | default chose |
+|---|---|---|---|---|---|---|---|---|
+| 503 | +1 | 502 | 0.998 | 16 | 0.2771 (11776) | 0.5737 (11776) | 2.070 | special 2.10x |
+| 481 | +1 | 433 | 0.900 | 16 | 0.2793 (11776) | 0.4986 (17664) | 1.785 | special 1.81x |
+| 480 | +1 | 384 | 0.800 | 16 | 0.2873 (11776) | 0.4301 (17664) | 1.497 | special 1.53x |
+| 504 | +1 | 375 | 0.744 | 16 | 0.2824 (11776) | 0.3752 (17664) | 1.329 | special 1.35x |
+| 483 | +1 | 335 | 0.694 | 16 | 0.2818 (11776) | 0.2947 (23552) | 1.046 | special 1.04x |
+| 498 | +1 | 329 | 0.661 | 16 | 0.2884 (11776) | 0.2969 (23552) | 1.029 | special 1.04x |
+| 507 | +1 | 313 | 0.617 | 16 | 0.2874 (11776) | 0.2457 (23552) | 0.855 | generic (sp 1.16x slower) |
+| 480 | +1 | 279 | 0.581 | 16 | 0.2948 (11776) | 0.2052 (23552) | 0.696 | generic (sp 1.43x slower) |
+| 487 | -1 | 487 | 1.000 | 16 | 0.2801 (11776) | 0.5737 (11776) | 2.048 | special 2.08x |
+| 494 | -1 | 444 | 0.899 | 16 | 0.2801 (11776) | 0.4994 (17664) | 1.783 | special 1.80x |
+| 483 | -1 | 386 | 0.799 | 16 | 0.2763 (11776) | 0.4258 (17664) | 1.541 | special 1.54x |
+| 486 | -1 | 359 | 0.739 | 16 | 0.2820 (11776) | 0.3762 (17664) | 1.334 | special 1.33x |
+| 492 | -1 | 344 | 0.699 | 16 | 0.2778 (11776) | 0.2848 (23552) | 1.025 | special 1.03x |
+| 498 | -1 | 328 | 0.659 | 16 | 0.2929 (11776) | 0.2991 (23552) | 1.021 | special 1.03x |
+| 483 | -1 | 299 | 0.619 | 16 | 0.2919 (11776) | 0.2462 (23552) | 0.844 | generic (sp 1.17x slower) |
+| 486 | -1 | 278 | 0.572 | 16 | 0.2897 (11776) | 0.2038 (23552) | 0.704 | generic (sp 1.41x slower) |
+| 677 | -1 | 677 | 1.000 | 22 | 0.5201 (11776) | 1.0923 (11776) | 2.100 | special 2.11x |
+| 696 | -1 | 629 | 0.904 | 22 | 0.5055 (11776) | 0.8895 (11776) | 1.760 | special 1.74x |
+| 693 | -1 | 551 | 0.795 | 22 | 0.5262 (11776) | 0.7444 (11776) | 1.415 | special 1.43x |
+| 692 | -1 | 517 | 0.747 | 22 | 0.5268 (11776) | 0.6715 (11776) | 1.275 | special 1.28x |
+| 676 | -1 | 472 | 0.698 | 22 | 0.5230 (11776) | 0.5322 (11776) | 1.018 | special 1.01x |
+| 688 | -1 | 454 | 0.660 | 22 | 0.5299 (11776) | 0.5350 (11776) | 1.010 | special 1.02x |
+| 690 | -1 | 424 | 0.614 | 22 | 0.5274 (11776) | 0.5158 (17664) | 0.978 | generic (sp 1.02x slower) |
+| 690 | -1 | 397 | 0.575 | 22 | 0.5280 (11776) | 0.4444 (17664) | 0.842 | generic (sp 1.18x slower) |
+| 719 | +1 | 718 | 0.999 | 23 | 0.5784 (11776) | 1.2303 (11776) | 2.127 | special 2.15x |
+| 720 | +1 | 649 | 0.901 | 23 | 0.5652 (11776) | 0.9808 (11776) | 1.735 | special 1.75x |
+| 720 | +1 | 576 | 0.800 | 23 | 0.5633 (11776) | 0.8077 (11776) | 1.434 | special 1.46x |
+| 720 | +1 | 537 | 0.746 | 23 | 0.5655 (11776) | 0.6534 (11776) | 1.155 | special 1.18x |
+| 720 | +1 | 505 | 0.701 | 23 | 0.5664 (11776) | 0.5858 (11776) | 1.034 | special 1.05x |
+| 711 | +1 | 469 | 0.660 | 23 | 0.5773 (11776) | 0.5333 (11776) | 0.924 | generic (sp 1.07x slower) |
+| 720 | +1 | 448 | 0.622 | 23 | 0.5746 (11776) | 0.5323 (11776) | 0.926 | generic (sp 1.07x slower) |
+| 705 | +1 | 405 | 0.574 | 23 | 0.5770 (11776) | 0.4433 (17664) | 0.768 | generic (sp 1.29x slower) |
+| 1019 | +1 | 1018 | 0.999 | 32 | 1.0550 (11776) | 2.3420 (11776) | 2.220 | special 2.26x |
+| 999 | +1 | 900 | 0.901 | 32 | 1.0397 (11776) | 1.8751 (11776) | 1.804 | special 1.78x |
+| 1000 | +1 | 800 | 0.800 | 32 | 1.0783 (11776) | 1.5481 (11776) | 1.436 | special 1.50x |
+| 1008 | +1 | 760 | 0.754 | 32 | 1.0553 (11776) | 1.3006 (11776) | 1.232 | special 1.30x |
+| 1015 | +1 | 710 | 0.700 | 32 | 1.0849 (11776) | 1.2313 (11776) | 1.135 | special 1.21x |
+| 996 | +1 | 657 | 0.660 | 32 | 1.0600 (11776) | 1.0059 (11776) | 0.949 | generic (sp 1.02x slower) |
+| 990 | +1 | 612 | 0.618 | 32 | 1.0459 (11776) | 0.9085 (11776) | 0.869 | generic (sp 1.12x slower) |
+| 990 | +1 | 572 | 0.578 | 32 | 1.0496 (11776) | 0.7433 (11776) | 0.708 | generic (sp 1.37x slower) |
+| 991 | -1 | 991 | 1.000 | 32 | 1.0583 (11776) | 2.3312 (11776) | 2.203 | special 2.29x |
+| 1001 | -1 | 900 | 0.899 | 32 | 1.0548 (11776) | 1.8640 (11776) | 1.767 | special 1.86x |
+| 992 | -1 | 796 | 0.802 | 32 | 1.0301 (11776) | 1.4098 (11776) | 1.369 | special 1.39x |
+| 999 | -1 | 749 | 0.750 | 32 | 1.0419 (11776) | 1.2994 (11776) | 1.247 | special 1.29x |
+| 1015 | -1 | 711 | 0.700 | 32 | 1.0363 (11776) | 1.2053 (11776) | 1.163 | special 1.19x |
+| 1017 | -1 | 672 | 0.661 | 32 | 1.0678 (11776) | 1.1105 (11776) | 1.040 | special 1.07x |
+| 1016 | -1 | 630 | 0.620 | 32 | 1.0724 (11776) | 0.9176 (11776) | 0.856 | generic (sp 1.12x slower) |
+| 992 | -1 | 571 | 0.576 | 32 | 1.0592 (11776) | 0.7432 (11776) | 0.702 | generic (sp 1.38x slower) |
+
+Realised break-even (the default switches; measured speedup 1.0): at
+fraction 0.62-0.66 at n ~ 500 (1.02-1.03x at 0.66, 0.84x at 0.62),
+~0.62 (2^n - 1, L_F 22) and ~0.68 (2^n + 1, L_F 23: one limb more) at
+n ~ 700, 0.62-0.66 at n ~ 1000; T5's model said ~0.72.  At full size
+2.05-2.22x, at 0.9 1.73-1.80x, at 0.8 1.37-1.54x, at 0.75 1.16-1.33x.
+The planner's ratio agrees with the measured one within 0.07 everywhere
+and picked the faster path in every one of the 48 cells (at 690-1 / 0.614,
+measured 0.978, it chose generic).
+
+End to end (stage 1 + the default stage 2, time per curve, the -gpu
+defaults; gpu_dev/bench/sp_e2e.py: stage 1 measured at B1 = 3e6 and
+scaled by bits(s(B1)), stage 2 from a save file rebased to B1, resumed
+with 1024 and 2048 curves, slope + fixed / curves; stage 2 is the same
+computation for both):
+
+| input | bits | B1 | curves | stage 1 special | stage 1 generic | stage 2 | total special | total generic | speedup |
+|---|---|---|---|---|---|---|---|---|---|
+| (2^499-1)/c (0.97 of the bits) | 485 | 3e6 | 11776 | 2.74 ms | 5.72 ms | 4.92 ms | 7.66 ms | 10.64 ms | 1.39x |
+| (2^499-1)/c | 485 | 43e6 | 11776 | 39.29 | 81.98 | 43.67 | 82.96 | 125.65 | 1.51x |
+| (2^1019+1)/3 | 1018 | 3e6 | 11776 | 10.53 | 23.24 | 14.24 | 24.77 | 37.48 | 1.51x |
+| (2^1019+1)/3 | 1018 | 43e6 | 11776 | 150.90 | 333.11 | 118.37 | 269.27 | 451.48 | 1.68x |
+
+So a full-size special-form input gets 1.4-1.7x the curves per hour at
+these levels (stage 1 2.1-2.2x, stage 2 unchanged); the probability per
+curve is the same, so factors per hour move with it.
+
+#### Correctness (final full kernel-set build)
+
+* check_suite.sh PASS (all five parts; residues/planted unchanged from
+  before, plus "special": 28 ok lines, below; check_products 3 cells x 3
+  modes; test.gpuecm with the new special-form cases).
+* check_products.sh, all 17 cells in each mode (new, p2, old): 51 ok, PASS.
+* gpu_dev/edw_test: 112 cases ALL OK.
+* check.py "special" (gpu_dev/check/special.tsv, made by make_special.py;
+  inputs without the factors the check's curves would find, else ecm saves
+  no residues): for 18 inputs 2^137-1 .. 2^1020-1 (L_F 5, 6, 7, 11, 16, 17,
+  18, 18, 22, 23, 25, 26, 30, 32 x 4; both signs; fold limb L-1 and L-2:
+  n = 158, 317, 512, 542, 543, 703, 767, 800, 989; s = 4 and 5), the 32
+  residues of the forced special stage 1 (-base2) equal the generic ones
+  (-nobase2) and the CPU's (-param 4, Montgomery form) at the first and
+  last sigma; 2^1021-1 (no solo kernel): generic, no message; a 0.63
+  cofactor of 2^720+1: the default chooses generic, same residues; the
+  default on 2^499-1 and 2^1019+1: detected (isbase2), special arithmetic
+  with its message, residues = -nobase2; a special-path save at B1/2
+  resumed on the GPU to B1 = the CPU; planted factors (planted_sp.tsv:
+  p19 of 2^709-1, p17 of 2^523+1, finders from find_planted.py's -param 4
+  search) found by the GPU with the special stage 1 in stage 1, in the
+  polynomial stage 2 and in the BSGS stage 2 (6 ok).
+* gpu_dev/sp_test (arithmetic, above): ALL OK.
+
+#### Generic inputs: speed unchanged
+
+The generic kernels' SASS is identical (above), and the generic paths
+add only host work (isbase2 on the input; nothing for other inputs).
+Measured, gpu-perf binary (full build of the same tree minus this work)
+against this one:
+
+* stage-1 GPU time, gpu_dev/edw_s1_ab.sh (PARAMS="4 2 3", B1 = 5e4, 3
+  interleaved runs, medians, new/old): c200 -param 4 0.998, -param 2
+  1.000, -param 3 1.004; c300 -param 4 1.003, -param 2 0.998, -param 3
+  1.000.
+* primary bench, QUICK=1 (gpu_dev/bench, -param 3, CPU's S): 4.0663 ->
+  4.0519 curves/s (-0.35 %); stage 1 per cell 0.992-1.000, stage 2
+  0.968-1.022 (stage 2 code untouched: session noise).
+
+#### Compile time
+
+Per kernel set, nvcc of one gpu_kset_NN.cu (six at once, so contended),
+gpu-perf / this tree with -DGPU_NO_EDW_SP / this tree:
+
+| set | contents | gpu-perf | -DGPU_NO_EDW_SP | with special kernels | growth |
+|---|---|---|---|---|---|
+| gpu_kset_00 | solo 1-8, distributed + wide 1-8 | 109 s | 108 s | 121 s | +11 % |
+| gpu_kset_16 | solo 21-22 | 167 s | 164 s | 204 s | +24 % |
+| gpu_kset_21 | solo 31-32 | 319 s | 314 s | 335 s | +7 % |
+| sum | | 594 s | 586 s | 660 s | +12.6 % |
+
+ptxas time over the full build (its -v log): 60 s for the 124 special
+kernels against 1752 s for all others (+3.4 %); the rest of the growth is
+the front end.  The straight-line kernels of L 21-23 are the expensive
+ones (1.2-2.3 s of ptxas each); the rolled ones from L 24 cost 0.25-0.85 s.
+
+#### Not covered / limits
+
+* Other bases (b^n ± 1, b > 2; the CPU has no special code for them
+  either), generalised forms (k 2^n ± c), and F above 32 limbs (n > 1020 /
+  1019: the generic path, silently); the distributed / wide shapes have no
+  special kernels.
+* Stage 2 (the roots and the RNS engine work modulo N): unchanged.
+* Other parametrizations (-param 1/2/3, the -param 2 ladder of resumed
+  batches): generic.
+* The decision is per input and by stage-1 speed only, timed at each
+  kernel's full occupancy (also when -gpucurves gives a smaller count).
+* L 27-32 spill (340-1170 bytes); the kernels there are still 2.13-2.21x.
+* Factors-per-hour figures were not measured with tlevel.py (the probability per curve
+  is the same; time per curve is what changes).
