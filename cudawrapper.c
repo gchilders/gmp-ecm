@@ -278,7 +278,7 @@ static int
 gpu_edw_run_stage1 (mpz_t *factors, int *array_found, const int *skip,
                     const mpz_t N, const mpz_t s, mpz_t *xE, mpz_t *yE,
                     mpz_t *d, unsigned nb_curves, uint32_t sigma0,
-                    float *gputime, int verbose)
+                    float *gputime, int verbose, int base2)
 {
   size_t bits = mpz_sizeinbase (N, 2), nops;
   uint64_t ndbl = 0, nadd = 0;
@@ -290,7 +290,7 @@ gpu_edw_run_stage1 (mpz_t *factors, int *array_found, const int *skip,
   mpz_t *X;
   unsigned i;
 
-  w = gpu_edw_choose_w (bits, nb_curves, 0);
+  w = gpu_edw_choose_w_sp (bits, use_ref ? 0 : base2, nb_curves, 0);
   ops = gpu_edw_recode (s, w, &nops, &ndbl, &nadd);
   if (ops == NULL)
     {
@@ -308,10 +308,16 @@ gpu_edw_run_stage1 (mpz_t *factors, int *array_found, const int *skip,
   skip2 = found + nb_curves;
   for (i = 0; i < 4 * nb_curves; i++)
     mpz_init (X[i]);
-  rc = (use_ref ? edw_ref_stage1 : gpu_edw_stage1)
-         (X, X + nb_curves, X + 2 * nb_curves, X + 3 * nb_curves, N,
-          (const mpz_t *) xE, (const mpz_t *) yE, (const mpz_t *) d,
-          nb_curves, ops, nops, w, verbose, gputime, &btime);
+  if (use_ref)
+    rc = edw_ref_stage1 (X, X + nb_curves, X + 2 * nb_curves,
+                         X + 3 * nb_curves, N, (const mpz_t *) xE,
+                         (const mpz_t *) yE, (const mpz_t *) d, nb_curves,
+                         ops, nops, w, verbose, gputime, &btime);
+  else
+    rc = gpu_edw_stage1_sp (X, X + nb_curves, X + 2 * nb_curves,
+                            X + 3 * nb_curves, N, (const mpz_t *) xE,
+                            (const mpz_t *) yE, (const mpz_t *) d, nb_curves,
+                            ops, nops, w, verbose, gputime, &btime, base2);
   free (ops);
   if (rc < 0)
     {
@@ -364,6 +370,38 @@ gpu_edw_run_stage1 (mpz_t *factors, int *array_found, const int *skip,
   free (X);
   free (found);
   return youpi;
+}
+
+/* Special-form inputs for the Edwards stage 1 (PERF_LOG.md entry H): the
+   base2 exponent of N (as isbase2 and -base2: -nb for N | 2^nb - 1, +nb
+   for N | 2^nb + 1) for which gpu_edw_sp_choose has decided to run stage 1
+   modulo 2^nb -/+ 1, or 0.  Detection as the CPU's mpmod_init: -nobase2
+   (repr ECM_MOD_NOBASE2) turns it off, -base2 n (|repr| >= 16) forces
+   F = 2^|n| -/+ 1 (mpmod_init has checked that N divides it), otherwise
+   isbase2 with the widest threshold it can decide (2: any F with at most
+   twice the bits of N) finds F, and the GPU times the special kernel
+   against the generic one (the CPU's BASE2_THRESHOLD of 1.4 is a CPU
+   cost rule).  Inputs of F above the solo kernels (nb > 1019) and builds
+   without the kernels (-DGPU_NO_EDW_SP) get 0. */
+#define GPU_SP_ISBASE2_THRESHOLD 2.0
+static int
+gpu_edw_special (const mpz_t n, int repr, int verbose)
+{
+  int base2, force = 0;
+  if (repr == ECM_MOD_NOBASE2)
+    return 0;
+  if (abs (repr) >= 16)
+    {
+      base2 = repr;
+      force = 1;
+    }
+  else if (repr == ECM_MOD_DEFAULT || repr == ECM_MOD_BASE2)
+    base2 = isbase2 (n, GPU_SP_ISBASE2_THRESHOLD);
+  else
+    return 0;
+  if (base2 == 0)
+    return 0;
+  return gpu_edw_sp_choose (n, base2, force, verbose) ? base2 : 0;
 }
 
 /* The -gpu default parametrization for N (neither -param nor -sigma i:s
@@ -457,6 +495,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   int param;                  /* the parametrization: 4 (default), 1, 2, 3 */
   int param_default;          /* chosen here (no -param, no -sigma i:s) */
   int edw;                    /* -param 4: Edwards stage 1 (gpu_edw.h) */
+  int edw_base2 = 0;          /* its stage 1 modulo 2^|b| -/+ 1 (b != 0) */
   mpz_t *edw_d = NULL, *edw_x = NULL, *edw_y = NULL; /* its curves */
   /* A resumed batch (B1done set): params->x holds the saved residues and
      params->y their sigmas, packed as main.c's gpu_resume_batch does. */
@@ -559,8 +598,12 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       return ECM_ERROR;
     }
 
-  /* check that repr == ECM_MOD_DEFAULT or ECM_MOD_BASE2 (only for stage 2) */
-  if (params->repr != ECM_MOD_DEFAULT && params->repr != ECM_MOD_BASE2)
+  /* check that repr == ECM_MOD_DEFAULT or ECM_MOD_BASE2 (only for stage 2);
+     -nobase2 and -base2 n also choose the arithmetic of the -param 4
+     stage 1 (gpu_edw_special) */
+  if (params->repr != ECM_MOD_DEFAULT && params->repr != ECM_MOD_BASE2
+      && !(edw && (params->repr == ECM_MOD_NOBASE2
+                   || abs (params->repr) >= 16)))
       outputf (OUTPUT_ERROR, "GPU: Warning, the value of repr will be ignored "
       "for step 1 on GPU.\n");
 
@@ -688,8 +731,14 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       /* the Edwards kernel's own curve count; the Montgomery plan (for a
          baby-step giant-step stage 2 or continued residues) comes later,
          when it is known to be needed */
+      /* special-form inputs (N | 2^n -/+ 1): stage 1 modulo 2^n -/+ 1
+         where that kernel is faster (a fresh stage 1 only: continued
+         residues run on the -param 2 ladder) */
+      if (!resume && getenv ("GMPECM_EDW_REF") == NULL)
+        edw_base2 = gpu_edw_special (n, params->repr, params->verbose);
       if (nb_curves == 0)
-        nb_curves = gpu_edw_default_curves (mpz_sizeinbase (n, 2));
+        nb_curves = gpu_edw_default_curves_sp (mpz_sizeinbase (n, 2),
+                                               edw_base2);
       gpu_config = -1;
       if (nb_curves == 0)
         {
@@ -1083,7 +1132,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
           youpi = gpu_edw_run_stage1 (factors, array_found, curve_found, n,
                                       params->batch_s, edw_x, edw_y, edw_d,
                                       nb_curves, firstsigma_ui, &gputime,
-                                      params->verbose);
+                                      params->verbose, edw_base2);
         else if (edw)
           {
             /* continued -param 4 residues, on the -param 2 ladder (its

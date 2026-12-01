@@ -46,6 +46,30 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #include "gpu_mont.cuh"
 #include "gpu_edw.h"
 #include "gpu_kernels.h"   /* gpu_edw_const, gpu_edw_fns */
+#ifndef GPU_NO_EDW_SP
+#include "gpu_sp.cuh"
+#endif
+
+/* Arithmetic policy of the stage-1 loop: the generic Montgomery product of
+   gpu_mont.cuh (modulus N, every kernel) or, for the special-form kernels
+   of inputs dividing 2^nb -/+ 1, gpu_sp_ar (gpu_sp.cuh: modulus F, solo
+   only).  The table build, tree and normalisation always run modulo N. */
+struct gpu_edw_ar_mont {
+  static constexpr bool special = false;
+  template<int L, bool SOLO, class G>
+  GM_DEV static void mul (const G &g, uint32_t (&r)[L], const uint32_t (&a)[L],
+                          const uint32_t (&b)[L], const uint32_t (&m)[L],
+                          uint32_t mp0)
+  {
+    gm_mul<L, SOLO> (g, r, a, b, m, mp0);
+  }
+  template<int L, bool SOLO, class G>
+  GM_DEV static void sqr (const G &g, uint32_t (&r)[L], const uint32_t (&a)[L],
+                          const uint32_t (&m)[L], uint32_t mp0)
+  {
+    gm_sqr<L, SOLO> (g, r, a, m, mp0);
+  }
+};
 
 template<int L, bool SH = false>
 GM_DEV void edw_ld (uint32_t (&r)[L], const uint32_t *p, uint32_t stride)
@@ -91,18 +115,18 @@ GM_DEV void edw_consts (const G &g, uint32_t (&N)[L], uint32_t (&N2)[L],
 /* doubling, dbl-2008-hwcd (= dbl-2008-bbjlp without T): 4S + 3M, + 1M for
    T when WANTT.  For a = -1 the factors F and H are both negated (F' = C -
    G, H' = A + B), which negates all four coordinates: the same point. */
-template<int L, bool SOLO, int A, class G>
+template<int L, bool SOLO, int A, class AR = gpu_edw_ar_mont, class G>
 GM_DEV void edw_dbl (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
                      uint32_t (&Z)[L], uint32_t (&T)[L], bool wantT,
                      const uint32_t (&N)[L], const uint32_t (&N2)[L],
                      const uint32_t (&N4)[L], uint32_t np0)
 {
   uint32_t a[L], b[L], s[L], z[L];
-  gm_sqr<L, SOLO> (g, a, X, N, np0);           /* A = X^2 */
-  gm_sqr<L, SOLO> (g, b, Y, N, np0);           /* B = Y^2 */
+  AR::template sqr<L, SOLO> (g, a, X, N, np0); /* A = X^2 */
+  AR::template sqr<L, SOLO> (g, b, Y, N, np0); /* B = Y^2 */
   gm_add<L, SOLO> (g, s, X, Y);
-  gm_sqr<L, SOLO> (g, s, s, N, np0);           /* (X+Y)^2 */
-  gm_sqr<L, SOLO> (g, z, Z, N, np0);           /* Z^2 */
+  AR::template sqr<L, SOLO> (g, s, s, N, np0); /* (X+Y)^2 */
+  AR::template sqr<L, SOLO> (g, z, Z, N, np0); /* Z^2 */
   gm_sub<L, SOLO> (g, s, s, a, N2);
   gm_sub<L, SOLO> (g, s, s, b, N2);            /* E = 2XY */
   gm_dbl<L, SOLO> (g, z, z);                   /* C = 2Z^2 */
@@ -119,10 +143,10 @@ GM_DEV void edw_dbl (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
       gm_sub<L, SOLO> (g, z, b, z, N4);        /* F = G - C */
     }
   if (wantT)
-    gm_mul<L, SOLO> (g, T, s, X, N, np0);      /* T3 = E H */
-  gm_mul<L, SOLO> (g, Y, b, X, N, np0);        /* Y3 = G H */
-  gm_mul<L, SOLO> (g, X, s, z, N, np0);        /* X3 = E F */
-  gm_mul<L, SOLO> (g, Z, z, b, N, np0);        /* Z3 = F G */
+    AR::template mul<L, SOLO> (g, T, s, X, N, np0); /* T3 = E H */
+  AR::template mul<L, SOLO> (g, Y, b, X, N, np0); /* Y3 = G H */
+  AR::template mul<L, SOLO> (g, X, s, z, N, np0); /* X3 = E F */
+  AR::template mul<L, SOLO> (g, Z, z, b, N, np0); /* Z3 = F G */
 }
 
 /* Q += +-P_e, e = table entry of this thread (number c, limb k at
@@ -134,7 +158,7 @@ GM_DEV void edw_dbl (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
    second operand (one limb per row; ptxas streams the loads into the
    rows). */
 template<int L, bool SOLO, int A, bool AFF, bool WANTT3, bool SH = false,
-         class G>
+         class AR = gpu_edw_ar_mont, class G>
 GM_DEV void edw_add (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
                      uint32_t (&Z)[L], uint32_t (&T)[L],
                      const uint32_t *e, uint32_t stride, bool neg,
@@ -148,17 +172,17 @@ GM_DEV void edw_add (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
       gm_sub<L, SOLO> (g, u, Y, X, N2);        /* Y1 - X1 */
       gm_add<L, SOLO> (g, v, Y, X);            /* Y1 + X1 */
       edw_ld<L, SH> (t, e + (neg ? cs : 0), stride);
-      gm_mul<L, SOLO> (g, X, u, t, N, np0);    /* A */
+      AR::template mul<L, SOLO> (g, X, u, t, N, np0); /* A */
       edw_ld<L, SH> (t, e + (neg ? 0 : cs), stride);
-      gm_mul<L, SOLO> (g, Y, v, t, N, np0);    /* B */
+      AR::template mul<L, SOLO> (g, Y, v, t, N, np0); /* B */
       edw_ld<L, SH> (t, e + 2 * cs, stride);
-      gm_mul<L, SOLO> (g, u, T, t, N, np0);    /* C */
+      AR::template mul<L, SOLO> (g, u, T, t, N, np0); /* C */
       if constexpr (AFF)
         gm_dbl<L, SOLO> (g, v, Z);             /* D = 2 Z1 */
       else
         {
           edw_ld<L, SH> (t, e + 3 * cs, stride);
-          gm_mul<L, SOLO> (g, v, Z, t, N, np0);  /* D */
+          AR::template mul<L, SOLO> (g, v, Z, t, N, np0); /* D */
         }
       gm_sub<L, SOLO> (g, Z, Y, X, N2);        /* E = B - A */
       gm_add<L, SOLO> (g, Y, Y, X);            /* H = B + A */
@@ -174,10 +198,10 @@ GM_DEV void edw_add (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
         }
       /* Z = E, X = F, v = G, Y = H */
       if (WANTT3)
-        gm_mul<L, SOLO> (g, T, Z, Y, N, np0);  /* T3 = E H */
-      gm_mul<L, SOLO> (g, u, Z, X, N, np0);    /* X3 = E F */
-      gm_mul<L, SOLO> (g, Z, X, v, N, np0);    /* Z3 = F G */
-      gm_mul<L, SOLO> (g, Y, v, Y, N, np0);    /* Y3 = G H */
+        AR::template mul<L, SOLO> (g, T, Z, Y, N, np0); /* T3 = E H */
+      AR::template mul<L, SOLO> (g, u, Z, X, N, np0); /* X3 = E F */
+      AR::template mul<L, SOLO> (g, Z, X, v, N, np0); /* Z3 = F G */
+      AR::template mul<L, SOLO> (g, Y, v, Y, N, np0); /* Y3 = G H */
 #pragma unroll
       for (int k = 0; k < L; k++)
         X[k] = u[k];
@@ -185,22 +209,22 @@ GM_DEV void edw_add (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
   else
     {
       edw_ld<L, SH> (t, e, stride);
-      gm_mul<L, SOLO> (g, u, X, t, N, np0);    /* A = X1 X2 */
+      AR::template mul<L, SOLO> (g, u, X, t, N, np0); /* A = X1 X2 */
       gm_add<L, SOLO> (g, X, X, Y);            /* X1 + Y1 */
       edw_ld<L, SH> (t, e + cs, stride);
-      gm_mul<L, SOLO> (g, Y, Y, t, N, np0);    /* B = Y1 Y2 */
+      AR::template mul<L, SOLO> (g, Y, Y, t, N, np0); /* B = Y1 Y2 */
       edw_ld<L, SH> (v, e, stride);
       if (!neg)
         gm_add<L, SOLO> (g, t, t, v);          /* X2 + Y2 */
       else
         gm_sub<L, SOLO> (g, t, t, v, N2);      /* Y2 - X2 */
-      gm_mul<L, SOLO> (g, X, X, t, N, np0);    /* P = (X1+Y1)(X2+Y2) */
+      AR::template mul<L, SOLO> (g, X, X, t, N, np0); /* P = (X1+Y1)(X2+Y2) */
       edw_ld<L, SH> (t, e + 2 * cs, stride);
-      gm_mul<L, SOLO> (g, v, T, t, N, np0);    /* C = T1 dT2 */
+      AR::template mul<L, SOLO> (g, v, T, t, N, np0); /* C = T1 dT2 */
       if constexpr (!AFF)
         {
           edw_ld<L, SH> (t, e + 3 * cs, stride);
-          gm_mul<L, SOLO> (g, Z, Z, t, N, np0);  /* D = Z1 Z2 */
+          AR::template mul<L, SOLO> (g, Z, Z, t, N, np0); /* D = Z1 Z2 */
         }
       gm_sub<L, SOLO> (g, X, X, Y, N2);        /* P - B */
       if (!neg)
@@ -219,10 +243,10 @@ GM_DEV void edw_add (const G &g, uint32_t (&X)[L], uint32_t (&Y)[L],
         }
       /* X = E, Y = H, t = F, Z = G */
       if (WANTT3)
-        gm_mul<L, SOLO> (g, T, X, Y, N, np0);
-      gm_mul<L, SOLO> (g, X, X, t, N, np0);    /* X3 = E F */
-      gm_mul<L, SOLO> (g, Y, Z, Y, N, np0);    /* Y3 = G H */
-      gm_mul<L, SOLO> (g, Z, t, Z, N, np0);    /* Z3 = F G */
+        AR::template mul<L, SOLO> (g, T, X, Y, N, np0);
+      AR::template mul<L, SOLO> (g, X, X, t, N, np0); /* X3 = E F */
+      AR::template mul<L, SOLO> (g, Y, Z, Y, N, np0); /* Y3 = G H */
+      AR::template mul<L, SOLO> (g, Z, t, Z, N, np0); /* Z3 = F G */
     }
 }
 
@@ -727,6 +751,30 @@ struct gpu_edw_rollsqr {
 #endif
 };
 
+/* Layout and register cap of the special-form kernels (gpu_sp.cuh),
+   measured with gpu_dev/sp_bench.cu (PERF_LOG H): layout 0 (straight
+   line) up to L = 23, layout 2 (rolled) from 24, where the products also
+   switch to Karatsuba (gpu_sp_kara); e.g. L 22 / 23: 1.07 / 1.16 ns per
+   curve-bit straight-line against 1.10 / 1.21 rolled, L 24 / 25: 1.26 /
+   1.38-1.41 rolled against 1.32 / 1.49.  -DGPU_EDW_SP_SPLIT=k /
+   -DGPU_EDW_SP_MINB=k force them (benchmarks). */
+template<int L>
+struct gpu_edw_sp_layout {
+#ifdef GPU_EDW_SP_SPLIT
+  static constexpr int value = GPU_EDW_SP_SPLIT;
+#else
+  static constexpr int value = L >= 24 ? 2 : 0;
+#endif
+};
+template<int L>
+struct gpu_edw_sp_minb {
+#ifdef GPU_EDW_SP_MINB
+  static constexpr int value = GPU_EDW_SP_MINB;
+#else
+  static constexpr int value = 1;
+#endif
+};
+
 /* stores / loads the compiler cannot forward to each other (a forwarded
    value would stay in registers, which is what the store is for) */
 template<int L>
@@ -747,7 +795,7 @@ GM_DEV void edw_ld_cg (uint32_t (&r)[L], const uint32_t *p, uint32_t stride)
 }
 
 /* doubling front: E, F' = -F, G, H' = -H of dbl-2008-hwcd (a = -1) */
-template<int L, bool SOLO, class G>
+template<int L, bool SOLO, class AR = gpu_edw_ar_mont, class G>
 GM_DEV void edw_dbl_front (const G &g, const uint32_t (&X)[L],
                            const uint32_t (&Y)[L], const uint32_t (&Z)[L],
                            uint32_t (&E)[L], uint32_t (&F)[L],
@@ -771,7 +819,7 @@ GM_DEV void edw_dbl_front (const G &g, const uint32_t (&X)[L],
 #pragma unroll 1
       for (int q = 0; q < 4; q++)
         {
-          gm_sqr<L, SOLO> (g, a, H, N, np0);
+          AR::template sqr<L, SOLO> (g, a, H, N, np0);
 #pragma unroll
           for (int k = 0; k < L; k++)
             {
@@ -788,10 +836,10 @@ GM_DEV void edw_dbl_front (const G &g, const uint32_t (&X)[L],
   else
     {
       gm_add<L, SOLO> (g, E, X, Y);
-      gm_sqr<L, SOLO> (g, a, X, N, np0);       /* A = X^2 */
-      gm_sqr<L, SOLO> (g, Gg, Y, N, np0);      /* B = Y^2 */
-      gm_sqr<L, SOLO> (g, E, E, N, np0);       /* (X+Y)^2 */
-      gm_sqr<L, SOLO> (g, F, Z, N, np0);       /* Z^2 */
+      AR::template sqr<L, SOLO> (g, a, X, N, np0); /* A = X^2 */
+      AR::template sqr<L, SOLO> (g, Gg, Y, N, np0); /* B = Y^2 */
+      AR::template sqr<L, SOLO> (g, E, E, N, np0); /* (X+Y)^2 */
+      AR::template sqr<L, SOLO> (g, F, Z, N, np0); /* Z^2 */
     }
   gm_sub<L, SOLO> (g, E, E, a, N2);
   gm_sub<L, SOLO> (g, E, E, Gg, N2);           /* E = 2XY */
@@ -807,7 +855,7 @@ GM_DEV void edw_dbl_front (const G &g, const uint32_t (&X)[L],
    in a 4-pass loop, the operands rotating through three slots; SPLIT 1:
    T given, 3 passes.  D = 2Z; then E = B - A, H = B + A, F = D - C,
    G = D + C. */
-template<int L, bool SOLO, int S, class G>
+template<int L, bool SOLO, int S, class AR = gpu_edw_ar_mont, class G>
 GM_DEV void edw_add_front (const G &g, const uint32_t (&X)[L],
                            const uint32_t (&Y)[L], const uint32_t (&Z)[L],
                            const uint32_t (&T)[L], const uint32_t *e,
@@ -845,7 +893,7 @@ GM_DEV void edw_add_front (const G &g, const uint32_t (&X)[L],
           const uint32_t c = q == 3 ? 2 : ((q - 1) ^ (neg ? 1 : 0));
           edw_ld<L, true> (t, e + c * cs, stride);
         }
-      gm_mul<L, SOLO> (g, t, E, t, N, np0);
+      AR::template mul<L, SOLO> (g, t, E, t, N, np0);
 #pragma unroll
       for (int k = 0; k < L; k++)
         {
@@ -885,7 +933,7 @@ GM_DEV void edw_add_front (const G &g, const uint32_t (&X)[L],
 #ifndef GPU_EDW_ROLLOUT
 #define GPU_EDW_ROLLOUT 1
 #endif
-template<int L, bool SOLO, int S, class G>
+template<int L, bool SOLO, int S, class AR = gpu_edw_ar_mont, class G>
 GM_DEV void edw_out (const G &g, uint32_t (&E)[L], uint32_t (&F)[L],
                      uint32_t (&Gg)[L], uint32_t (&H)[L], uint32_t (&X)[L],
                      uint32_t (&Y)[L], uint32_t (&Z)[L], uint32_t (&T)[L],
@@ -896,7 +944,7 @@ GM_DEV void edw_out (const G &g, uint32_t (&E)[L], uint32_t (&F)[L],
 #pragma unroll 1
       for (int q = 0; q < 3; q++)
         {
-          gm_mul<L, SOLO> (g, H, H, Gg, N, np0);
+          AR::template mul<L, SOLO> (g, H, H, Gg, N, np0);
 #pragma unroll
           for (int k = 0; k < L; k++)
             {
@@ -918,17 +966,20 @@ GM_DEV void edw_out (const G &g, uint32_t (&E)[L], uint32_t (&F)[L],
       return;
     }
   if (S == 1 && wantT)
-    gm_mul<L, SOLO> (g, T, E, H, N, np0);
-  gm_mul<L, SOLO> (g, Y, Gg, H, N, np0);
-  gm_mul<L, SOLO> (g, X, E, F, N, np0);
-  gm_mul<L, SOLO> (g, Z, F, Gg, N, np0);
+    AR::template mul<L, SOLO> (g, T, E, H, N, np0);
+  AR::template mul<L, SOLO> (g, Y, Gg, H, N, np0);
+  AR::template mul<L, SOLO> (g, X, E, F, N, np0);
+  AR::template mul<L, SOLO> (g, Z, F, Gg, N, np0);
 }
 
 /* Stage 1: ops [0, nops) of the shared op stream (gpu_edw.h); state X, Y,
    Z per thread, tab as made by edw_build_kernel + edw_norm_kernel (AFF,
    3 numbers per entry) or the extended entries (4 numbers). */
-template<int L, bool SOLO, int A = -1, bool AFF = true>
-__global__ void __launch_bounds__ (GPU_TPB, (gpu_edw_minb<L, SOLO>::value))
+template<int L, bool SOLO, int A = -1, bool AFF = true,
+         class AR = gpu_edw_ar_mont>
+__global__ void __launch_bounds__ (GPU_TPB,
+                                   (AR::special ? gpu_edw_sp_minb<L>::value
+                                    : gpu_edw_minb<L, SOLO>::value))
 edw_stage1_kernel (const uint32_t * __restrict__ ops, uint32_t nops,
                    uint32_t * __restrict__ state,
                    const uint32_t * __restrict__ tab, uint32_t nthr,
@@ -958,7 +1009,8 @@ edw_stage1_kernel (const uint32_t * __restrict__ ops, uint32_t nops,
       const bool add = !(c & GPU_EDW_OP_NOADD);
       const bool neg = (c & GPU_EDW_OP_NEG) != 0;
       const uint32_t *e = tab + (size_t) (c & GPU_EDW_OP_IDX) * ne * cs + i;
-      constexpr int S = gpu_edw_layout<L>::value;
+      constexpr int S = AR::special ? gpu_edw_sp_layout<L>::value
+                                    : gpu_edw_layout<L>::value;
       if constexpr (S != 0 && A == -1 && AFF)
         {
           const uint32_t nst = nd + (add ? 1 : 0);
@@ -968,8 +1020,8 @@ edw_stage1_kernel (const uint32_t * __restrict__ ops, uint32_t nops,
               uint32_t E[L], F[L], Gg[L], H[L];
               if (j < nd)
                 {
-                  edw_dbl_front<L, SOLO> (g, X, Y, Z, E, F, Gg, H, N, N2,
-                                          np0);
+                  edw_dbl_front<L, SOLO, AR> (g, X, Y, Z, E, F, Gg, H, N,
+                                              N2, np0);
                   /* the addition next takes T = E H from here */
                   if (S >= 2 && add && j + 1 == nd)
                     {
@@ -978,21 +1030,22 @@ edw_stage1_kernel (const uint32_t * __restrict__ ops, uint32_t nops,
                     }
                 }
               else
-                edw_add_front<L, SOLO, S> (g, X, Y, Z, T, e, state + i, nthr,
-                                        neg, E, F, Gg, H, N, N2, np0);
-              edw_out<L, SOLO, S> (g, E, F, Gg, H, X, Y, Z, T,
-                                add && j + 1 == nd, N, np0);
+                edw_add_front<L, SOLO, S, AR> (g, X, Y, Z, T, e, state + i,
+                                               nthr, neg, E, F, Gg, H, N, N2,
+                                               np0);
+              edw_out<L, SOLO, S, AR> (g, E, F, Gg, H, X, Y, Z, T,
+                                       add && j + 1 == nd, N, np0);
             }
         }
       else
         {
 #pragma unroll 1
           for (uint32_t j = 0; j < nd; j++)
-            edw_dbl<L, SOLO, A> (g, X, Y, Z, T, add && j + 1 == nd, N, N2, N4,
-                                 np0);
+            edw_dbl<L, SOLO, A, AR> (g, X, Y, Z, T, add && j + 1 == nd, N, N2,
+                                     N4, np0);
           if (add)
-            edw_add<L, SOLO, A, AFF, false> (g, X, Y, Z, T, e, nthr, neg, N,
-                                             N2, np0);
+            edw_add<L, SOLO, A, AFF, false, false, AR> (g, X, Y, Z, T, e, nthr,
+                                                        neg, N, N2, np0);
         }
     }
 #pragma unroll
@@ -1010,6 +1063,15 @@ inline void
 gpu_edw_fill (gpu_edw_fns *f)
 {
   f->s1 = edw_stage1_kernel<L, SOLO, -1, true>;
+#ifndef GPU_NO_EDW_SP
+  if constexpr (SOLO && L >= 2)
+    {
+      f->sp[0][0] = edw_stage1_kernel<L, true, -1, true, gpu_sp_ar<-1, 0> >;
+      f->sp[0][1] = edw_stage1_kernel<L, true, -1, true, gpu_sp_ar<-1, 1> >;
+      f->sp[1][0] = edw_stage1_kernel<L, true, -1, true, gpu_sp_ar<1, 0> >;
+      f->sp[1][1] = edw_stage1_kernel<L, true, -1, true, gpu_sp_ar<1, 1> >;
+    }
+#endif
   f->build = edw_build_kernel<L, SOLO, -1, false, false>;
   f->tree = edw_tree_kernel<L, SOLO>;
   f->norm = edw_norm_kernel<L, SOLO, -1>;

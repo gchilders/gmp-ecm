@@ -31,6 +31,15 @@
      by the given sigma; "bsgs" rows run with -gpubsgs.  planted_p2.tsv /
      planted_p1.tsv / planted_p4.tsv: the same with -param 2 / 1 / 4
      (PARAM=2 find_planted.py; PARAM=4 finds them with the CPU reference).
+ (s) special-form inputs (N | 2^n -/+ 1, special.tsv from make_special.py;
+     PERF_LOG.md entry H): the -param 4 stage 1 modulo 2^n -/+ 1 (forced
+     with -base2, so that it runs whatever the timing says) against the
+     generic one (-nobase2) and the CPU: every saved residue equal, at
+     L_F 4..32, odd and even, both signs, fold limb L-1 and L-2; the
+     default path's detection and decision message; an input above the
+     solo kernels (generic, no message); a batch resumed from B1/2; and
+     planted factors (planted_sp.tsv) through stage 1, the polynomial and
+     the BSGS stage 2 with the special arithmetic.
 Exit status 1 on any failure.  Environment: ECM (default ./ecm), GPU_LOCK
 (a lock file: every GPU run holds flock on it).
 """
@@ -288,7 +297,7 @@ def saved_param(path):
 
 
 def cpu_x(tmp, d, s, param, b1, n_txt):
-    c = os.path.join(tmp, "c%d_%d_p%d.save" % (d, s, param))
+    c = os.path.join(tmp, "c%s_%d_p%d.save" % (d, s, param))
     if os.path.exists(c):
         os.unlink(c)
     ecm(["-param", str(param), "-sigma", "%d:%d" % (param, s), "-save", c,
@@ -328,10 +337,160 @@ def check_planted_file(name, param):
                              % (d, step, path, sigma, out[-1500:]))
 
 
+SP_RE = r"GPU: Edwards stage 1, \d+-bit arithmetic modulo 2\^(\d+)([-+])1"
+
+
+def special_rows():
+    rows = []
+    with open(os.path.join(HERE, "special.tsv")) as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            n, sg, L, sp, bits, note, N = line.split()
+            rows.append((int(n), int(sg), int(L), int(sp), note, N))
+    return rows
+
+
+def sp_run(tmp, tag, N, args, b1=B1, curves=32, sigma=1000):
+    g = os.path.join(tmp, "sp_%s.save" % tag)
+    if os.path.exists(g):
+        os.unlink(g)
+    out = ecm(["-gpu", "-v", "-gpucurves", str(curves), "-sigma",
+               "4:%d" % sigma, "-save", g] + args + [str(b1), "0"], N + "\n")
+    gx = saved_x(g) if os.path.exists(g) else {}
+    return out, gx
+
+
+def check_special(tmp):
+    """special-form inputs: special vs generic vs CPU residues"""
+    for n, sg, L, sp, note, N in special_rows():
+        nn = int(N)
+        b2 = n if sg > 0 else -n
+        tag = "%d%s" % (n, "m" if sg < 0 else "p")
+        what = "2^%d%s1 (%d bits, L_F %s, s %d, %s)" % (
+            n, "-" if sg < 0 else "+", nn.bit_length(), L or "-", sp, note)
+        # generic reference
+        og, gg = sp_run(tmp, tag + "_gen", N, ["-nobase2"])
+        ok = len(gg) == 32 and re.search(SP_RE, og) is None
+        if L == 0:
+            # no solo kernel for F: the default is the generic path, silently
+            od, gd = sp_run(tmp, tag + "_def", N, [])
+            ok = ok and re.search(SP_RE, od) is None and gd == gg
+            print("%s special %s: no kernel, generic path" % (
+                "ok  " if ok else "FAIL", what))
+            if not ok:
+                fails.append("special %s\n%s" % (what, od[-1500:]))
+            continue
+        if note == "full":
+            of, gf = sp_run(tmp, tag + "_sp", N, ["-base2", str(b2)])
+            m = re.search(SP_RE, of)
+            ok = ok and m is not None and int(m.group(1)) == n and gf == gg
+        else:
+            # default path: the timing decides; either way the same results
+            of, gf = sp_run(tmp, tag + "_def", N, [])
+            ok = ok and gf == gg and re.search(
+                r"GPU: stage 1 (modulo 2\^%d|with generic arithmetic)" % n,
+                of) is not None
+            m = re.search(SP_RE, of)
+            what += " default: %s" % ("special" if m else "generic")
+        # the CPU at the first and last sigma whose curve found no factor
+        # (small inputs have small factors; those curves' GPU and CPU
+        # results are other numbers' residues)
+        quiet = [sg_ for sg_ in sorted(gf) if not re.search(
+            r"GPU: factor \d+ found in Step 1 with curve \d+ \(-sigma "
+            r"4:%d\)" % sg_, of)]
+        if len(quiet) < 2:
+            ok = False
+        for sig in quiet[:1] + quiet[-1:]:
+            cx = cpu_x(tmp, "sp%s" % tag, sig, 4, B1, N + "\n")
+            if cx is None or sig not in gf or (gf[sig] - cx) % nn != 0:
+                ok = False
+        print("%s special %s: special = generic = CPU (sigmas %s)" % (
+            "ok  " if ok else "FAIL", what,
+            ",".join(str(x) for x in quiet[:1] + quiet[-1:])))
+        if not ok:
+            fails.append("special %s\n%s" % (what, of[-1500:]))
+    # the default path (isbase2) on two full inputs: special arithmetic
+    for n, sg, L, sp, note, N in special_rows():
+        if (n, sg) not in ((499, -1), (1019, 1)):
+            continue
+        od, gd = sp_run(tmp, "def%d" % n, N, [])
+        m = re.search(SP_RE, od)
+        ok = m is not None and re.search(
+            r"GPU: stage 1 modulo 2\^%d%s1 \(special-form arithmetic, "
+            r"[\d.]+x the generic" % (n, "-" if sg < 0 else "\\+"),
+            od) is not None
+        og, gg = sp_run(tmp, "def%d_gen" % n, N, ["-nobase2"])
+        ok = ok and gd == gg and len(gd) == 32
+        print("%s special 2^%d%s1 default: detected, special arithmetic, "
+              "= -nobase2" % ("ok  " if ok else "FAIL", n,
+                              "-" if sg < 0 else "+"))
+        if not ok:
+            fails.append("special default 2^%d\n%s" % (n, od[-1500:]))
+    # resumed: a special-path save at B1/2 continued to B1 = the CPU
+    for n, sg, L, sp, note, N in special_rows():
+        if (n, sg) != (703, 1):
+            continue
+        nn = int(N)
+        g0 = os.path.join(tmp, "spr0.save")
+        g1 = os.path.join(tmp, "spr1.save")
+        for x in (g0, g1):
+            if os.path.exists(x):
+                os.unlink(x)
+        o0 = ecm(["-gpu", "-v", "-gpucurves", "32", "-sigma", "4:2000",
+                  "-save", g0, str(B1 // 2), "0"], N + "\n")
+        o1 = ecm(["-gpu", "-resume", g0, "-save", g1, str(B1), "0"], "")
+        gx = saved_x(g1) if os.path.exists(g1) else {}
+        ok = len(gx) == 32 and re.search(SP_RE, o0) is not None
+        quiet = [sg_ for sg_ in sorted(gx) if not re.search(
+            r"\(-sigma 4:%d\)" % sg_, o0 + o1)]
+        if len(quiet) < 2:
+            ok = False
+        for sig in quiet[:1] + quiet[-1:]:
+            cx = cpu_x(tmp, "spr", sig, 4, B1, N + "\n")
+            if cx is None or sig not in gx or (gx[sig] - cx) % nn != 0:
+                ok = False
+        print("%s special 2^%d+1 resumed from B1=%d to %d" % (
+            "ok  " if ok else "FAIL", n, B1 // 2, B1))
+        if not ok:
+            fails.append("special resumed 2^%d+1\n%s" % (n, o0[-1500:]))
+
+
+def check_special_planted():
+    """planted_sp.tsv: the finders of planted_p4-style rows, with the
+    special arithmetic in stage 1 (its message checked)"""
+    name = os.path.join(HERE, "planted_sp.tsv")
+    if not os.path.exists(name):
+        return
+    with open(name) as f:
+        for line in f:
+            if line.startswith("#") or not line.strip():
+                continue
+            d, n, p, b1, w0, sigma, step, path = line.split()
+            args = ["-gpu", "-v", "-gpucurves", "32", "-sigma", "4:%s" % w0]
+            if path == "bsgs":
+                args.append("-gpubsgs")
+            args.append(b1)
+            if step == "1":
+                args.append("0")
+            out = ecm(args, n + "\n")
+            pat = (r"GPU: factor %s found in Step %s with curve \d+ "
+                   r"\(-sigma 4:%s\)" % (p, step, sigma))
+            ok = (re.search(pat, out) is not None
+                  and re.search(SP_RE, out) is not None)
+            print("%s planted special 2^%s1 p=%s.. step %s %s sigma 4:%s" % (
+                "ok  " if ok else "FAIL", d.lstrip("-") + (
+                    "-" if d.startswith("-") else "+"), p[:6], step, path,
+                sigma))
+            if not ok:
+                fails.append("planted special %s step %s %s\n%s"
+                             % (d, step, path, out[-1500:]))
+
+
 def main():
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(dir=os.path.join(BENCH, "work")) as tmp:
-        what = sys.argv[1:] or ["residues", "planted"]
+        what = sys.argv[1:] or ["residues", "planted", "special"]
         if "residues" in what:
             check_residues(tmp)
             check_residues_param(tmp, 2)
@@ -341,6 +500,9 @@ def main():
             check_setup_p4(tmp)
         if "planted" in what:
             check_planted()
+        if "special" in what:
+            check_special(tmp)
+            check_special_planted()
     print("check: %d failure(s), %.0f s" % (len(fails), time.monotonic() - t0))
     for f in fails:
         print("----\n" + f)

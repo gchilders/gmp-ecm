@@ -72,6 +72,10 @@ typedef void (*gpu_edw_norm_fn) (uint32_t *, uint32_t *, const uint32_t *,
                                  gpu_edw_const);
 struct gpu_edw_fns {
   gpu_edw_s1_fn s1;          /* the op stream */
+  gpu_edw_s1_fn sp[2][2];    /* the op stream modulo F = 2^nb - 1 ([0][ws])
+                                or 2^nb + 1 ([1][ws]), inputs N | F
+                                (gpu_sp.cuh; solo L >= 2 only, NULL with
+                                GPU_NO_EDW_SP); ws = (32 L - nb) / 32 */
   gpu_edw_build_fn build;    /* table of odd multiples */
   gpu_edw_tree_fn tree;      /* product tree for the batched inversion */
   gpu_edw_norm_fn norm;      /* affine entries */

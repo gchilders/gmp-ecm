@@ -1,5 +1,5 @@
 #!/bin/bash
-# gpu_dev/check_suite.sh [residues] [planted] [products] [gpuecm]
+# gpu_dev/check_suite.sh [residues] [planted] [special] [products] [gpuecm]
 #   -- correctness gate for GPU-ECM work; exits non-zero on any failure.
 #
 #  residues  stage-1 residues of -gpu (fixed sigma, B1 = 2e4, several sizes
@@ -14,6 +14,12 @@
 #            in stage 2 (polynomial) and in stage 2 (-gpubsgs), as
 #            recorded in gpu_dev/check/planted.tsv, and for -param 2 / 1
 #            in planted_p2.tsv / planted_p1.tsv / planted_p4.tsv  (~2 min)
+#  special   special-form inputs (N | 2^n -/+ 1, check/special.tsv): the
+#            -param 4 stage 1 modulo 2^n -/+ 1 against the generic one
+#            (-nobase2) and the CPU, at L_F 4..32, both signs, both fold
+#            limbs; the default path's detection and message; a resumed
+#            batch; planted factors (check/planted_sp.tsv) in stage 1 and
+#            both stage 2s                                     (~3 min)
 #  products  check_products.sh on a few cells, in its three modes: the
 #            -gpu defaults (-param 4, Edwards stage 1, the GPU's own
 #            Brent-Suyama degree), -param 2 with the GPU's S (the defaults
@@ -22,7 +28,7 @@
 #                                                               (~70 s)
 #  gpuecm    the repository's test.gpuecm                   (~3 min)
 #
-# Default: all four (~5 min).  ECM=path overrides the binary (./ecm).
+# Default: all five (~8 min).  ECM=path overrides the binary (./ecm).
 # GPU_LOCK=FILE: every GPU run holds flock FILE (a GPU shared with other
 # jobs), test.gpuecm as a whole.
 set -e
@@ -30,12 +36,12 @@ cd "$(dirname "$0")/.."
 ECM=${ECM:-./ecm}
 export ECM
 what="$*"
-[ -z "$what" ] && what="residues planted products gpuecm"
+[ -z "$what" ] && what="residues planted special products gpuecm"
 rc=0
 py=""
 for w in $what; do
   case $w in
-    residues|planted) py="$py $w" ;;
+    residues|planted|special) py="$py $w" ;;
     gpuecm|products) ;;
     *) echo "unknown part $w" >&2; exit 2 ;;
   esac

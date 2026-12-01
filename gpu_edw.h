@@ -122,6 +122,27 @@ int gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
                     const uint32_t *ops, size_t nops, int w, int verbose,
                     float *gputime, float *buildtime);
 
+/* SPECIAL-FORM INPUTS.  For N dividing F = 2^nb - 1 (BASE2 = -nb) or
+   2^nb + 1 (BASE2 = +nb), nb >= 32, the op stream can run modulo F with
+   the kernels of gpu_sp.cuh (Montgomery reduction without multiplies),
+   solo, L_F = ceil ((nb + 4 or 5) / 32) <= 32 limbs; the results are the
+   same residues mod N as the generic path's.  gpu_edw_sp_choose times
+   that kernel against the generic plan for N (FORCE: no timing, -base2)
+   and returns 1 if stage 1 should use it (one OUTPUT_VERBOSE line says
+   which arithmetic is used), 0 otherwise (also when N does not divide F,
+   F has no kernel, GMPECM_EDW_KERNEL forces a shape or the build has
+   GPU_NO_EDW / GPU_NO_EDW_SP).  After a 1, the _sp functions below take
+   BASE2 (0: the generic path, as the functions above). */
+int gpu_edw_sp_choose (const mpz_t N, int base2, int force, int verbose);
+unsigned gpu_edw_default_curves_sp (size_t bits, int base2);
+int gpu_edw_choose_w_sp (size_t bits, int base2, unsigned ncurves,
+                         size_t free_mem);
+int gpu_edw_stage1_sp (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
+                       const mpz_t N, const mpz_t *x0, const mpz_t *y0,
+                       const mpz_t *d, unsigned ncurves,
+                       const uint32_t *ops, size_t nops, int w, int verbose,
+                       float *gputime, float *buildtime, int base2);
+
 #ifdef __cplusplus
 }
 #endif

@@ -55,6 +55,7 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #include "cudacommon.h"
 #include "gpu_common.cuh"
 #include "gpu_kernels.h"
+#include "gpu_sp.cuh"   /* gpu_sp_ok, gpu_sp_word */
 
 #include "ecm.h"
 #include "ecm-gpu.h"
@@ -149,6 +150,7 @@ struct edw_plan_t {
   uint32_t tpi, L;
   uint32_t curves;       /* fill count of the shape (or req_curves) */
   const gpu_edw_fns *k;
+  double t;              /* seconds per curve-bit, 0 if not timed */
 };
 
 static std::vector<edw_plan_t> edw_plans;
@@ -190,14 +192,14 @@ gpu_edw_max_bits (void)
 }
 
 static uint32_t
-edw_fill (const gpu_edw_fns *k, uint32_t tpi)
+edw_fill (gpu_edw_s1_fn s1, uint32_t tpi)
 {
   int device, sms, blocks = 0;
   CUDA_CHECK (cudaGetDevice (&device));
   CUDA_CHECK (cudaDeviceGetAttribute (&sms, cudaDevAttrMultiProcessorCount,
                                       device));
   CUDA_CHECK (cudaOccupancyMaxActiveBlocksPerMultiprocessor (
-                  &blocks, (const void *) k->s1, GPU_TPB, 0));
+                  &blocks, (const void *) s1, GPU_TPB, 0));
   if (blocks < 1)
     blocks = 1;
   return (uint32_t) blocks * sms * (GPU_TPB / tpi);
@@ -207,8 +209,10 @@ edw_fill (const gpu_edw_fns *k, uint32_t tpi)
    on zeroed data and a 16-entry table (the kernels have no data-dependent
    branches) */
 static double
-edw_time_plan (const edw_plan_t &p)
+edw_time_plan (const edw_plan_t &p, gpu_edw_s1_fn s1 = NULL, uint32_t np0 = 1)
 {
+  if (s1 == NULL)
+    s1 = p.k->s1;
   const uint32_t padded = round_up (p.curves, GPU_TPB / p.tpi);
   const uint32_t nthr = padded * p.tpi;
   const uint32_t nent = 16;
@@ -237,7 +241,7 @@ edw_time_plan (const edw_plan_t &p)
   CUDA_CHECK (cudaEventCreate (&e0));
   CUDA_CHECK (cudaEventCreate (&e1));
   const uint32_t blocks = nthr / GPU_TPB;
-  p.k->s1<<<blocks, GPU_TPB>>> (gops, 1, gstate, gtab, nthr, gN, 1, p.tpi, kc);
+  s1<<<blocks, GPU_TPB>>> (gops, 1, gstate, gtab, nthr, gN, np0, p.tpi, kc);
   CUDA_CHECK (cudaGetLastError ());
   CUDA_CHECK (cudaDeviceSynchronize ());
   uint32_t n = 1;
@@ -245,8 +249,8 @@ edw_time_plan (const edw_plan_t &p)
   for (;;)
     {
       CUDA_CHECK (cudaEventRecord (e0));
-      p.k->s1<<<blocks, GPU_TPB>>> (gops, n, gstate, gtab, nthr, gN, 1, p.tpi,
-                                    kc);
+      s1<<<blocks, GPU_TPB>>> (gops, n, gstate, gtab, nthr, gN, np0, p.tpi,
+                               kc);
       CUDA_CHECK (cudaEventRecord (e1));
       CUDA_CHECK (cudaEventSynchronize (e1));
       CUDA_CHECK (cudaEventElapsedTime (&ms, e0, e1));
@@ -311,7 +315,8 @@ edw_plan (size_t bits, uint32_t req, int verbose)
           p.tpi = tpi;
           p.L = L;
           p.k = k;
-          p.curves = req ? req : edw_fill (k, tpi);
+          p.curves = req ? req : edw_fill (k->s1, tpi);
+          p.t = 0;
           cand.push_back (p);
         }
       /* a distributed shape is never better than solo when solo fits in
@@ -325,7 +330,7 @@ edw_plan (size_t bits, uint32_t req, int verbose)
       double bt = 0;
       for (size_t i = 0; i < cand.size (); i++)
         {
-          double t = edw_time_plan (cand[i]);
+          double t = cand[i].t = edw_time_plan (cand[i]);
           if (verbose >= OUTPUT_VERBOSE)
             outputf (OUTPUT_VERBOSE, "GPU: Edwards kernel TPI=%u L=%u (%u bits):"
                      " %u curves, %.3g us per curve-bit\n", cand[i].tpi,
@@ -342,12 +347,168 @@ edw_plan (size_t bits, uint32_t req, int verbose)
   return &edw_plans.back ();
 }
 
+/* ------------------------------------------------- special-form inputs */
+
+/* N dividing F = 2^nb - 1 or 2^nb + 1 (base2 = -nb or +nb, the convention
+   of isbase2 and -base2): stage 1 may run modulo F with the kernels of
+   gpu_sp.cuh (no multiplies in the reduction), solo, L_F = the smallest L
+   that leaves the spare bits the lazy bounds need (gpu_sp_ok).  Only the
+   op-stream kernel changes: the table build, the batched inversion and the
+   normalisation run modulo N with the generic solo kernels of the same L_F,
+   whose Montgomery constant R = 2^(32 L_F) is the special kernel's, so a
+   residue x R mod N is also a valid (lazy) representative of x R modulo F
+   as far as anything modulo N is concerned (N | F): no conversion is
+   needed, and the results (< 2F) are reduced mod N on the host. */
+
+struct edw_sp_plan_t {
+  int base2;
+  uint32_t n_min;        /* of N: the generic plan's key */
+  uint32_t L, sw, curves;
+  gpu_edw_s1_fn s1;
+  const gpu_edw_fns *k;  /* the generic kernels of L (build, tree, norm) */
+  double t, tgen;        /* seconds per curve-bit: special, generic plan */
+  int forced;
+};
+static std::vector<edw_sp_plan_t> edw_sp_plans;
+
+static uint32_t
+sp_L (uint32_t nb, int sgn)
+{
+  for (uint32_t L = 2; L <= GPU_SOLO_MAX_L; L++)
+    if (gpu_sp_ok (nb, sgn, L))
+      return L;
+  return 0;
+}
+
+/* the special plan of N (bits, base2), NULL if F has no kernel */
+static const edw_sp_plan_t *
+edw_sp_plan (size_t bits, int base2, int force, int verbose)
+{
+  const uint32_t n_min = n_min_of (bits);
+  for (size_t i = 0; i < edw_sp_plans.size (); i++)
+    if (edw_sp_plans[i].base2 == base2 && edw_sp_plans[i].n_min == n_min
+        && edw_sp_plans[i].forced == force)
+      return &edw_sp_plans[i];
+  const uint32_t nb = (uint32_t) abs (base2);
+  const int sgn = base2 < 0 ? -1 : 1;
+  const uint32_t L = sp_L (nb, sgn);
+  if (L == 0)
+    return NULL;
+  const gpu_edw_fns *k = edw_kernels (1, L);
+  if (k == NULL)
+    return NULL;
+  edw_sp_plan_t q;
+  q.base2 = base2;
+  q.n_min = n_min;
+  q.L = L;
+  q.sw = gpu_sp_word (nb, sgn, L);
+  q.s1 = k->sp[sgn > 0][q.sw >> 5];
+  if (q.s1 == NULL)
+    return NULL;
+  q.k = k;
+  q.forced = force;
+  q.curves = edw_fill (q.s1, 1);
+  q.t = q.tgen = 0;
+  if (!force)
+    {
+      edw_plan_t p;
+      p.tpi = 1;
+      p.L = L;
+      p.k = k;
+      p.curves = q.curves;
+      q.t = edw_time_plan (p, q.s1, q.sw);
+      const edw_plan_t *g = edw_plan (bits, 0, 0);
+      if (g != NULL)
+        {
+          q.tgen = g->t;
+          if (q.tgen == 0)
+            q.tgen = edw_time_plan (*g);
+          if (verbose >= OUTPUT_VERBOSE)
+            outputf (OUTPUT_VERBOSE, "GPU: Edwards kernel modulo 2^%u%c1 L=%u:"
+                     " %u curves, %.3g us per curve-bit (generic TPI=%u L=%u:"
+                     " %.3g)\n", nb, sgn < 0 ? '-' : '+', L, q.curves,
+                     q.t * 1e6, g->tpi, g->L, q.tgen * 1e6);
+        }
+    }
+  edw_sp_plans.push_back (q);
+  return &edw_sp_plans.back ();
+}
+
+/* N | 2^nb -/+ 1 */
+static int
+sp_divides (const mpz_t N, int base2)
+{
+  mpz_t F;
+  mpz_init (F);
+  mpz_setbit (F, (mp_bitcnt_t) abs (base2));
+  if (base2 < 0)
+    mpz_sub_ui (F, F, 1);
+  else
+    mpz_add_ui (F, F, 1);
+  int r = mpz_divisible_p (F, N);
+  mpz_clear (F);
+  return r;
+}
+
+extern "C"
+int
+gpu_edw_sp_choose (const mpz_t N, int base2, int force, int verbose)
+{
+  if (base2 == 0 || abs (base2) < 32 || gpu_edw_max_bits () == 0
+      || getenv ("GMPECM_EDW_KERNEL") != NULL || !sp_divides (N, base2))
+    return 0;
+  const size_t bits = mpz_sizeinbase (N, 2);
+  const edw_sp_plan_t *q = edw_sp_plan (bits, base2, force, verbose);
+  if (q == NULL)
+    return 0;    /* F above the solo kernels: the generic path, silently */
+  const char pm = base2 < 0 ? '-' : '+';
+  const int nb = abs (base2);
+  if (force)
+    {
+      outputf (OUTPUT_VERBOSE, "GPU: stage 1 modulo 2^%d%c1 (special-form "
+               "arithmetic, forced by -base2), L=%u\n", nb, pm, q->L);
+      return 1;
+    }
+  if (q->tgen > 0 && q->t < q->tgen)
+    {
+      outputf (OUTPUT_VERBOSE, "GPU: stage 1 modulo 2^%d%c1 (special-form "
+               "arithmetic, %.2fx the generic kernel's speed)\n", nb, pm,
+               q->tgen / q->t);
+      return 1;
+    }
+  outputf (OUTPUT_VERBOSE, "GPU: stage 1 with generic arithmetic (N divides "
+           "2^%d%c1, but its special-form kernel is %.2fx slower)\n", nb, pm,
+           q->tgen > 0 ? q->t / q->tgen : 0.0);
+  return 0;
+}
+
+/* the special plan gpu_edw_sp_choose made for N (NULL: none) */
+static const edw_sp_plan_t *
+edw_sp_find (size_t bits, int base2)
+{
+  if (base2 == 0)
+    return NULL;
+  const uint32_t n_min = n_min_of (bits);
+  for (size_t i = 0; i < edw_sp_plans.size (); i++)
+    if (edw_sp_plans[i].base2 == base2 && edw_sp_plans[i].n_min == n_min)
+      return &edw_sp_plans[i];
+  return NULL;
+}
+
 extern "C"
 unsigned
 gpu_edw_default_curves (size_t bits)
 {
   const edw_plan_t *p = edw_plan (bits, 0, 0);
   return p == NULL ? 0 : p->curves;
+}
+
+extern "C"
+unsigned
+gpu_edw_default_curves_sp (size_t bits, int base2)
+{
+  const edw_sp_plan_t *q = edw_sp_find (bits, base2);
+  return q != NULL ? q->curves : gpu_edw_default_curves (bits);
 }
 
 /* device words per curve, besides the table: pts 3, state 3, scr 9, tree
@@ -400,6 +561,14 @@ gpu_edw_bytes_per_curve (size_t bits, int w)
 }
 
 static size_t
+edw_bytes_per_curve_sp (size_t bits, int base2, int w)
+{
+  const edw_sp_plan_t *q = edw_sp_find (bits, base2);
+  return q != NULL ? 4 * edw_words_per_curve (q->L, w)
+                   : gpu_edw_bytes_per_curve (bits, w);
+}
+
+static size_t
 edw_free_mem (void)
 {
   size_t fr = 0, tot = 0;
@@ -417,14 +586,23 @@ edw_free_mem (void)
 
 extern "C"
 int
-gpu_edw_choose_w (size_t bits, unsigned ncurves, size_t free_mem)
+gpu_edw_choose_w_sp (size_t bits, int base2, unsigned ncurves,
+                     size_t free_mem)
 {
   if (free_mem == 0)
     free_mem = edw_free_mem ();
   for (int w = 12; w > GPU_EDW_MIN_W; w--)
-    if ((size_t) ncurves * gpu_edw_bytes_per_curve (bits, w) <= free_mem)
+    if ((size_t) ncurves * edw_bytes_per_curve_sp (bits, base2, w)
+        <= free_mem)
       return w;
   return GPU_EDW_MIN_W;
+}
+
+extern "C"
+int
+gpu_edw_choose_w (size_t bits, unsigned ncurves, size_t free_mem)
+{
+  return gpu_edw_choose_w_sp (bits, 0, ncurves, free_mem);
 }
 
 /* ----------------------------------------------------------- stage 1 */
@@ -473,6 +651,18 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
                 const uint32_t *ops, size_t nops, int w, int verbose,
                 float *gputime, float *buildtime)
 {
+  return gpu_edw_stage1_sp (X, Y, Z, factors, N, x0, y0, d, ncurves, ops,
+                            nops, w, verbose, gputime, buildtime, 0);
+}
+
+extern "C"
+int
+gpu_edw_stage1_sp (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
+                   const mpz_t N, const mpz_t *x0, const mpz_t *y0,
+                   const mpz_t *d, unsigned ncurves,
+                   const uint32_t *ops, size_t nops, int w, int verbose,
+                   float *gputime, float *buildtime, int base2)
+{
   if (gputime != NULL)
     *gputime = 0;
   if (buildtime != NULL)
@@ -485,10 +675,31 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
     return GPU_EDW_ERR_NOKERNEL;
   if (bits > gpu_edw_max_bits ())
     return GPU_EDW_ERR_TOOBIG;
-  const edw_plan_t *pp = edw_plan (bits, 0, verbose);
-  if (pp == NULL)
-    return GPU_EDW_ERR_NOKERNEL;
-  const edw_plan_t p = *pp;
+  /* special form (gpu_edw_sp_choose made its plan): the generic solo
+     kernels of L_F for the table, the special one for the op stream */
+  const edw_sp_plan_t *sq = NULL;
+  if (base2 != 0)
+    {
+      sq = edw_sp_find (bits, base2);
+      if (sq == NULL || !sp_divides (N, base2))
+        return GPU_EDW_ERR_ARG;
+    }
+  edw_plan_t p;
+  if (sq != NULL)
+    {
+      p.tpi = 1;
+      p.L = sq->L;
+      p.k = sq->k;
+      p.curves = sq->curves;
+    }
+  else
+    {
+      const edw_plan_t *pp = edw_plan (bits, 0, verbose);
+      if (pp == NULL)
+        return GPU_EDW_ERR_NOKERNEL;
+      p = *pp;
+    }
+  const gpu_edw_s1_fn s1 = sq != NULL ? sq->s1 : p.k->s1;
   const uint32_t tpi = p.tpi, L = p.L, n = tpi * L;
   const uint32_t per_block = GPU_TPB / tpi;
   const uint32_t nent = 1u << (w - 2);
@@ -533,6 +744,25 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
       mpz_mul_2exp (t, N, 2);
       gpu_to_limbs (kc.N4, n, t);
     }
+  /* the op-stream kernel's modulus: F (and its word) or N */
+  gpu_edw_const kcs = kc;
+  uint32_t np0s = np0;
+  if (sq != NULL)
+    {
+      mpz_set_ui (u, 0);
+      mpz_setbit (u, (mp_bitcnt_t) abs (base2));
+      if (base2 < 0)
+        mpz_sub_ui (u, u, 1);
+      else
+        mpz_add_ui (u, u, 1);
+      memset (&kcs, 0, sizeof (kcs));
+      gpu_to_limbs (kcs.N, n, u);
+      mpz_mul_2exp (t, u, 1);
+      gpu_to_limbs (kcs.N2, n, t);
+      mpz_mul_2exp (t, u, 2);
+      gpu_to_limbs (kcs.N4, n, t);
+      np0s = sq->sw;
+    }
 
   /* device buffers, sized for one sub-batch */
   const uint32_t nthr = batch * tpi;
@@ -567,11 +797,15 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
 
   if (verbose >= OUTPUT_VERBOSE)
     {
-      kernel_info ((const void *) p.k->s1, verbose);
-      outputf (OUTPUT_VERBOSE, "GPU: Edwards stage 1, %u-bit arithmetic "
+      char modf[48] = "";
+      if (sq != NULL)
+        snprintf (modf, sizeof modf, " modulo 2^%d%c1", abs (base2),
+                  base2 < 0 ? '-' : '+');
+      kernel_info ((const void *) s1, verbose);
+      outputf (OUTPUT_VERBOSE, "GPU: Edwards stage 1, %u-bit arithmetic%s "
                "(TPI=%u, L=%u), %u curves in %u sub-batch(es) of %u, w=%d "
-               "(table %.1f MB), input number is %zu bits\n", 32 * n, tpi, L,
-               ncurves, (ncurves + batch - 1) / batch, batch, w,
+               "(table %.1f MB), input number is %zu bits\n", 32 * n, modf,
+               tpi, L, ncurves, (ncurves + batch - 1) / batch, batch, w,
                (double) nent * 3 * cs * 4 / 1048576.0, bits);
     }
 
@@ -696,8 +930,8 @@ gpu_edw_stage1 (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
             e++;
           const uint64_t used = dbl_before[e] - dbl_before[o];
           CUDA_CHECK (cudaEventRecord (e0));
-          p.k->s1<<<blocks, GPU_TPB>>> (gops + o, (uint32_t) (e - o), gstate,
-                                        gtab, nthr, gN, np0, tpi, kc);
+          s1<<<blocks, GPU_TPB>>> (gops + o, (uint32_t) (e - o), gstate,
+                                   gtab, nthr, gN, np0s, tpi, kcs);
           CUDA_CHECK (cudaGetLastError ());
           CUDA_CHECK (cudaEventRecord (e1));
           CUDA_CHECK (cudaEventSynchronize (e1));
