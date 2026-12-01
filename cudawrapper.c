@@ -276,9 +276,12 @@ gpu_choose_S (const mpz_t B2, const mpz_t B2min)
 
      T = GPU_B2_T0 * (B1 / 1e7)^GPU_B2_E * (bits (N) / 665)^GPU_B2_G
 
-   (a fit, gpu_dev/bench/b2rule_fit.py: over B1 = 1e6 .. 1e9 it gives a
-   modelled expected time per factor 0.5 % above the best point for that
-   B1 on average, against 1.5 % for the default B2; it is monotone in B1).
+   (fitted with gpu_dev/bench/b2rule_fit.py: over B1 = 1e6 .. 1e9 its
+   modelled expected time per factor is 0.4 % above the best point for
+   that B1 on average, against 1.5 % for GMP-ECM's default B2; T0 and the
+   exponent sit at the end of the model's plateau that measured best at
+   B1 = 2.6e8, where the model's dF = 2^19 costs are too high; T is
+   monotone in B1, and so is the choice).
    So the candidates are the ends of K = 2 and 3 blocks of every dF level
    up to CAP (the largest dF whose stage 2 fits the GPU, from
    gpu_ecm_stage2_poly_fit), and at CAP itself of any K >= 2; the one
@@ -286,8 +289,8 @@ gpu_choose_S (const mpz_t B2, const mpz_t B2min)
    be given to set_stage_2_params, which then picks exactly that dF level
    with K blocks (bestD's smallest level that holds B2 in K blocks).
    Returns 0 if no candidate exists (CAP too small). */
-#define GPU_B2_T0 2.95e10
-#define GPU_B2_E 1.45
+#define GPU_B2_T0 3.0e10
+#define GPU_B2_E 1.5
 #define GPU_B2_G 0.5
 
 static int

@@ -56,7 +56,7 @@ import tlevel         # noqa: E402
 model.HELPER = os.environ.get("TLEVEL_PROB") or tlevel.helper()
 
 # cudawrapper.c's constants (GPU_B2_T0, GPU_B2_E, GPU_B2_G)
-T0, EXP, G = 2.95e10, 1.45, 0.5
+T0, EXP, G = 3.0e10, 1.5, 0.5
 SIZES = [155, 200, 250, 300]
 GS = tuple(float(x) for x in os.environ.get("GS", "0 0.5 1").split())
 KSET = tuple(int(x) for x in os.environ.get("KSET", "2 3").split())
@@ -142,8 +142,11 @@ def score(cells, b1s, t0, e, g):
         for size in SIZES:
             l = cells.loss(b1, size, cells.choice(b1, size, t0, e, g))
             if l is None:
-                return None
+                # a dF below the measured ones (B1 near 1e6): no cost
+                continue
             ls.append(l)
+        if not ls:
+            continue
         worst = max(worst, max(ls))
         gl.append(geo(ls))
     return sum(gl) / len(gl), max(gl), worst
@@ -200,7 +203,7 @@ def main():
         lr = [cells.loss(b1, z, p) for z, p in zip(SIZES, pts)]
         lev, kd, _ = default_point(b1)
         ld = [cells.loss(b1, z, (lev, kd)) for z in SIZES]
-        tr.append(geo(lr))
+        tr.append(geo([x for x in lr if x is not None]))
         gd = None if None in ld else geo(ld)
         if gd is not None:
             td.append(gd)
@@ -208,7 +211,7 @@ def main():
             b1, digits(b1, mapping),
             " / ".join("2^%d,%d" % (bestd.level(l)[2].bit_length() - 1, k)
                        for l, k in pts),
-            " / ".join("%.2f" % (100 * x) for x in lr), 100 * tr[-1],
+            " / ".join("-" if x is None else "%.2f" % (100 * x) for x in lr), 100 * tr[-1],
             bestd.level(lev)[2].bit_length() - 1, kd,
             " / ".join("-" if x is None else "%.2f" % (100 * x) for x in ld),
             "-" if gd is None else "%.2f" % (100 * gd)))
