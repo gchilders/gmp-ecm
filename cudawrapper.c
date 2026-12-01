@@ -574,6 +574,32 @@ gpu_default_param (const mpz_t n, const char *edw_why)
   return ECM_PARAM_BATCH_32BITS_D;
 }
 
+/* a factor found by the polynomial GPU stage 2, announced when its
+   sub-batch's gcd (or a root) finds it rather than after the whole stage 2
+   (gpu_s2_found_hook): the same line that is printed otherwise; the final
+   loop skips the curves marked here */
+struct gpu_s2_found_ctx
+{
+  mpz_t *factors;
+  int param;
+  const uint32_t *sigmas;
+  unsigned int firstsigma;
+  char *reported;
+};
+
+static void
+gpu_s2_found_print (void *ctx, uint32_t i)
+{
+  struct gpu_s2_found_ctx *c = (struct gpu_s2_found_ctx *) ctx;
+  if (c->reported[i])
+    return;
+  c->reported[i] = 1;
+  outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 with curve %u "
+           "(-sigma %d:%u)\n", c->factors[i], i, c->param,
+           c->sigmas != NULL ? c->sigmas[i] : i + c->firstsigma);
+  fflush (stdout);
+}
+
 int
 gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, double B1)
 {
@@ -1388,24 +1414,39 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
     {
       float gputime2 = 0;
       st2 = cputime ();
+      struct gpu_s2_found_ctx fctx;
+      fctx.factors = factors;
+      fctx.param = param;
+      fctx.sigmas = sigmas;
+      fctx.firstsigma = firstsigma_ui;
+      fctx.reported = (char *) calloc (nb_curves, 1);
+      ASSERT_ALWAYS (fctx.reported != NULL);
       if (gpu_poly)
-        youpi = gpu_ecm_stage2_poly (factors, array_found, As, n,
-                                     root_params.S, root_params.d1,
-                                     root_params.d2, root_params.i0, dF,
-                                     k, nb_curves, &gputime2,
-                                     params->verbose);
+        {
+          gpu_s2_found_hook (gpu_s2_found_print, &fctx);
+          youpi = gpu_ecm_stage2_poly (factors, array_found, As, n,
+                                       root_params.S, root_params.d1,
+                                       root_params.d2, root_params.i0, dF,
+                                       k, nb_curves, &gputime2,
+                                       params->verbose);
+          gpu_s2_found_hook (NULL, NULL);
+        }
       else
         youpi = gpu_ecm_stage2 (factors, array_found, n, B2min, B2,
                                 nb_curves, firstsigma_ui, sigmas,
                                 (const mpz_t *) a24s, param, gpu_config,
                                 &gputime2, params->verbose);
       if (youpi == ECM_ERROR)
-        goto end_gpu_ecm_factors;
+        {
+          free (fctx.reported);
+          goto end_gpu_ecm_factors;
+        }
       for (i = 0; i < nb_curves; i++)
-        if (array_found[i] != ECM_NO_FACTOR_FOUND)
+        if (array_found[i] != ECM_NO_FACTOR_FOUND && !fctx.reported[i])
           outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 with"
                    " curve %u (-sigma %d:%u)\n", factors[i], i, param,
                    CURVE_SIGMA (i));
+      free (fctx.reported);
       outputf (OUTPUT_NORMAL, "Computing %u Step 2 took %ldms of CPU time / "
                "%.0fms of GPU time\n", nb_curves, elltime (st2, cputime ()),
                gputime2);

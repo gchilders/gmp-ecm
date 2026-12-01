@@ -52,6 +52,13 @@ int gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As,
                          unsigned long k, uint32_t curves, float *gputime,
                          int verbose);
 
+/* Called as soon as stage 2 (gpu_ecm_stage2_poly) finds a factor on
+   curve CURVE (xs[CURVE] and array_found[CURVE] already set), with CTX;
+   NULL: none.  cudawrapper.c prints GMP-ECM's "factor found in Step 2"
+   line there instead of after the whole stage 2. */
+typedef void (*gpu_s2_found_fn) (void *ctx, uint32_t curve);
+void gpu_s2_found_hook (gpu_s2_found_fn fn, void *ctx);
+
 #ifdef __cplusplus
 }
 #endif

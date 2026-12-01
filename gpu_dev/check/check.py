@@ -310,6 +310,40 @@ def check_planted():
                         ("planted_p1.tsv", 1), ("planted_p4.tsv", 4)):
         if os.path.exists(os.path.join(HERE, name)):
             check_planted_file(name, param)
+    check_planted_immediate()
+
+
+def check_planted_immediate():
+    """a factor found by the polynomial stage 2 is printed when its
+    sub-batch finds it: the first poly row of planted_p4.tsv in sub-batches
+    of 4 curves (GMPECM_S2POLY_BATCH), its line before the "Product of
+    G(f_i)" of a later sub-batch's curve and before the "Step 2 took"
+    line, and only once"""
+    name = os.path.join(HERE, "planted_p4.tsv")
+    if not os.path.exists(name):
+        return
+    with open(name) as f:
+        rows = [l.split() for l in f if not l.startswith("#") and l.strip()]
+    rows = [r for r in rows if r[6] == "2" and r[7] == "poly"]
+    if not rows:
+        return
+    d, n, p, b1, w0, sigma, step, path = rows[0]
+    out = ecm(["-gpu", "-v", "-v", "-v", "-gpucurves", "32", "-sigma",
+               "4:%s" % w0, b1], n + "\n",
+              env={"GMPECM_GPU_B2": "cpu", "GMPECM_S2POLY_BATCH": "4"})
+    lines = out.splitlines()
+    fl = [i for i, l in enumerate(lines)
+          if re.search(r"GPU: factor %s found in Step 2 with curve \d+ "
+                       r"\(-sigma 4:%s\)" % (p, sigma), l)]
+    pg = [i for i, l in enumerate(lines) if l.startswith("Product of G")]
+    done = [i for i, l in enumerate(lines) if "Step 2 took" in l]
+    first = int(sigma) - int(w0) < 28    # not in the last sub-batch
+    ok = (len(fl) == 1 and done and fl[0] < done[0] and pg
+          and (not first or fl[0] < pg[-1]))
+    print("%s planted c%s p=%s.. step 2 poly sigma 4:%s printed at once "
+          "(sub-batches of 4)" % ("ok  " if ok else "FAIL", d, p[:6], sigma))
+    if not ok:
+        fails.append("planted immediate c%s\n%s" % (d, out[-2500:]))
 
 
 def check_planted_file(name, param):

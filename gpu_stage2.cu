@@ -61,6 +61,7 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <algorithm>
 #include <vector>
 
@@ -660,6 +661,11 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
   CUDA_CHECK (cudaEventCreate (&bstart));
   CUDA_CHECK (cudaEventCreate (&stop));
   CUDA_CHECK (cudaEventRecord (start));
+  /* wall time for the progress lines' ETA (giant steps done / all) */
+  timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  const double w0 = ts.tv_sec + 1e-9 * ts.tv_nsec;
+  double wg = w0;
 
   /* Every launch gets about BUDGET modular products' worth of work per
      curve, paced to ~100 ms (gpu_pace); the first ones are small, since
@@ -730,6 +736,8 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
   std::vector<uint32_t> cost (S2_MAX_STEPS);
   uint64_t k = kstart;   /* steps below k0 have empty masks */
   int batches = 0;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  wg = ts.tv_sec + 1e-9 * ts.tv_nsec;    /* the giant steps start */
   while (k < kend)
     {
       uint32_t chunk = (uint32_t) std::min ((uint64_t) S2_MAX_STEPS, kend - k);
@@ -765,9 +773,26 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
           k += cnt;
           batches++;
           if (verbose >= OUTPUT_VERBOSE && (batches < 3 || batches % 100 == 0))
-            printf ("GPU stage 2: giant step %lu/%lu (%.1f%%), %u steps/call\n",
-                    (unsigned long) k, (unsigned long) kend,
-                    100.0 * (k - kstart) / (kend - kstart), cnt);
+            {
+              /* ETA from the wall time of the giant steps so far (the
+                 setup before them is done) */
+              const double frac = (double) (k - kstart) / (kend - kstart);
+              clock_gettime (CLOCK_MONOTONIC, &ts);
+              const double now = ts.tv_sec + 1e-9 * ts.tv_nsec;
+              printf ("GPU stage 2: giant step %lu/%lu (%.1f%%), %u "
+                      "steps/call", (unsigned long) k, (unsigned long) kend,
+                      100.0 * frac, cnt);
+              if (batches < 2 || now - w0 < 1.0)
+                printf ("\n");
+              else
+                {
+                  const double eta = (now - wg) * (1 - frac) / frac,
+                               el = now - w0;
+                  printf (", ETA %.f + %.f = %.f seconds (~%.f ms/curves)\n",
+                          eta, el, eta + el, 1000.0 * (eta + el) / curves);
+                }
+              fflush (stdout);
+            }
         }
     }
   sv.pr.clear ();

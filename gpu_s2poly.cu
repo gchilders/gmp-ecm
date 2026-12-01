@@ -99,6 +99,79 @@ struct s2p_prof {
   }
 };
 
+/* Progress at -v (OUTPUT_VERBOSE), in the format of stage 1's lines
+   ("..., ETA a + b = c seconds (~m ms/curves)").  The unit of work is one
+   block of one curve: a curve's stage 2 is k + 2 units, the F part (roots
+   of F, its tree, 1/F) one, each of the k blocks of G one, the evaluation
+   and the products one; padding slots of a sub-batch are not counted.
+   The ETA is wall time: elapsed * (all units / units done) - elapsed.
+   Lines come at the points where the host already waits for the GPU (a
+   block's roots of G return after their stream synchronises, the
+   sub-batch's values are copied back): no synchronisation is added.  A
+   line once a sub-batch ends ("curves d/n") or a block ends ("curves d/n, block
+   b/k of the next m"), but only from S2P_PROG_FIRST seconds on and at
+   most one per S2P_PROG_EVERY seconds: a short stage 2 prints none. */
+#define S2P_PROG_FIRST 5.0
+#define S2P_PROG_EVERY 10.0
+
+static double
+s2p_now ()
+{
+  timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return ts.tv_sec + 1e-9 * ts.tv_nsec;
+}
+
+struct s2p_progress {
+  bool on;
+  double t0, last, total;
+  uint32_t curves;
+  s2p_progress (int verbose, uint32_t todo, unsigned long k)
+    : on (verbose >= OUTPUT_VERBOSE), t0 (s2p_now ()), last (0),
+      total ((double) todo * (k + 2)), curves (todo) { }
+  /* DONE units of TOTAL; true if a line is due (and then its tail is
+     printed by eta ()) */
+  bool due ()
+  {
+    if (!on)
+      return false;
+    const double now = s2p_now ();
+    if (now - t0 < S2P_PROG_FIRST || (last > 0 && now - last
+                                                  < S2P_PROG_EVERY))
+      return false;
+    last = now;
+    return true;
+  }
+  void eta (double done)
+  {
+    const double el = last - t0;
+    const double frac = std::min (1.0, done / std::max (total, 1.0));
+    const double tot = frac > 0 ? el / frac : el;
+    outputf (OUTPUT_VERBOSE, " (%.1f%%), ETA %.f + %.f = %.f seconds "
+             "(~%.f ms/curves)\n", 100.0 * frac, tot - el, el, tot,
+             1000.0 * tot / std::max (curves, 1u));
+    fflush (stdout);
+  }
+};
+
+/* a factor found in stage 2 is announced at once (gpu_s2_found_hook) */
+static gpu_s2_found_fn s2_found_fn = NULL;
+static void *s2_found_ctx = NULL;
+
+extern "C" void
+gpu_s2_found_hook (gpu_s2_found_fn fn, void *ctx)
+{
+  s2_found_fn = fn;
+  s2_found_ctx = ctx;
+}
+
+static void
+s2p_found (uint32_t c)
+{
+  if (s2_found_fn != NULL)
+    s2_found_fn (s2_found_ctx, c);
+}
+
 static int
 s2p_lg (unsigned long dF)
 {
@@ -361,7 +434,11 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
   mpz_t *bA = new mpz_t[B], *bx = new mpz_t[B];
   int youpi = ECM_NO_FACTOR_FOUND;
   s2p_prof prof;
-  uint32_t next = 0;
+  uint32_t todo = 0;
+  for (uint32_t c = 0; c < curves; c++)
+    todo += array_found[c] == ECM_NO_FACTOR_FOUND;
+  s2p_progress prog (verbose, todo, k);
+  uint32_t next = 0, ndone = 0;
   for (;;)
     {
       /* the curves still to do, B at a time */
@@ -405,6 +482,16 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
               CUDA_CHECK (cudaStreamWaitEvent (rstream, read[cur], 0));
               found = gpu_roots_G (RT, d_R[cur], f, &cv);
               prof.mark (PH_RG);
+              /* block b's roots are in (their stream synchronised): the
+                 blocks before it are done or nearly */
+              if (!found && b > 0 && prog.due ())
+                {
+                  outputf (OUTPUT_VERBOSE, "GPU stage 2: curves %u/%u, "
+                           "block %lu/%lu of the next %u", ndone, todo, b,
+                           k, (uint32_t) live);
+                  prog.eta ((double) ndone * (k + 2)
+                            + (double) live * (1 + b));
+                }
               if (!found)
                 {
                   gpu_poly_from_roots (PA, d_G, NULL, d_R[cur]);
@@ -423,6 +510,7 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
           mpz_set (xs[c], f);
           array_found[c] = ECM_FACTOR_FOUND_STEP2;
           youpi = ECM_FACTOR_FOUND_STEP2;
+          s2p_found (c);
           uint32_t keep = B;
           for (uint32_t b = 0; b < B; b++)
             if (idx[b] != c)
@@ -460,6 +548,7 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
               mpz_set (xs[c], f);
               array_found[c] = ECM_FACTOR_FOUND_STEP2;
               youpi = ECM_FACTOR_FOUND_STEP2;
+              s2p_found (c);
             }
           else
             {
@@ -469,6 +558,12 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
             }
         }
       prof.mark (PH_HOST);
+      ndone += live;
+      if (ndone < todo && prog.due ())
+        {
+          outputf (OUTPUT_VERBOSE, "GPU stage 2: curves %u/%u", ndone, todo);
+          prog.eta ((double) ndone * (k + 2));
+        }
     }
 
   CUDA_CHECK (cudaEventRecord (stop));
@@ -501,6 +596,5 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
   gpu_roots_destroy (RT);
   gpu_polyalg_destroy (PA);
   gpu_rns_destroy (R);
-  (void) verbose;
   return youpi;
 }

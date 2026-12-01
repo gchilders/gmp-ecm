@@ -109,6 +109,27 @@ two thirds as many curves (with its larger B2) for about the same time per
 curve: on an A10 it finds a factor 1.6 to 2.3 times as fast, from 300 to
 65536 bits.
 
+Progress of step 2 on the GPU: with -v the FFT continuation prints, from
+5 seconds on and at most every 10 seconds, lines in the format of step 1's
+
+  GPU stage 2: curves 88/160 (55.0%), ETA 13 + 16 = 28 seconds (~177 ms/curves)
+  GPU stage 2: curves 0/1, block 17/40 of the next 1 (42.9%), ETA 7 + 5 = 12 seconds (~11905 ms/curves)
+
+the first after a group of curves (it handles a few curves at a time, as
+many as the GPU memory holds), the second inside a group, after a block of
+the k blocks of dF (long when dF is large and one or two curves run at a
+time).  The percentage counts k + 2 units per curve (F, the k blocks, the
+evaluation); the ETA is wall time.  A step 2 shorter than about 5 seconds
+prints none.  The baby-step giant-step step 2 adds the same ETA to its
+"giant step" lines.  A factor found by the FFT continuation is printed
+("GPU: factor ... found in Step 2 with curve ...") as soon as its group
+of curves finds it, not after the whole step 2; the remaining curves
+still run, and the final lines, exit code and -save file are as before.
+With -one (and -c, or -resume), the runs after the one that found a factor
+for that number are skipped (a running GPU step 2 is not cut short).
+Step 1 runs all curves of the batch together, so its factors are printed
+when step 1 ends.
+
 To do step 2 on the CPU instead (one curve at a time, with the FFT
 continuation and the usual default B2), add "-cpustage2":
 
