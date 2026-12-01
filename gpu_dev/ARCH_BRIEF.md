@@ -25,6 +25,13 @@ whose "Summary" lists what changed).**  The line numbers below are those of
 - Stage 2: sub-batches sized by device memory (S2-A), solo and team roots kernels
   (gpu_roots_solo*.cu, gpu_roots_team.cu; S2-B, S5), lazy Z/N levels (S3-1),
   a rewritten RNS engine (S3, S4).
+- Stage-2 RNS engine (PERF_LOG entry J): when the NTT primes of order 2 dF
+  are too few (dF 2^21 at 155-200 digits, 2^20 from ~820 bits), the
+  longest transforms are twisted ones (primes of order 2^K, lengths up to
+  2^(K+4); gpu_rns.cu "Long products with too few primes",
+  GMPECM_RNS_TWIST); lengths 2^21 .. 2^24 have their columns in two passes
+  (k_ntt_c6); gpu_ecm_stage2_poly_fit uses the batches' memory model, and
+  "dF lowered" says whether memory or the transform limit lowered it.
 - Benchmarks: gpu_dev/bench_suite.sh (curves/s, pins -sigma 3:1000 and, through
   bench.py's SMODE cpu, the CPU's choice of S) and gpu_dev/bench/tlevel.py
   (factors per hour; `--measure L` measures the -gpu defaults, -param 4 and

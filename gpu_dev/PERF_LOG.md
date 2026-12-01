@@ -66,6 +66,7 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | 14 | F-H | -param 4 (opt-in): twisted Edwards curves with Z/6 torsion (Starfish Thm 5.4), Edwards stage 1 on the GPU (kernel track d34537d, 0d8a56d), CPU reference in Montgomery form, stage 2 / save / resume via the Montgomery form (4051679 .. 2ada80a) | smoother curves (x1.04 per curve) and a cheaper stage 1 | -gpu default unchanged; -param 4 vs -param 2 same session: f/h 1.7409 -> 2.0266 (x1.164), curves/s x1.122 | x0.83-0.88 (s1 time) / same | residues = CPU at 60-300 digits and 8 forced shapes, planted p4, factor during construction, check_products edw, test.gpuecm; -param 1/2/3 byte-identical; check_suite PASS |
 | 15 | G | -param 4 is the -gpu default; -param 2, then -param 3, where it cannot run (a0d5b77); tlevel.py --measure follows it (4a4e763) | x1.145-1.18 f/h over -param 2 (F-V, G) | primary bench unchanged (pins 3:1000); f/h 1.7817 (final_defaults) -> 2.0606 (final_defaults_p4) | s1 x0.81-0.85 of -param 2 / same | check_suite (default residues = CPU -param 4, forced-shape fallbacks), check_products 17 cells x 3 modes, edw_test 112 OK, test.gpuecm |
 | 16 | H | special-form inputs (N \| 2^n ± 1): the -param 4 stage 1 modulo 2^n ± 1 (gpu_sp.cuh: full product + closed-form quotient, no reduction multiplies; both signs, L 2..32, n at run time), used when it times faster (bb41526; progress lines 2a99de8) | Cunningham-style cofactors had no special arithmetic on the GPU | primary bench unchanged (-0.35 %, noise; generic SASS identical) | special inputs: s1 x2.05-2.22 at full size, x1.73-1.80 at 0.9, x1.37-1.54 at 0.8, break-even 0.62-0.68 of the bits; end to end x1.39-1.68 (3e6 / 43e6) / same | sp_test 8.1 M checks; check.py special (special = generic = CPU, L_F 5..32, both folds, resume, planted in stage 1 and both stage 2s); check_suite, check_products 51 ok, edw_test 112 OK |
+| 17 | J | stage 2: twisted transforms past the NTT-prime limit, long columns in two passes (k_ntt_c6), dF fit by the batch memory model, truthful "dF lowered" (70724f9) | dF stopped at 2^20 (155-200 digits) / 2^19 (250-300) on any card | QUICK bench s2 x0.990-1.012 (same kernels); new dF on 8 GB: c250 / c270 dF 2^20 k 3, c100 dF 2^21 k 2; limit now 2^23 at 820-1020 bits (memory: 96 GB) | - / long products 1.75x faster per coefficient; forced twisted +0-3 % per curve | rns_test, polyalg_test (forced twists), check_products default + TWIST=3 + BIG (dF 2^20 / 2^21 = CPU), planted with TWIST=2, check_suite |
 
 ### Tried and rejected (one line each; details in the sections)
 
@@ -3561,3 +3562,223 @@ ones (1.2-2.3 s of ptxas each); the rolled ones from L 24 cost 0.25-0.85 s.
 * L 27-32 spill (340-1170 bytes); the kernels there are still 2.13-2.21x.
 * Factors-per-hour figures were not measured with tlevel.py (the probability per curve
   is the same; time per curve is what changes).
+### J. Stage 2: transform-length limit lifted (70724f9)
+
+**Problem.**  The polynomial stage 2 multiplies polynomials of dF
+coefficients as cyclic convolutions of length 2 dF (gpu_poly_mulmod, the
+reduction's rev(Q) = rev(high A) I, the first product of the transposed
+evaluation, I's transforms) and dF (the top of F's tree, the last Newton
+step, x^n + F, the evaluation's top level).  gpu_rns_create used one
+prime set for every length: p = c 2^K + 1 < 2^30 with K = log2 (2 dF),
+and enough of them that M = prod p > 2^(K+1) (2N)^2 (inputs below 2N;
+the CRT's alpha needs every convolution value below M / 2).  The bound
+depends on the length only through K bits, so every level of the tree
+needs about the same number of primes; only their 2-adic order is set by
+the top lengths.  With too few primes of order 2^K it lowered K,
+gpu_ecm_stage2_poly_supported failed and cudawrapper.c printed "dF
+lowered to ... to fit the GPU memory" whatever the memory.
+
+Primes available (p < 2^30, p = 1 mod 2^K) and needed (N of the given
+size, inputs below 2N; "- (n)": too few, n needed):
+
+| K (length 2^K) | dF | supply | 332 b | 515 b | 664 b | 830 b | 894 b | 997 b | 1020 b |
+|---|---|---|---|---|---|---|---|---|---|
+| 17 | 2^16 | 822 | 23 | 36 | 46 | 57 | 61 | 68 | 69 |
+| 19 | 2^18 | 216 | 23 | 36 | 46 | 57 | 61 | 68 | 70 |
+| 20 | 2^19 | 111 | 24 | 36 | 46 | 57 | 62 | 69 | 71 |
+| 21 | 2^20 | 58 | 24 | 36 | 47 | - (59) | - (64) | - (71) | - (73) |
+| 22 | 2^21 | 22 | - (25) | - (37) | - (48) | - (59) | - (64) | - (71) | - (72) |
+| 23 | 2^22 | 9 | - (24) | - (37) | - (47) | - (58) | - (63) | - (70) | - (72) |
+| 24 | 2^23 | 3 | - | - | - | - | - | - | - |
+
+So dF stopped at 2^20 for 155-200 digits and at 2^19 from ~820 bits
+(250-300 digits), on any card.
+
+Candidates, by analysis: (a) 31-bit primes give 40 of order 2^22 and 19
+of 2^23, still short at 2^23 for every size above ~330 bits, and every
+lazy bound of the engine would change (butterflies in [0, 4p) and
+Montgomery inputs below 2p need 4p <= 2^32; from_z's four products per
+64-bit sum; k_from_z_mm's Montgomery steps); rejected.  (c) a
+polynomial-level Karatsuba split (three half-length products, 1.5x the
+transforms of the top products) relieves one bit per level, and dF 2^22
+at 1020 bits needs three (about 1.5^3); a split of the coefficients
+needs s ~ 7 pieces with the 9 primes of order 2^23 ((2s - 1) / s the
+inverse transforms, to_z per piece); rejected.  (d) 62-bit primes: a
+second engine; rejected.  (b) a different transform structure for the
+long lengths only: done, as follows.
+
+**Remedy: twisted transforms (gpu_rns.cu).**  With primes of order 2^K,
+K < lg = log2 (length), r = 2^T, T = lg - K <= 4:
+Z[x] / (x^(2^lg) - 1) = (Z[y] / (y^(2^K) - 1)) [x] / (x^r - y), y = x^r.
+A = sum_(i<r) x^i A_i (x^r): the r decimated polynomials A_i need only
+transforms of length 2^K, and at y = w^f (w of order 2^K) the product is
+one of two polynomials of degree < r mod x^r - w^f (r^2 products per r
+entries).  The usual four-step transform of length 2^lg with every
+stage's twiddle index k (and the four-step twiddle's n2) rounded down to a
+multiple of r computes exactly that: the stages of distance >= r are the r
+interleaved transforms of length 2^K, those of distance < r get twiddle 1
+and do a Walsh-Hadamard transform H of each block of r entries.  The
+block product (tw_mul) undoes H on both operands (H H = r), multiplies mod
+x^r - w^f (64-bit sums, one Montgomery reduction per 8 products),
+applies H and 2^-2T; the inverse transform (rounded tables, its own H, its
+2^-lg) then gives the cyclic product.  Entries stay where they are, so
+from_z, to_z, the fused first passes (zero padding; the product folded
+into the inverse's first rows pass: tw_load in k_ntt_rad<T>) and every
+caller are unchanged; the one exception is gpu_rns_corr_kept (no negmap at
+those lengths: gpu_polyalg_treecache keeps no level whose transforms are
+twisted).  gpu_rns_create twists only when the primes of order
+2^lg_want are too few: it takes primes of the largest order K >= 8 that
+has enough for the bound of length 2^lg_want; lengths up to 2^K are the
+ordinary transforms, unchanged.  New tables: two rounded copies of the
+2^14-entry stage table per twist and prime.  GMPECM_RNS_TWIST=t forces
+the twisted transforms (primes of order 2^max (lg - t, 8)) at any size,
+=0 forbids them.
+
+Versions and their cost per product (rns_twist_bench, 664 bits, B pairs;
+ns per coefficient of a product):
+
+| version | 2^16 x 16 | 2^18 x 4 | 2^20 x 2 |
+|---|---|---|---|
+| ordinary transforms | 8.81 | 8.74 | 12.9 |
+| v1: twisted lengths on the rows-of-2^14 path, k_mul_tw apart | 16.1 (x1.83) | - | 23.1 (x1.78) |
+| v2: the fused column path (k_ntt_cols / k_ntt_small) | 11.5 (x1.30) | 12.2 (x1.37) | 12.9 |
+| v3: product folded into the inverse's rows (k_ntt_rad) | 13.3 | 14.3 | 15.1 |
+| v4: k_ntt_cols for twisted lengths too (ncol from the longest length) | 9.68 (x1.10) | 9.56 (x1.09) | - |
+| v5 (kept): lean rows kernels (table twiddles only in the passes below T, the block product in its own instantiations: 56 -> 40 registers, 3 blocks per SM again) | 8.90 (x1.01) | 8.81 (x1.01) | 12.4 (x0.96) |
+
+T = 1 .. 4 cost the same within 1 % in v5; 1000 bits, 2^18 x 4: 13.82
+ordinary, 13.82 / 14.00 at T = 1 / 3; 2^19: 18.94 ordinary, 18.10 at T =
+2; 830 bits 2^20: 16.34 ordinary, 15.59 at T = 1.
+
+**Long transforms (k_ntt_c6).**  Lengths 2^21 .. 2^24 (2 dF of the new
+dF) had rows of 2^14, columns of 2^7 .. 2^10 by k_ntt_rad on stride-2^14
+data and a separate twiddle pass: 1.55x the cost per coefficient of
+2^20.  Their columns are now a four-step themselves, two register passes
+like k_ntt_cols (2^C1 then 2^C2 entries, C1 + C2 = 8 .. 10; the inner
+twiddle w_(2^C)^(k1 t2) and the outer w^(k n2) from tlo / thi; the column
+frequencies end in the same bit-reversed order, so negmap's designed
+order and k_mul_tw's are unchanged).  ns per coefficient of a product
+(GMPECM_RNS_OLDLONG: the old path):
+
+| bits, length x B | old | k_ntt_c6 | ratio |
+|---|---|---|---|
+| 664, 2^21 x 1 (ordinary) | 20.41 | 11.61 | 1.76 |
+| 664, 2^22 x 1 (twisted, K = 21) | 20.09 | 11.54 | 1.74 |
+| 830, 2^21 / 2^22 x 1 (twisted, K = 20) | - | 14.68 / 14.80 | (2^20: 16.34) |
+| 1000, 2^21 x 1 (twisted, K = 20) | 30.62 | 17.79 | 1.72 |
+| 1000, 2^22 x 1 (twisted, K = 20) | 30.61 | 17.91 | 1.71 |
+
+Per coefficient the long products now cost less than 2^19 / 2^20 (664
+bits 11.5 against 12.3 / 12.9, 1000 bits 17.9 against 18.9 / 19.9): the
+cost per coefficient of a product to extrapolate with, twisted or not, is
+11.5 ns (664 bits), 14.7 ns (830), 17.9 ns (1000) from 2^21 up (one
+product of two polynomials of dF coefficients at length 2 dF costs that
+times 2 dF).  The same
+kernel for columns of 2^6 / 2^7 (GMPECM_RNS_C6MIN=6) gives 4-11 % at
+2^19 / 2^20 but is not enabled: it would change the kernels of sizes that
+work today (the 260e6 bench cells); a candidate for later.
+
+**Memory model and messages (gpu_s2poly.cu, cudawrapper.c).**
+gpu_ecm_stage2_poly_fit used a rough per-curve formula (x1.25, without
+the batch's margin); it now takes the batches' own model (s2p_bytes) for
+one curve, with the Brent-Suyama degree that stage 2 will use
+(gpu_choose_S, or -power / -dickson), the roots' numbers at the largest
+kernel shape gpu_roots_create can pick (gpu_roots_shape_words: below 2
+need limbs, e.g. 28 instead of 59 words at 830 bits), the twisted tables,
+and 256 MB to spare.  The batch sizing itself is unchanged on this card
+(gpu_roots_words, an upper bound by 10-20 %: c250 dF 2^18 with 1 / 2
+curves allocates 1628 / 3142 MB against 1961 / 3711 MB modelled); the
+tree cache's margin total / 20 + 256 MB is capped at 1 GB + 256 MB (the
+same on 8 GB).  "dF lowered to D to fit the GPU memory" is printed only
+when 2D passes the transform test; else "dF lowered to D: the longest
+polynomial products for this N (too few NTT primes for dF = 2D)".  The -v
+"polynomial continuation" line names the twisted lengths.
+
+**New limits.**  Transform length up to 2^(K0 + 4), K0 the largest
+order with enough primes for that length: dF <= 2^23 at 820-1020 bits
+(K0 = 20, the block products 16 x 16), 2^24 at ~330-800 bits (K0 = 21),
+2^25 at 200 bits.  T = 5 would need 32 x 32 block products (not built:
+1024 products per 32 entries); from_z / to_z also count C B coefficients
+in 32 bits (B < 512 at dF 2^23).  Memory, one curve, by the model (S =
+Dickson(6)):
+
+| dF | c155 | c200 | c250 | c270 | c300 / 1020 b |
+|---|---|---|---|---|---|
+| 2^19 | 2.3 GB | 2.8 | 3.4 | 3.7 | 4.0 / 4.1 |
+| 2^20 | 4.7 | 5.7 | 7.0 | 7.5 | 8.2 / 8.3 |
+| 2^21 | 9.5 | 11.5 | 14.2 | 15.2 | 16.7 / 16.8 |
+| 2^22 | 19.2 | 23.4 | 28.9 | 31.0 | 34.0 / 34.2 |
+| 2^23 | 39.0 | 47.6 | 58.7 | 62.9 | 69.0 / 69.5 |
+
+Largest dF for one curve (free = 0.95 total - 0.3 GB): 8 GB (7.6 GB free
+here) c155-c270 2^20, c300 2^19; 24 GB c155 2^22, c200-c300 2^21; 48 GB
+c155 2^23, c200-c300 2^22; 96 GB c155 2^24, c200-c300 2^23 (several
+curves per sub-batch need that much more each).
+
+**Correctness.**  rns_test (new arguments LG TWIST MAXBITS; products that
+do not fit are skipped and say so): ALL OK at LG 16 and 18 (512 .. 32768
+bits; at 32768 bits LG 18 is now K = 18 with primes of order 2^15 and its
+two largest products, 6.5 GB, are skipped on this card), forced T = 1 ..
+4 at LG 10, 11, 12, 16, 18, 20 (512 .. 4096 bits), and the twisted
+lengths the GPU needs anyway, 2^21, 2^22, 2^23 at 512 and 1024 bits and
+2^24 at 512 bits.  polyalg_test ALL OK, now also with GMPECM_RNS_TWIST =
+1, 2, 4 (F and its tree, the inverse, the reduction, the k-block chain mod
+F, tpeval against Horner and against prod (g - f), 256 and 1024 bits, n =
+256 and 1024, tree cache off and on).  check_products.sh: every "Product
+of G(f_i)" equal to the CPU's: the default 17 cells x 3 modes on the final
+full build; TWIST=3 at c60 3e6, c155 110e6, c300 11e6 and c300 110e6; BIG=1
+(one curve each, against GMP-ECM's CPU stage 2 at the same dF): c100 dF
+2^21 (B2 1e14, twisted above 2^21), c250 dF 2^20 (B2 3e13, twisted above
+2^20), c60 dF 2^21 and c155 dF 2^20 (ordinary primes, k_ntt_c6).  Planted
+factors with GMPECM_RNS_TWIST=2 (check.py planted, all four files; dF 2^9
+there, so 2^10 .. 2^11 twisted): 0 failures.  check_suite.sh on the final
+full kernel-set build: PASS (107 ok lines: residues, planted, products,
+test.gpuecm).
+
+**Cost.**  Regression, same session: QUICK=1 bench J_base_quick (binary of
+764af65) then J_new_quick: stage 2 per cell x0.990 .. x1.012 (15 cells;
+no bench cell has a length above 2^19, so they run the same kernels);
+headline 4.1206 -> 4.0929 (-0.7 %), all of it stage 1, whose code is
+untouched (x0.984 .. x0.992 in every cell: the drift of a loaded machine).
+Stage 2 alone, base / new interleaved, two sub-batches, median of 3 (Step
+2 ms of the run): c200 11e6 (78 curves) 1628 / 1624, c200 110e6 (18) 2277
+/ 2274, c300 11e6 (54) 2008 / 2000, c300 110e6 (12) 2804 / 2804.
+
+Newly reachable dF that fit 8 GB (one curve, Step 2 ms, median of 3; the
+old binary at the same B2 lowered dF, saying "to fit the GPU memory"):
+
+| cell | new: dF, k | ms | old: dF, k | ms |
+|---|---|---|---|---|
+| c100 110e6 B2 1e14 | 2^21, 2 (T = 1) | 1031 | 2^20, 8 | 1176 |
+| c250 110e6 B2 3e13 | 2^20, 3 (T = 1) | 1550 | 2^19, 10 | 1742 |
+| c270 110e6 B2 3e13 | 2^20, 3 (T = 1) | 1668 | 2^19, 10 | 1924 |
+| c300 110e6 B2 3e13 | 2^19, 10 (memory) | 2282 | 2^19, 10 | 2292 |
+
+Forced twisted transforms at dF that run without them (ms per curve,
+Step 2 of two sub-batches / two curves, median of 3; T = 0 ordinary, T =
+t: GMPECM_RNS_TWIST=t, the lengths 2^(l+2-t) .. 2^(l+1) twisted):
+
+| cell (dF, curves per sub-batch) | T = 0 | T = 1 | T = 2 | T = 3 | T = 1 .. 3 / T = 0 |
+|---|---|---|---|---|---|
+| c300 11e6 (2^15, 27) | 37.9 | 38.1 | 38.5 | 38.6 | 1.005 .. 1.018 |
+| c200 110e6 (2^17, 9) | 126.4 | 129.1 | 128.1 | 129.8 | 1.013 .. 1.027 |
+| c300 110e6 (2^17, 6) | 237.2 | 238.8 | 237.8 | 238.2 | 1.003 .. 1.007 |
+| c300 110e6 B2 1e13 (2^19, 1) | 1143.5 | 1133.5 | 1101.0 | 1092.5 | 0.955 .. 0.991 |
+| c155 110e6 B2 3e13 (2^20, 1) | 911.0 | 909.0 | 837.5 | 824.0 | 0.905 .. 0.998 |
+
+So the twisted path costs 0-3 % per curve at the bench's dF (the block
+products and table twiddles, and at these batch sizes the tree levels it
+does not cache) and is no slower, at T >= 2 even 4-10 % faster, at dF
+2^19 / 2^20 with one curve (not analysed; the per-product bench shows
+the same tendency, 2^20 at 664 bits 12.4 against 12.9 ns, and the tree
+cache keeps different levels).  Per coefficient of a product: the
+tables above (rns_twist_bench); the newly enabled dF run at the cost per
+coefficient of the long lengths, 11.5 / 14.7 / 17.9 ns at 664 / 830 /
+1000 bits.
+
+Not done: the twisted lengths do not keep F's tree transforms for the
+evaluation (gpu_rns_corr_kept would need a negmap of the twisted
+algebra: the block of -f is a reversal with a twist by w^-f); at dF
+2^20 on 8 GB the cache holds at most one level anyway.  k_ntt_c6 for
+columns of 2^6 / 2^7 (above).  No real run above dF 2^21 (does not fit 8
+GB); dF 2^22 / 2^23 are covered by rns_test (2^23 / 2^24 products) only.
