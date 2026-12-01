@@ -921,6 +921,7 @@ gpu_edw_stage1_sp (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
 
       /* 4. the op stream, ~100 ms launches */
       float run_ms = 0;
+      int launches = 0;
       uint64_t want = 16;
       size_t o = 1;
       while (o < nops)
@@ -929,6 +930,35 @@ gpu_edw_stage1_sp (mpz_t *X, mpz_t *Y, mpz_t *Z, mpz_t *factors,
           while (e < nops && dbl_before[e + 1] - dbl_before[o] <= want)
             e++;
           const uint64_t used = dbl_before[e] - dbl_before[o];
+          /* progress in the ladder's format and at its rate; a "bit" here
+             is one doubling of the op stream */
+          if (verbose >= OUTPUT_VERBOSE
+              && ((launches < 3) || (launches < 30 && launches % 10 == 0)
+                  || (launches < 500 && launches % 100 == 0)
+                  || (launches < 5000 && launches % 1000 == 0)
+                  || (launches % 10000 == 0)))
+            {
+              const uint64_t tot = dbl_before[nops];
+              const uint64_t nsub = (ncurves + batch - 1) / batch;
+              const double frac = ((double) (b0 / batch)
+                                   + (tot ? (double) dbl_before[o] / tot : 0))
+                                  / (double) nsub;
+              const float spent = total_ms + run_ms;
+              outputf (OUTPUT_VERBOSE, "Computing %lu bits/call, %lu/%lu "
+                       "(%.1f%%)", (unsigned long) used,
+                       (unsigned long) dbl_before[o], (unsigned long) tot,
+                       100.0 * frac);
+              if (launches < 2 || spent < 1000 || frac <= 0)
+                outputf (OUTPUT_VERBOSE, "\n");
+              else
+                {
+                  const float est = spent / frac;
+                  outputf (OUTPUT_VERBOSE, ", ETA %.f + %.f = %.f seconds "
+                           "(~%.f ms/curves)\n", (est - spent) / 1000,
+                           spent / 1000, est / 1000, est / ncurves);
+                }
+            }
+          launches++;
           CUDA_CHECK (cudaEventRecord (e0));
           s1<<<blocks, GPU_TPB>>> (gops + o, (uint32_t) (e - o), gstate,
                                    gtab, nthr, gN, np0s, tpi, kcs);
