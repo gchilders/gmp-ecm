@@ -60,7 +60,7 @@ T0, EXP, G = 3.0e10, 1.5, 0.5
 SIZES = [155, 200, 250, 300]
 GS = tuple(float(x) for x in os.environ.get("GS", "0 0.5 1").split())
 KSET = tuple(int(x) for x in os.environ.get("KSET", "2 3").split())
-BITS = {155: 512, 200: 664, 250: 830, 300: 997}
+BITS = {155: 515, 200: 662, 250: 830, 300: 996}   # the bench inputs (gpu_dev/bench/cNNN)
 
 
 def target(b1, bits, t0=T0, e=EXP, g=G):

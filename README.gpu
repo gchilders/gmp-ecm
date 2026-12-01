@@ -88,11 +88,12 @@ It will compute both step 1 and step 2 on the GPU.
 
 Step 2 on the GPU is GMP-ECM's own FFT continuation (the same polynomials and
 the same numbers as its step 2 on the CPU: the same "Product of G(f_i)" at
--v -v -v, the same factors, for the same Brent-Suyama polynomial), with
-GMP-ECM's default B2 and the GPU's own default Brent-Suyama polynomial (see
+-v -v -v, the same factors, for the same B2, dF, k and Brent-Suyama
+polynomial), with the GPU's own default B2 and Brent-Suyama polynomial (see
 below), for inputs up to 98300 bits.  It always uses the parameters of GMP-ECM's NTT
 step 2 (dF a power of 2), lowered if needed to fit the GPU memory; to compare
-with the CPU above 1920 bits, give the CPU run "-ntt".  The largest dF is set
+with the CPU above 1920 bits, give the CPU run "-ntt" (and the GPU's B2 and
+"-k", as "ecm -gpu -v" printed them).  The largest dF is set
 by the GPU memory alone up to dF = 2^22 at 1020 bits (2^23 below about 820
 bits): longer products than the NTT primes below 2^30 allow are done with
 twisted transforms at the same cost per coefficient (gpu_rns.cu; with -v the
@@ -219,18 +220,62 @@ default B2: -dickson 6 for B1 = 3e6 (B2 - B1 below 1e10), -dickson 12 for
 11e6 and 43e6 (below 3e11), -dickson 30 for 110e6 and above; with
 "-param 3" as well that gives exactly the results of the original default.
 
-The default B2 is GMP-ECM's (and dF, k with it).  Measured at the new
-defaults (gpu_dev/PERF_LOG.md, entry E), it is also the best single
-choice over 60-300 digits and B1 = 3e6..260e6: 0.5, 2 and 4 times the
-default give 4.5%, 1.1% and 5.5% fewer factors per hour.  For B1 >= 110e6
-on inputs of 200 digits or more, twice the default B2 gives about 1-3%
-more (close to the measurement noise), e.g.
+The default B2 of the GPU's FFT step 2 (when neither B2 nor "-k" is given)
+is the GPU's own.  Step 2 can only end at the end of k blocks of a dF
+level (dF a power of 2, each level covering about 4 times the B2 of the
+one below); GMP-ECM's default takes the smallest dF that needs at most 6
+blocks, which often means 4 to 6 blocks of a level, where 2 or 3 blocks
+of the next level or of the same one give more factors per hour on the
+GPU.  The GPU's rule takes the end of 2 or 3 blocks of the level nearest
+to
 
-  $ ./ecm -gpu 110e6 1.6e12 < c200          (default B2 7.8e11)
-  $ ./ecm -gpu 260e6 6.4e12 < c200          (default B2 3.2e12)
+  T = 3.0e10 * (B1/1e7)^1.5 * (bits of N / 665)^0.5
 
-while inputs of 60-100 digits at B1 <= 43e6 do up to 5% better with half
-the default B2.
+with dF no larger than what fits the GPU memory at the time (more blocks
+of the largest such dF beyond that).  It was fitted to the measured cost
+of every (dF, k) on an RTX 3070 (gpu_dev/PERF_LOG.md, entry I) and
+measured against GMP-ECM's default: at the usual B1 = 3e6..260e6, 1.3%
+more factors per hour for 155-300 digits (2-4% at 43e6, 110e6 and 260e6
+on 200-300 digits; the same B2 at 3e6 and 11e6) and 3.6% for 60-100
+digits (where it takes a smaller B2).  The "Using B1=..., B2=..." line
+prints it, "-v" the dF and k.  An explicit B2 (or B2min-B2max), "-k",
+"-cpustage2", "-gpubsgs", "-treefile", "-maxmem" and Fermat numbers keep
+GMP-ECM's default; so does GMPECM_GPU_B2=cpu in the environment:
+
+  $ GMPECM_GPU_B2=cpu ./ecm -gpu 110e6 < c300     (B2 7.8e11, dF 2^17, k 4)
+  $ ./ecm -gpu 110e6 < c300                       (B2 1.6e12, dF 2^18, k 2)
+
+Choice of B1 (ECM has no default B1).  On this GPU path stage 1 is cheap
+relative to the probability it buys, and stage 2 at the large dF the GPU
+affords is cheap per unit of B2, so a factor of a given size is found
+fastest with a B1 about 1.5 to 2.6 times the usual one; with the default
+B2 rule above there is no need to give B2:
+
+  target factor   usual B1      recommended          measured gain,
+  digits          (GMP-ECM)     ecm -gpu B1          155-300 digits
+  40              3e6           7.8e6                +4.1%
+  45              11e6          2.4e7                +3.5%
+  50              43e6          6e7                  +3.6%
+  55              110e6         1.7e8                +3.1%
+  60              260e6         4.4e8                +4.5%
+  65              850e6         850e6 (keep)         -
+
+(gain in factors per hour of "ecm -gpu B1" at the recommended B1 over
+the usual B1 with GMP-ECM's default B2, -param 4, measured in the same
+session on 155/200/250/300-digit inputs, +3.6% weighted; +2.4..+8.2%,
++5.2% weighted, at 60-100 digits.)  The probability side of these
+figures is GMP-ECM's own model (rho.c, with the -param 4 smoothness
+constant 1.268 measured here); the time side was measured on one RTX 3070
+with 8 GB, so another GPU may want other values.  The 60-digit point
+already uses dF = 2^19, the largest that fits 8 GB above 155 digits; at
+65 digits the optimum would need a larger dF, so the usual B1 stays best
+there.  The t4 study behind the table
+(gpu_dev/PERF_LOG.md, entry I) suggested B2 = 2.34e10, 9.6e10, 5.8e11,
+2.38e12, 9.5e12 for these B1; the default rule gives the same dF, and 2
+blocks instead of 3 at 50 digits on inputs below about 230 digits and at
+55-60 digits on 155-digit inputs (within 0.3% of each other by the
+model), 3 instead of 2 at 45 digits above about 230 digits (+0.2-0.4%
+measured).
 
 You can save the end of step 1 with "-save" and resume it later, on the GPU
 too:

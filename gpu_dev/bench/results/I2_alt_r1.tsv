@@ -1,0 +1,4 @@
+# label=I2_alt_r1 git=7f3e09f+dirty quick=0 reps=3 s2reps=5 headline_curves_per_s=0.631808 elapsed_s=104 noise_med=0.0063 noise_max=0.0201
+size	b1	B2	curves	shape	s1_ms	s2_ms	total_ms	curves_per_s	s1_share	s2_share	s1_kernel_ms	s1_host_ms	s2_path	dF	k	sub	peak_mb	s2_note	S	param	flags	exp_curves_gpu
+200	2.6e+08	6356857306816	11776		866.578	397.514	1264.09	0.791082	0.685534	0.314466	865.73	0.847613	poly	524288	2	2	12556		-6	4	-k 2 B2=6356857306816	38570
+250	2.6e+08	6356857306816	11776		1441.24	540.514	1981.76	0.504602	0.727256	0.272744	1440.38	0.863279	poly	524288	2	1	12110		-6	4	-k 2 B2=6356857306816	38570

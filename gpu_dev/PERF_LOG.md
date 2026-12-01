@@ -27,6 +27,13 @@ benchmark and both metrics are defined in "Benchmark definition" below):
 conservative figure); every one of the
   35 cells gains.  Curves/s of the defaults (5.0586) is not comparable
   with the baseline's, since they change the probability per curve.
+* **Default B2 and B1 guidance** (entry I): the GPU's own default B2 rule
+  gives x1.013 factors per hour at the standard B1 for 155-300 digits
+  (x1.036 at 60/100 digits; no changed cell loses beyond noise), and the
+  recommended B1 of README.gpu (7.8e6, 2.4e7, 6e7, 1.7e8, 4.4e8 for 40-60
+  digits) with it x1.036 over the standard B1 with GMP-ECM's default B2
+  (measured in the same session; f/h figures not comparable with the
+  final_defaults_p4 run, a different session and B1 set).
 * Caveats.  Factors per hour rests on GMP-ECM's probability model (rho.c,
   with ecm.c's smoothness corrections per parametrization and its
   Brent-Suyama model: the "expected number of curves" of ecm -v), which
@@ -66,7 +73,8 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | 14 | F-H | -param 4 (opt-in): twisted Edwards curves with Z/6 torsion (Starfish Thm 5.4), Edwards stage 1 on the GPU (kernel track d34537d, 0d8a56d), CPU reference in Montgomery form, stage 2 / save / resume via the Montgomery form (4051679 .. 2ada80a) | smoother curves (x1.04 per curve) and a cheaper stage 1 | -gpu default unchanged; -param 4 vs -param 2 same session: f/h 1.7409 -> 2.0266 (x1.164), curves/s x1.122 | x0.83-0.88 (s1 time) / same | residues = CPU at 60-300 digits and 8 forced shapes, planted p4, factor during construction, check_products edw, test.gpuecm; -param 1/2/3 byte-identical; check_suite PASS |
 | 15 | G | -param 4 is the -gpu default; -param 2, then -param 3, where it cannot run (a0d5b77); tlevel.py --measure follows it (4a4e763) | x1.145-1.18 f/h over -param 2 (F-V, G) | primary bench unchanged (pins 3:1000); f/h 1.7817 (final_defaults) -> 2.0606 (final_defaults_p4) | s1 x0.81-0.85 of -param 2 / same | check_suite (default residues = CPU -param 4, forced-shape fallbacks), check_products 17 cells x 3 modes, edw_test 112 OK, test.gpuecm |
 | 16 | H | special-form inputs (N \| 2^n ± 1): the -param 4 stage 1 modulo 2^n ± 1 (gpu_sp.cuh: full product + closed-form quotient, no reduction multiplies; both signs, L 2..32, n at run time), used when it times faster (bb41526; progress lines 2a99de8) | Cunningham-style cofactors had no special arithmetic on the GPU | primary bench unchanged (-0.35 %, noise; generic SASS identical) | special inputs: s1 x2.05-2.22 at full size, x1.73-1.80 at 0.9, x1.37-1.54 at 0.8, break-even 0.62-0.68 of the bits; end to end x1.39-1.68 (3e6 / 43e6) / same | sp_test 8.1 M checks; check.py special (special = generic = CPU, L_F 5..32, both folds, resume, planted in stage 1 and both stage 2s); check_suite, check_products 51 ok, edw_test 112 OK |
-| 17 | J | stage 2: twisted transforms past the NTT-prime limit, long columns in two passes (k_ntt_c6), dF fit by the batch memory model, truthful "dF lowered" (70724f9) | dF stopped at 2^20 (155-200 digits) / 2^19 (250-300) on any card | QUICK bench s2 x0.990-1.012 (same kernels); new dF on 8 GB: c250 / c270 dF 2^20 k 3, c100 dF 2^21 k 2; limit now 2^23 at 820-1020 bits (memory: 96 GB) | - / long products 1.75x faster per coefficient; forced twisted +0-3 % per curve | rns_test, polyalg_test (forced twists), check_products default + TWIST=3 + BIG (dF 2^20 / 2^21 = CPU), planted with TWIST=2, check_suite |
+| 17 | I | the GPU's own default B2: 2-3 blocks of the dF level nearest to 3.0e10 (B1/1e7)^1.5 (bits/665)^0.5, dF capped by free memory (20d7ee4, 83b83fc; GMPECM_GPU_B2=cpu = GMP-ECM's); recommended B1 per factor size in README.gpu (ac2e44e, docs) | bestD's default lands on 4-6 blocks; the t4 study (B1 x1.5-2.6) | primary bench unchanged (B2MODE=cpu); f/h at the standard B1 x1.013 (155-300 digits), x1.036 (60/100); recommended B1 + rule vs standard B1 + old B2 x1.036 | - / more p per curve | check_suite, check_products 17 cells x 3 modes, test.gpuecm (GPU vs CPU with the GPU's B2 and -k) |
+| 18 | J | stage 2: twisted transforms past the NTT-prime limit, long columns in two passes (k_ntt_c6), dF fit by the batch memory model, truthful "dF lowered" (2ba617c) | dF stopped at 2^20 (155-200 digits) / 2^19 (250-300) on any card | QUICK bench s2 x0.990-1.012 (same kernels); new dF on 8 GB: c250 / c270 dF 2^20 k 3, c100 dF 2^21 k 2; limit now 2^23 at 820-1020 bits (memory: 96 GB) | - / long products 1.75x faster per coefficient; forced twisted +0-3 % per curve | rns_test, polyalg_test (forced twists), check_products default + TWIST=3 + BIG (dF 2^20 / 2^21 = CPU), planted with TWIST=2, check_suite |
 
 ### Tried and rejected (one line each; details in the sections)
 
@@ -3562,7 +3570,219 @@ ones (1.2-2.3 s of ptxas each); the rolled ones from L 24 cost 0.25-0.85 s.
 * L 27-32 spill (340-1170 bytes); the kernels there are still 2.13-2.21x.
 * Factors-per-hour figures were not measured with tlevel.py (the probability per curve
   is the same; time per curve is what changes).
-### J. Stage 2: transform-length limit lifted (70724f9)
+
+### I. GPU default B2 rule and B1 guidance (20d7ee4, 83b83fc; tests and tools ac2e44e)
+
+What (user request: put the t4 B1/B2 study into the product):
+
+* With no B2 (and no B2min-B2max), no -k, and the polynomial GPU stage 2
+  about to run, B2 is the GPU's own choice (gpu_rule_b2, cudawrapper.c),
+  not GMP-ECM's default.  Explicit B2 or ranges, -k, -cpustage2, -gpubsgs,
+  -treefile, -maxmem, Fermat numbers, the BSGS fallback and CPU runs keep
+  GMP-ECM's default exactly; GMPECM_GPU_B2=cpu in the environment does too
+  (the escape).  The S rule of entry E applies to the chosen B2 unchanged
+  (B2 - B2min >= 5e11: Dickson(6)).  "Using B1=..., B2=..." prints the
+  B2 as before; -v adds "GPU: default B2 of the GPU stage 2: B2 (dF, k;
+  the largest dF the GPU memory holds)".
+* B1: ECM has no default B1; README.gpu now has a table of recommended B1
+  per target factor size for this GPU path (below).
+
+Why: the t4 study (branch research, 6e08a28, gpu_dev/research/t4_b1b2:
+REPORT.md, model.py) measured the stage-1 cost (linear in bits of s(B1))
+and the stage-2 cost of every reachable (dF, k) point (155-300 digits,
+-param 4, the GPU's S) and combined them with GMP-ECM's probability model.
+The polynomial stage 2 can only end at the end of k blocks of a power-of-2
+dF level, each level covering ~4x the B2 of the one below.  bestD's
+default (smallest dF with at most 6 blocks) often lands on 4-6 blocks of a
+level, which the GPU does less efficiently than 2-3 blocks of the next
+one; "formula" rules for B2 inherit the 4x jumps.  At a given B1 the best
+point is 2 or 3 blocks of a level that rises with B1.
+
+The rule:
+
+    T(B1, N) = 3.0e10 * (B1/1e7)^1.5 * (bits(N)/665)^0.5        target B2
+    candidates: the ends of K = 2 and 3 blocks of every dF level with
+      dF <= CAP, and of any K >= 2 at CAP itself
+    choice: the candidate nearest to T in log(B2)
+
+CAP = gpu_ecm_stage2_poly_fit (N, 2^24), the largest power-of-2 dF whose
+stage 2 (one curve) fits the free GPU memory at that moment (2^20 at 155
+digits, 2^19 at 200-300 digits on the 8 GB card); so the rule never
+selects a point that cannot run, and the "dF lowered" path is not taken.
+If no dF fits, the BSGS fallback runs with its own default as before.  The
+ladder is enumerated with bestD itself (-k K and a B2 just past the
+previous level's end gives the next level's end); beyond 3 blocks at CAP
+the end of K blocks is located by bestD with a B2 half a block below it.
+set_stage_2_params then runs with that B2 and k (bestD picks exactly that
+level).  Everything is known at run time (B1, the size of N, the free
+memory); no timing is needed.  T is monotone in B1 and so is the choice.
+
+Fit (gpu_dev/bench/b2rule_fit.py, on the t4 model; loss = modelled
+expected time per factor of the rule's point / that of the best measured
+point at that B1 and size - 1; B1 = 1e6..1e9 in steps of 2^(1/8), the
+target factor size of each B1 from the t4 recommended table):
+
+| rule | mean loss (geo over 155/200/250/300) | max over B1 | worst cell |
+|---|---|---|---|
+| GMP-ECM's default B2 (bestD's k) | 1.49 % | 4.86 % | 6.0 % |
+| T0 2.95e10, E 1.45, G 0.5 (first version, 20d7ee4) | 0.50 % | 2.00 % | 5.1 % |
+| **T0 3.0e10, E 1.5, G 0.5 (83b83fc)** | **0.43 %** | 1.90 % | 5.1 % |
+| best of the grid (T0 2.28e10, E 1.56, G 0.5) | 0.24 % | 1.38 % | 3.6 % |
+| same without the size term (G 0) | 0.35 % | 1.68 % | 3.9 % |
+| K in {2, 3, 4} instead of {2, 3} | 0.83 % | 3.3 % | 5.9 % |
+
+With the standard-table factor sizes instead ("--map std") the rule's mean
+loss is 0.42 %.  The worst points are B1 just below a level change, where
+155-digit inputs want the smaller level and 300-digit ones the larger
+(even the best single point per B1 loses up to 2.6 % in a cell there).
+The size term (bits/665)^0.5 lowers B2 for small inputs, which entry E had
+found better at 60-100 digits.  Why not the grid's best constants: the
+first version (on the plateau) took 3 blocks of 2^18 at B1 = 2.6e8 for
+200-250 digits, which measured 0.8 % and 1.2-1.5 % below GMP-ECM's default
+there (I2 below, two rounds, round-to-round 0.2 %), while 2 blocks of 2^19
+measured +0.7 % and +2.3 %: the model's 2^19 costs (sub-batches of 1-2
+curves, +-1-6 % between t4 sessions) are too high.  T0 = 3.0e10, E = 1.5
+take 2^19 there and stay on the model's plateau (0.43 %); the grid's best
+(lower T) would take 2^18 k = 3 again.  The rule reproduces the t4
+recommended B2 for the recommended B1 (below) except k = 2 instead of 3
+at 50 digits up to ~210 digits and at 55-60 digits for 155 digits (model:
+within +0.23 / -0.13 %).
+
+Measurement (`tlevel.py --measure`, -param 4, the GPU's S; B2MODE=cpu =
+GMP-ECM's default B2 (GMPECM_GPU_B2=cpu) vs B2MODE=gpu = the rule; binary
+83b83fc (labels say +dirty: README.gpu was being edited); each size one
+session, the two modes back to back in alternating order, REPS = S2REPS =
+3; ten B1 (the five standard and the five recommended); results/I_cpu*,
+I_gpu* (merged: I_cpu.tsv, I_gpu.tsv)).  Stage 1 is the same computation
+in both modes, so each cell uses the mean of the two runs' stage-1 time
+(they differed by 0.98 % median, 2.2 % max: the machine was loaded, load
+average 10-11, another agent's GPU jobs between ours); stage 2 and p are
+each mode's own.  Noise: the 14 cells where both modes run the same B2
+show new/old between 0.988 and 1.007 (|.| median 0.2 %, max 1.2 %, both
+extremes at c155, which ran during the heaviest contention).  The model's
+expected curves equal the GPU runs' printed ones in every cell.
+
+| B1 (target digits) | GMP-ECM's default -> rule, dF level and k (155 / 200 / 250 / 300) | f/h new / old: 155 / 200 / 250 / 300 |
+|---|---|---|
+| 3e6 (40) | 2^14 k2 everywhere (same B2) | 0.991 / 0.997 / 1.005 / 1.001 |
+| 11e6 (45) | 2^15 k3 everywhere (same B2) | 0.988 / 0.997 / 1.000 / 1.001 |
+| 43e6 (50) | 2^16 k5 -> 2^16 k3 / 2^17 k2 / 2^17 k2 / 2^17 k2 | 1.024 / 1.019 / 1.031 / 1.037 |
+| 110e6 (55) | 2^17 k4 -> 2^18 k2 (all) | 0.996 / 1.008 / 1.027 / 1.032 |
+| 260e6 (60) | 2^18 k4 -> 2^18 k3 / 2^19 k2 / 2^19 k2 / 2^19 k2 | 0.997 / 1.009 / 1.026 / 1.032 |
+| 7.8e6 (40) | 2^14 k6 -> 2^15 k2 (all) | 1.036 / 1.034 / 1.040 / 1.045 |
+| 2.4e7 (45) | 2^16 k2 -> same / same / 2^16 k3 / 2^16 k3 | 1.002 / 0.999 / 1.002 / 1.004 |
+| 6e7 (50) | 2^17 k2 -> same / same / 2^17 k3 / 2^17 k3 | 0.998 / 0.999 / 1.004 / 1.003 |
+| 1.7e8 (55) | 2^18 k2 -> same / 2^18 k3 / k3 / k3 | 1.001 / 1.006 / 1.014 / 1.025 |
+| 4.4e8 (60) | 2^19 k2 -> same / 2^19 k3 / k3 / k3 | 1.007 / 1.003 / 1.014 / 1.017 |
+
+No cell where the B2 changed loses more than 0.4 % (c155 at 110e6 and
+260e6, -0.4 / -0.3 %, inside the noise of identical cells); the model
+had them at +0.3 / 0.  Weighted factors per hour (bench weights,
+155-300 digits, each B1 set weighted by its level's weight):
+
+| | GMP-ECM's default B2 | the rule | ratio |
+|---|---|---|---|
+| standard B1 (3e6 .. 260e6) | 1.8396 | 1.8642 | **x1.0134** (per level 0.999, 0.997, 1.028, 1.017, 1.017) |
+| recommended B1 (7.8e6 .. 4.4e8) | 1.8894 | 1.9057 | x1.0086 (1.039, 1.002, 1.001, 1.012, 1.011) |
+| recommended B1 + rule vs standard B1 + default B2 | 1.8396 | 1.9057 | **x1.0359** (40..60 digits: 1.041, 1.035, 1.036, 1.031, 1.045) |
+
+QUICK check, 60 and 100 digits (same method, results/Iq_*; c100's two
+runs were repeated back to back after the first pair was cut by a
+timeout; c60's rule run took 37 min of lock waits, ratios unaffected: its
+identical cells are within 0.2-0.8 %): the rule takes a smaller B2 here
+(the size term), e.g. 2^13 k3 instead of 2^14 k2 at 3e6.
+
+| B1 | f/h new / old: 60 / 100 | | B1 | 60 / 100 |
+|---|---|---|---|---|
+| 3e6 | 1.123 / 1.059 | | 7.8e6 | 1.121 / 1.026 |
+| 11e6 | 1.043 / 1.031 | | 2.4e7 | 1.008 / 1.000 (same B2) |
+| 43e6 | 1.058 / 1.043 | | 6e7 | 1.004 / 1.000 (same) |
+| 110e6 | 1.022 / 1.012 | | 1.7e8 | 1.007 / 1.001 (same) |
+| 260e6 | 1.023 / 1.011 | | 4.4e8 | 1.002 / 1.000 (same) |
+
+Weighted (60/100 digits): standard B1 x1.0355, recommended B1 x1.0067,
+recommended B1 + rule vs standard B1 + GMP-ECM's B2 x1.0517 (per level
+40..60 digits: 1.082, 1.069, 1.050, 1.024, 1.054).  No cell loses.
+
+The first version of the constants (2.95e10, 1.45; results/I0_*, I0q_*,
+the same method an hour earlier) gave x1.0129 at the standard B1
+(155-300), x1.0338 at 60/100 digits, and -0.8 / -1.1 % at c200 / c250
+260e6, the cells re-measured in I2 (results/I2_*: GMP-ECM's default 2^18
+k4, rule v1 2^18 k3, 2^19 k2; 2 rounds; f/h relative to the default
+0.991 / 0.992 and 0.983 / 0.989 for k3, 1.007 / 1.007 and 1.022 / 1.025
+for 2^19 k2), which led to 83b83fc.
+
+B1 guidance (README.gpu): recommended `ecm -gpu B1` per target size, no B2
+needed with the rule:
+
+| target digits | standard B1 | recommended B1 | the rule's B2 | measured gain over standard B1 + GMP-ECM's B2 (155-300) |
+|---|---|---|---|---|
+| 40 | 3e6 | 7.8e6 | 2.34e10 (2^15 k2) | +4.1 % |
+| 45 | 11e6 | 2.4e7 | 9.62e10 (2^16 k2); 1.44e11 (k3) from ~230 digits | +3.5 % |
+| 50 | 43e6 | 6e7 | 3.88e11 (2^17 k2); 5.82e11 (k3) from ~230 digits | +3.6 % |
+| 55 | 110e6 | 1.7e8 | 1.59e12 (2^18 k2) at 155 digits; 2.38e12 (k3) above | +3.1 % |
+| 60 | 260e6 | 4.4e8 | 6.36e12 (2^19 k2) at 155 digits; 9.54e12 (k3) above | +4.5 % |
+| 65 | 850e6 | keep 850e6 | 2^19, k by the rule | not measured |
+
+t4 recommended B2 (2.34e10, 9.6e10, 5.8e11, 2.38e12, 9.5e12) against the
+rule at the recommended B1: the same at 40 digits (all sizes), 45 digits
+(up to ~230 digits; above, the rule takes k3 = 1.44e11: +0.2-0.4 %
+measured over k2), 55-60 digits from 200 digits; at 50 digits below ~230
+digits and at 55-60 digits for 155 digits the rule takes 2 blocks where
+t4 had 3 (model: -0.13..+0.23 %).  Measured at c200 (results/I3_*, the
+rule and the t4 B2 back to back, 2 rounds in opposite order): at 1.7e8
+and 4.4e8 both are the same point (2^18 / 2^19, k3); at 6e7 (rule 2^17
+k2, t4 k3) the t4 B2 gives 0.990 and 0.997 of the rule's factors per hour,
+and the identical cells of the same pairs 0.990 and 1.001 (the machine
+slowed by ~1.4 % between the first two runs): a tie (t4's k3 at most
+0.3 % behind).
+
+Tests and tools: test.gpuecm compares the GPU's stage-2 values with the
+CPU's given the GPU's printed S, B2 and -k, and the CPU's default with the
+GPU under GMPECM_GPU_B2=cpu; checks the rule's B2 at B1 = 2e4 and 1.5e6
+(1882662, 1426643410 for its 300-bit N) and that -k 2 keeps GMP-ECM's B2.
+check_products.sh: new / p2 give the CPU the GPU's B2 and -k; old runs
+the GPU with GMPECM_GPU_B2=cpu (the original defaults); B2 must agree.
+check.py: the planted-factor runs use GMPECM_GPU_B2=cpu (the factors were
+planted for GMP-ECM's default B2).  bench.py: B2MODE (cpu | gpu, default
+SMODE's value), so the primary bench (SMODE=cpu) keeps GMP-ECM's default
+B2 and its curves/s headline measures the same computation as before
+(bench.py with no PARAM / SMODE / B2MODE has B2MODE cpu and sets
+GMPECM_GPU_B2=cpu for every run, and the B2MODE=cpu runs above printed
+GMP-ECM's B2, dF and k: 5706890290, 35133391030, 240490660426 (2^16 k5),
+776278396540 (2^17 k4), 3178559884516 (2^18 k4)); tlevel.py --measure (SMODE=gpu) follows the rule,
+--b2mode cpu gives the old default, and the recommended B1 are cells with
+their level's digits and weight.  b2rule_fit.py: the fit;
+b2rule_compare.py: the tables above from the per-size results.
+
+Correctness (full kernel-set build of 83b83fc): check_suite.sh PASS (107
+ok lines, 0 FAIL; residues, planted factors with GMPECM_GPU_B2=cpu,
+check_products in its three modes on 3 cells, test.gpuecm 273 s);
+check_products.sh PASS on all 17 cells in each of the modes new, p2 and
+old (51 ok; new / p2 with the rule's B2, e.g. 2141548510 (2^13 k3) at
+c60 3e6, 1589211473866 (2^18 k2) at c155-c300 110e6, the CPU given the
+same B2 and -k; old with GMP-ECM's B2 through GMPECM_GPU_B2=cpu, e.g.
+776278396540 at 110e6).  The B2 and k the binary chose in all 60
+measured cells equal b2rule_fit.py's rule (with the inputs' exact bit
+sizes; c155 at 110e6 sits within 0.1 % of the k3 / 2^18 k2 boundary of
+T), and by hand at 1.2e9 (c155 2^20 k2; c300 capped, 2^19 k12); -k 2 and
+an explicit B2 keep GMP-ECM's B2 (test.gpuecm); GMPECM_GPU_B2=cpu gives
+GMP-ECM's (3804582 at 2e4 for the 300-bit N).
+
+Caveats: the probability side is GMP-ECM's model (rho.c) with our -param 4
+constant 1.268; the time side was measured on one RTX 3070 with 8 GB under
+a shared load.  The cap depends on the free GPU memory when stage 2 is
+planned: another process holding GPU memory lowers it (the rule then takes
+more blocks of a smaller dF, still a point that runs).  The fit covers
+B1 = 1e6..1e9 at 155-300 digits; outside (small B1, small or very large
+inputs) the rule extrapolates (60/100 digits measured above; below B1 =
+1e6 T is close to GMP-ECM's default formula, (11/6 B1)^1.43, within a
+factor 2 down to B1 = 1e4).  At 65 digits the optimum would need dF
+2^20-2^21, which does not fit 8 GB above 155 digits; the rule then takes
+more blocks of 2^19 (k = 6-12 for B1 = 8.5e8..1.2e9 at 300 digits, not
+measured).
+
+### J. Stage 2: transform-length limit lifted (2ba617c)
 
 **Problem.**  The polynomial stage 2 multiplies polynomials of dF
 coefficients as cyclic convolutions of length 2 dF (gpu_poly_mulmod, the
