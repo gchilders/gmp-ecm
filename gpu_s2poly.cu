@@ -114,7 +114,8 @@ gpu_ecm_stage2_poly_supported (const mpz_t N, unsigned long dF)
   if (dF == 0 || (dF & (dF - 1)) != 0
       || mpz_sizeinbase (N, 2) > gpu_roots_max_bits ())
     return 0;
-  /* enough NTT primes for products of length 2 dF */
+  /* products of length 2 dF: enough NTT primes of order 2 dF, or of a
+     lower order with twisted transforms (gpu_rns.cu) */
   const int l = s2p_lg (dF);
   gpu_rns *R = gpu_rns_create (N, l + 1, 1);
   int ok = gpu_rns_lg (R) >= l + 1;
@@ -122,64 +123,28 @@ gpu_ecm_stage2_poly_supported (const mpz_t N, unsigned long dF)
   return ok;
 }
 
-/* device memory for B curves at a time */
-static double
-s2p_mem (const mpz_t N, unsigned long dF, unsigned long B)
-{
-  const double n = (double) dF, l = s2p_lg (dF);
-  const double nl = (double) ((mpz_sizeinbase (N, 2) + 4 + 31) / 32);
-  const double P = (2 * 32 * nl + l + 1) / 29 + 4;   /* NTT primes */
-  const double rw = (double) gpu_roots_words (N);    /* roots' numbers */
-  double curve = (l + 7) * n * nl * 4    /* tree, F, I, H, G, values, roots x2 */
-                 + 12 * n * nl * 4       /* polyalg scratch */
-                 + 11 * P * n * 4        /* RNS transforms and scratch */
-                 + 3 * n * rw * 4        /* roots: numerators, inversions */
-                 + 1e5 * rw;             /* roots: fixed-base table, state */
-  return 1.25 * (B * curve + 64e6 + gpu_roots_scratch_bytes (N));
-}
-
-double
-gpu_ecm_stage2_poly_mem (const mpz_t N, unsigned long dF)
-{
-  return s2p_mem (N, dF, 1);
-}
-
-unsigned long
-gpu_ecm_stage2_poly_fit (const mpz_t N, unsigned long dF)
-{
-  size_t free_mem, total_mem;
-  CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
-  unsigned long d = 1;
-  while (2 * d <= dF)
-    d *= 2;
-  for (; d >= 1; d /= 2)
-    if (gpu_ecm_stage2_poly_mem (N, d) <= (double) free_mem
-        && gpu_ecm_stage2_poly_supported (N, d))
-      return d;
-  return 0;
-}
-
 /* Device bytes of a batch of B curves, from the allocations themselves:
    *FIXED the part that does not grow with B (an upper bound), the return
-   value the bytes per curve.  Per curve: here 7 + l numbers of dF
-   coefficients (gpu_ecm_stage2_poly below); gpu_polyalg_create's PA_NTMP
-   scratch of 2 dF, its transforms of I (P 2^(l+1) words), of x^n + F
-   (P 2^l) and Tprep (P dF); the RNS scratch reserved for the tree cache (4 P dF);
-   the roots' numerators, denominators and inversion tree (3 dF numbers of
-   gpu_roots_words), constants, and the fixed-base table (window 4 with
-   coefficients below 2^(64 |S|), or a wider window within gpu_roots.cu's
-   RT_WCAP: 2 dF numbers, at least 1 MB).  Fixed: the progression tables
-   (at most 256 instances per SM beyond one per curve, gpu_roots.cu
-   rt_nr_target, S + 1 points each for F and G), the roots' NTT scratch
-   and 64 MB for the rest (the RNS and NTT tables, the host-side copies'
-   staging, kernels). */
+   value the bytes per curve, for NL limbs and P primes (LGOK: products of
+   length 2 dF possible, gpu_polyalg_create's transforms of I and F).  Per
+   curve: here 7 + l numbers of dF coefficients (gpu_ecm_stage2_poly
+   below); gpu_polyalg_create's PA_NTMP scratch of 2 dF, its transforms of
+   I (P 2^(l+1) words), of x^n + F (P 2^l) and Tprep (P dF); the RNS scratch
+   reserved for the tree cache (4 P dF); the roots' numerators,
+   denominators and inversion tree (3 dF numbers of RW words),
+   constants, and the fixed-base table (window 4 with coefficients below
+   2^(64 |S|), or a wider window within gpu_roots.cu's RT_WCAP: 2 dF
+   numbers, at least 1 MB).  Fixed: the progression tables (at most 256
+   instances per SM beyond one per curve, gpu_roots.cu rt_nr_target, S + 1
+   points each for F and G), the roots' NTT scratch and 64 MB for the rest
+   (the RNS and NTT tables, the host-side copies' staging, kernels), plus
+   the twisted transforms' tables (TW of them, gpu_rns.cu: two of 2^14
+   words per prime each). */
 static double
-s2p_bytes (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
-           double *fixed)
+s2p_bytes (const mpz_t N, unsigned long dF, int S, double nl, double P,
+           bool lgok, int tw, double rw, double *fixed)
 {
   const double n = (double) dF, l = s2p_lg (dF);
-  const double nl = gpu_rns_limbs (R), P = gpu_rns_primes (R);
-  const double rw = (double) gpu_roots_words (N);
   const double s = std::abs (S);
   int dev, sm = 1;
   CUDA_CHECK (cudaGetDevice (&dev));
@@ -187,7 +152,7 @@ s2p_bytes (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
                                       dev));
   double curve = (7 + std::max (l, 1.0)) * n * nl * 4
                  + 6 * 2 * n * nl * 4
-                 + (l + 1 <= gpu_rns_lg (R) ? 3 * P * n * 4 : 0)
+                 + (lgok ? 3 * P * n * 4 : 0)
                  + P * n * 4
                  + 4 * P * n * 4
                  + (3 * n + 64 + 9) * rw * 4
@@ -195,8 +160,51 @@ s2p_bytes (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
                              std::max (1048576.0, 2 * n * rw * 4))
                  + 2 * (s + 1) * 4 * rw * 4;    /* its own instance */
   *fixed = 2 * (s + 1) * 4 * rw * 4 * (256.0 * sm + 128)
-           + (double) gpu_roots_scratch_bytes (N) + 64e6;
+           + (double) gpu_roots_scratch_bytes (N) + 64e6
+           + 2.0 * tw * P * 16384 * 4;
   return curve;
+}
+
+/* what the batch leaves free on the device: the tree cache's margin */
+static double
+s2p_margin (size_t total_mem)
+{
+  /* total / 20 (at most 1 GB on large cards) + 256 MB */
+  return (double) std::min (total_mem / 20, (size_t) 1 << 30)
+         + (double) ((size_t) 256 << 20);
+}
+
+unsigned long
+gpu_ecm_stage2_poly_fit (const mpz_t N, unsigned long dF, int S)
+{
+  size_t free_mem, total_mem;
+  CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
+  unsigned long d = 1;
+  while (2 * d <= dF)
+    d *= 2;
+  if (mpz_sizeinbase (N, 2) > gpu_roots_max_bits ())
+    return 0;
+  for (; d >= 1; d /= 2)
+    {
+      /* the memory model of the batches (s2p_batch) for one curve, an
+         upper bound, with the roots' numbers at the largest shape they
+         can have (the batches count them at gpu_roots_words, 10-20 %
+         more in all), and without the tree cache's margin: one curve at
+         a time runs in what is left (256 MB for the rest) */
+      const int l = s2p_lg (d);
+      gpu_rns *R = gpu_rns_create (N, l + 1, 1);
+      const bool ok = gpu_rns_lg (R) >= l + 1;
+      double fixed = 0, per = 0;
+      if (ok)
+        per = s2p_bytes (N, d, S, gpu_rns_limbs (R), gpu_rns_primes (R),
+                         true, gpu_rns_lg (R) - gpu_rns_native_lg (R),
+                         (double) gpu_roots_shape_words (N), &fixed);
+      gpu_rns_destroy (R);
+      if (ok && fixed + per + (double) ((size_t) 256 << 20)
+                <= (double) free_mem)
+        return d;
+    }
+  return 0;
 }
 
 /* Curves per batch: as many as the free memory holds (less the margin the
@@ -211,8 +219,12 @@ s2p_batch (const mpz_t N, unsigned long dF, int S, const gpu_rns *R,
 {
   size_t free_mem, total_mem;
   CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
-  double fixed, per = s2p_bytes (N, dF, S, R, &fixed);
-  const double margin = total_mem / 20 + ((size_t) 256 << 20);
+  double fixed, per = s2p_bytes (N, dF, S, gpu_rns_limbs (R),
+                                 gpu_rns_primes (R),
+                                 s2p_lg (dF) + 1 <= gpu_rns_lg (R),
+                                 gpu_rns_lg (R) - gpu_rns_native_lg (R),
+                                 (double) gpu_roots_words (N), &fixed);
+  const double margin = s2p_margin (total_mem);
   double room = (double) free_mem - margin - fixed;
   uint32_t bmax = room >= per ? (uint32_t) std::min (room / per, 1e6) : 1;
   const char *env = getenv ("GMPECM_S2POLY_BATCH");
@@ -301,7 +313,7 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
         outputf (OUTPUT_VERBOSE, "GPU stage 2: %.0f MB allocated (estimate"
                  " %.0f MB)\n", (free0 - free_mem) / 1048576.0,
                  model / 1048576.0);
-        const size_t margin = total_mem / 20 + ((size_t) 256 << 20);
+        const size_t margin = (size_t) s2p_margin (total_mem);
         gpu_polyalg_treecache (PA, free_mem > margin ? free_mem - margin : 0);
         CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
         outputf (OUTPUT_VERBOSE, "GPU stage 2: F's tree transforms kept "
@@ -324,9 +336,16 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
   CUDA_CHECK (cudaEventCreateWithFlags (&read[0], cudaEventDisableTiming));
   CUDA_CHECK (cudaEventCreateWithFlags (&read[1], cudaEventDisableTiming));
 
-  outputf (OUTPUT_VERBOSE, "GPU stage 2: polynomial continuation, dF=%lu, "
-           "k=%lu, %d NTT primes, %u curves at a time\n", dF, k,
-           gpu_rns_primes (R), B);
+  if (gpu_rns_native_lg (R) < l + 1)
+    outputf (OUTPUT_VERBOSE, "GPU stage 2: polynomial continuation, dF=%lu, "
+             "k=%lu, %d NTT primes (of order 2^%d: transforms of 2^%d .. "
+             "2^%d twisted), %u curves at a time\n", dF, k,
+             gpu_rns_primes (R), gpu_rns_native_lg (R),
+             gpu_rns_native_lg (R) + 1, l + 1, B);
+  else
+    outputf (OUTPUT_VERBOSE, "GPU stage 2: polynomial continuation, dF=%lu, "
+             "k=%lu, %d NTT primes, %u curves at a time\n", dF, k,
+             gpu_rns_primes (R), B);
 
   cudaEvent_t start, stop;
   CUDA_CHECK (cudaEventCreate (&start));

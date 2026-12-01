@@ -1150,6 +1150,49 @@ gpu_roots_words (const mpz_t N)
 }
 
 size_t
+gpu_roots_shape_words (const mpz_t N)
+{
+  const size_t bits = mpz_sizeinbase (N, 2);
+  /* the largest TPI L that gpu_roots_create can pick without
+     GMPECM_ROOTS_SHAPE: rt_shape's, or one of rt_shape_cands' (solo up to
+     need + 1, the others below 2 need); else, as before, need + 32 */
+  const uint32_t need = (uint32_t) ((bits + GPU_SPARE_BITS + 31) / 32);
+  size_t w = 0;
+  {
+    uint32_t t0, l0;
+    if (getenv ("GMPECM_ROOTS_SHAPE") == NULL && rt_shape (need, &t0, &l0)
+        && t0 <= 32)
+      {
+        w = (size_t) t0 * l0;
+        for (uint32_t t = 1; t <= 32; t *= 2)
+          {
+            uint32_t l = 0;
+            if (t == 1)
+              {
+                for (uint32_t c = need + (need & 1); c <= RT_SOLO_MAX_L && !l;
+                     c += 2)
+                  if (rt_solo_kset (c) != NULL)
+                    l = c;
+              }
+            else
+              for (uint32_t c : rt_Ls)
+                if (!l && c * t >= need && rt_kset_for (t, c, false) != NULL)
+                  l = c;
+            if (l == 0 || (t > 1 && l * t >= 2 * need && l > 1))
+              continue;
+            w = std::max (w, (size_t) l * t);
+          }
+      }
+    else
+      w = need + 32;
+  }
+  int lg, b;
+  if (bits >= 12000 && nm_shape (bits, NM_MIN_LG, NM_MAX_LG, &lg, &b))
+    w = std::max (w, (size_t) 1 << lg);
+  return w;
+}
+
+size_t
 gpu_roots_scratch_bytes (const mpz_t N)
 {
   const size_t bits = mpz_sizeinbase (N, 2);

@@ -764,7 +764,12 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       /* the largest dF (a power of 2, as GMP-ECM's are with use_ntt) that
          fits the GPU; a smaller one means GMP-ECM's parameters again with
          a memory limit */
-      unsigned long fit = gpu_ecm_stage2_poly_fit (n, dF);
+      /* the memory model needs the Brent-Suyama degree that stage 2
+         will use (below) */
+      int s_fit = root_params.S;
+      if (params->S == ECM_DEFAULT_S && Fermat == 0)
+        s_fit = gpu_choose_S (B2, B2min);
+      unsigned long fit = gpu_ecm_stage2_poly_fit (n, dF, s_fit);
       if (fit == 0)
         {
           /* the baby-step giant-step stage 2 instead, with its own
@@ -823,8 +828,16 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
               mpz_clear (B2_parm);
               goto end_gpu_ecm;
             }
-          outputf (OUTPUT_VERBOSE, "GPU: dF lowered to %lu to fit the GPU "
-                   "memory\n", dF);
+          /* what stopped the next larger dF: the device memory, or the
+             transform length (not enough NTT primes for products of
+             length 4 dF, gpu_rns.cu) */
+          if (gpu_ecm_stage2_poly_supported (n, 2 * fit))
+            outputf (OUTPUT_VERBOSE, "GPU: dF lowered to %lu to fit the GPU "
+                     "memory\n", dF);
+          else
+            outputf (OUTPUT_VERBOSE, "GPU: dF lowered to %lu: the longest "
+                     "polynomial products for this N (too few NTT primes "
+                     "for dF = %lu)\n", dF, 2 * fit);
         }
     }
   mpz_clear (B2_parm);

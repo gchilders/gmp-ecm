@@ -4,7 +4,8 @@
    nvcc -O2 -arch=sm_86 -I.. -o polyalg_test polyalg_test.cu -lgmp
    ./polyalg_test
 
-   For moduli of several sizes and n = 2^l roots: F = prod (x + f_i) and
+   For moduli of several sizes and n = 2^l roots (then again with the
+   longest transforms twisted, GMPECM_RNS_TWIST): F = prod (x + f_i) and
    its product tree, I = 1/rev(F) mod x^n, A mod F for a random A of degree
    2n-2, the transposed evaluation of a polynomial at the -f_i (against
    Horner), and the whole stage 2 chain: H = prod_j G_j mod F over k blocks
@@ -264,9 +265,10 @@ test (int bits, int l, int kblocks, int cache)
     }
   check ("tpeval vs Horner", bits, n, bad_h, n);
   check ("chain vs prod (g - f)", bits, n, bad_v, n);
-  printf ("%5d bits, n = %5zu, %d blocks (%d primes, K = %d, %d levels "
-          "kept): %s\n", bits, n, kblocks, gpu_rns_primes (R), gpu_rns_lg (R),
-          gpu_polyalg_kept (A), failures ? "failures so far" : "ok");
+  printf ("%5d bits, n = %5zu, %d blocks (%d primes, K = %d (primes' %d), "
+          "%d levels kept): %s\n", bits, n, kblocks, gpu_rns_primes (R),
+          gpu_rns_lg (R), gpu_rns_native_lg (R), gpu_polyalg_kept (A),
+          failures ? "failures so far" : "ok");
   fflush (stdout);
 
   for (auto &p : tree)
@@ -343,6 +345,20 @@ main ()
   for (int bits : { 100, 665, 997, 1250, 1400 })
     for (int l : { 0, 1, 3, 10, 11, 14 })
       test_prodvals (bits, l, 3);
+  /* twisted transforms (gpu_rns.cu), forced: primes of order 2^max (l + 1
+     - t, 8), the longer lengths twisted (the tree cache skips them) */
+  for (int t : { 1, 2, 4 })
+    {
+      char e[8];
+      snprintf (e, sizeof e, "%d", t);
+      setenv ("GMPECM_RNS_TWIST", e, 1);
+      printf ("GMPECM_RNS_TWIST=%d\n", t);
+      for (int bits : { 256, 1024 })
+        for (int l : { 8, 10 })
+          for (int cache : { 0, 1 })
+            test (bits, l, 3, cache);
+    }
+  unsetenv ("GMPECM_RNS_TWIST");
   printf ("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures != 0;
 }

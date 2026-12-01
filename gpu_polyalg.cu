@@ -554,7 +554,9 @@ gpu_polyalg_treecache (gpu_polyalg *A, size_t bytes)
   for (size_t d = n / 2; d > A->lowmax && d > A->mpmax; d /= 2)
     {
       const int t = A->l - 1 - lg2 (d);
-      if (A->kx[t] != NULL || bytes < level)
+      /* not the twisted lengths (no gpu_rns_corr_kept there) */
+      if (A->kx[t] != NULL || bytes < level
+          || lg2 (2 * d) > gpu_rns_native_lg (A->R))
         continue;
       CUDA_CHECK (cudaMalloc ((void **) &A->kx[t], level / 2));
       CUDA_CHECK (cudaMalloc ((void **) &A->ky[t], level / 2));

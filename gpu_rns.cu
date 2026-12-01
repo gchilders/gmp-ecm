@@ -66,16 +66,47 @@
  * decimation in frequency forward (natural in, bit-reversed out), in time
  * inverse.  Longer: four-step, len = R1 R2 with R2 = 2^13: transforms of
  * length R1 down the columns (stride R2) with the twiddle w^(k1 n2) folded
- * in, transforms of length R2 along the rows.  The scaling of an inverse
+ * in, transforms of length R2 along the rows.  Columns of 2^8 .. 2^10
+ * (lengths 2^21 .. 2^23, and 2^24 under rows of 2^14) in two passes,
+ * each like the short ones' (k_ntt_c6; 1.75x as fast as the rows of 2^14,
+ * strided columns and a twiddle pass that they had before).  The scaling of an inverse
  * transform is folded into its last pass.  Twiddles are Montgomery
  * multipliers (one word, times 2^32 mod p), each stage's contiguous; what
  * limits the in-block transforms on an A10 is mostly fetching them.
+ *
+ * Long products with too few primes (twisted transforms).  A length 2^lg
+ * needs primes p = 1 mod 2^lg, and there are only so many below 2^30
+ * (9 of order 2^23, 22 of 2^22, 58 of 2^21, 111 of 2^20), fewer than a
+ * large N needs (45 at 664 bits, 69 at 1000).  With primes of order 2^K,
+ * 8 <= K < lg, r = 2^T, T = lg - K <= RNS_TWMAX, the context still makes
+ * cyclic convolutions of length 2^lg: Z[x] / (x^(2^lg) - 1) is
+ * (Z[y] / (y^(2^K) - 1)) [x] / (x^r - y), y = x^r, so A = sum_(i<r) x^i
+ * A_i (x^r) is r polynomials of the decimated coefficients, whose
+ * transforms of length 2^K need only roots of order 2^K; at y = w^f the
+ * product is that of two polynomials of degree < r mod x^r - w^f, r^2
+ * products (k_mul_tw).  The transforms are the usual four-step ones of
+ * length 2^lg with every twiddle index k of a stage (and the four-step
+ * twiddle's n2) rounded down to a multiple of r: the stages of distance
+ * >= r are then exactly the r interleaved transforms of length 2^K, and
+ * those of distance < r have twiddle 1, a Walsh-Hadamard transform H of
+ * each block of r entries, which k_mul_tw undoes (H H = r) and the
+ * inverse transform's own H and scaling 2^-lg undo again; nothing else
+ * changes (entries in the same places, inverse of the forward).  Not for
+ * gpu_rns_corr_kept (no negmap at those lengths).  Cost: r Montgomery
+ * products per entry instead of one in the pointwise product (folded into
+ * the inverse's first rows pass, tw_load), the twiddles of the passes with
+ * a stage of distance < r loaded instead of derived: within 1 % of the
+ * ordinary transforms per product (gpu_dev/PERF_LOG.md, entry J).
+ * GMPECM_RNS_TWIST=t forces them (primes of order 2^max (lg - t, 8)), =0
+ * forbids them.
  *
  * Development switches (environment): GMPECM_RNS_RADIX2 (the radix-2
  * transforms, unfused), GMPECM_RNS_OLDCOLS (the four-step columns by
  * k_ntt_small), GMPECM_RNS_OLDFROMZMM (k_from_z_mm instead of k_from_z_p),
  * GMPECM_RNS_OLDFROMZ, GMPECM_RNS_OLDTOZ (the per-thread
- * conversions), GMPECM_RNS_PROF (time the kernels). */
+ * conversions), GMPECM_RNS_OLDLONG (lengths 2^21 and up without k_ntt_c6),
+ * GMPECM_RNS_C6MIN (k_ntt_c6 from 2^c columns), GMPECM_RNS_TWIST (above),
+ * GMPECM_RNS_PROF (time the kernels). */
 
 #include "gpu_rns.h"
 
@@ -146,8 +177,20 @@ gpu_rns_prof_end (void)
 
 #define RNS_PLIM (1u << 30)
 
+/* Twisted transforms (lengths 2^lg above 2^K, K the primes' 2-adic order,
+   up to 2^(K + RNS_TWMAX)): see "Long products with too few primes" at the
+   top. */
+#define RNS_TWMAX 4
+
 struct gpu_rns {
   int nl, K, P, base;
+  int KV;                           /* longest transform 2^KV (K + twist) */
+  uint32_t *d_wsr[RNS_TWMAX + 1];   /* [P][2^base] for twist t = 1 .. KV-K:
+                                       d_ws with each stage's index k
+                                       rounded down to a multiple of 2^t */
+  uint32_t *d_wsir[RNS_TWMAX + 1];  /* the same of d_wsi */
+  uint32_t *d_tw;                   /* [P][RNS_TWMAX + 1]: entry t
+                                       2^(32 - 2t) mod p */
   std::vector<uint32_t> p;          /* host copy of the primes */
   uint32_t *d_p, *d_pinv;           /* primes, -1/p mod 2^32 */
   uint32_t *d_ws, *d_wsi;           /* [P][2^base]: entry 2^s + k, k < 2^s,
@@ -1151,6 +1194,14 @@ k_ntt_sub (uint32_t *res, size_t rowlen, int rows, int P, int mlg, size_t qstep,
   }
 }
 
+/* twisted transforms: what k_mul_tw and tw_load need (see there) */
+struct tw_args {
+  const uint2 *tlo, *thi;
+  const uint4 *rr;
+  const uint32_t *twc;              /* d_tw */
+  int K, base, split, r1lg;
+};
+
 /* Work folded into a transform pass: the four-step twiddle (TLO != NULL;
    forward after the column transforms, inverse before them) and the final
    scaling of an inverse transform (SC != NULL; at the store). */
@@ -1159,7 +1210,10 @@ struct ntt_fuse {
   int lg, r1lg;
   const uint2 *sc;
   int nmul;
-  int K;
+  int K, KS;                        /* the roots' K; SC's rows of KS + 1 */
+  int tw;                           /* twisted (lg = K + TW): the four-step
+                                       twiddle's n2 rounded down to a
+                                       multiple of 2^TW */
   /* the first pass of a forward transform: entries NZ .. of each row are
      taken as 0 (not read), but entry ONE_AT as 1, if ZON */
   int zon;
@@ -1170,6 +1224,12 @@ struct ntt_fuse {
   const uint32_t *src, *mulb;
   int mshare, P;
   const uint4 *rr;                  /* k_ntt_cols, C > ntc: R->d_rr */
+  /* k_ntt_rad<TW != 0> (twisted rows): TLG = T, WZ the ordinary table (for
+     the 8th roots of unity), TWA for the products in an inverse's first
+     pass */
+  int tlg;
+  const uint32_t *wz;
+  tw_args twa;
 };
 
 /* the input of a first pass: entry IDX of row ROW (at V), see ntt_fuse */
@@ -1196,7 +1256,7 @@ ntt_tw (uint32_t v, uint32_t t1, uint32_t n2, const ntt_fuse &f, int base,
         int i, uint32_t p)
 {
   const uint32_t k1 = __brev (t1) >> (32 - f.r1lg);
-  const uint64_t ex = ((uint64_t) k1 * n2) << (f.K - f.lg);
+  const uint64_t ex = ((uint64_t) k1 * (n2 >> f.tw)) << (f.K - f.lg + f.tw);
   const uint2 a = f.tlo[((size_t) i << base) + (ex & ((1u << base) - 1))];
   const uint2 b = f.thi[((size_t) i << (f.K - base)) + (ex >> base)];
   const uint32_t y = rns_shoup (v, a.x, a.y, p);
@@ -1206,7 +1266,7 @@ ntt_tw (uint32_t v, uint32_t t1, uint32_t n2, const ntt_fuse &f, int base,
 static __device__ __forceinline__ uint32_t
 ntt_scale (uint32_t v, const ntt_fuse &f, int i, uint32_t p)
 {
-  const uint2 c = f.sc[((size_t) i * (f.K + 1) + f.lg) * 2 + (f.nmul ? 1 : 0)];
+  const uint2 c = f.sc[((size_t) i * (f.KS + 1) + f.lg) * 2 + (f.nmul ? 1 : 0)];
   return rns_red (rns_shoup (v, c.x, c.y, p), p);
 }
 
@@ -1320,12 +1380,15 @@ k_ntt_small (uint32_t *res, size_t rowlen, int rows, int P, int mlg,
    load instead of 2^r. */
 #define NTT_PADI(e) ((e) ^ (((e) >> 5) & 31))
 
-template<int R>
+template<int R, bool TAB = false>
 __device__ __forceinline__ void
 ntt_rad_pass (uint32_t *x, int m, int s, uint32_t p, uint32_t pv,
               const uint32_t * __restrict__ w, const uint32_t (&zc)[4],
               int inv)
 {
+  /* TAB (twisted, rounded table W, for the passes whose lowest stage is
+     below the twist T): every twiddle from the table (the rounded indices
+     there are not W^bl times roots of unity) */
   const int T = 1 << R, groups = m >> R;
   for (int gi = threadIdx.x; gi < groups; gi += blockDim.x)
     {
@@ -1349,7 +1412,8 @@ ntt_rad_pass (uint32_t *x, int m, int s, uint32_t p, uint32_t pv,
             ww[0] = __ldg (&w[(1 << sp) | bl]);
 #pragma unroll
             for (int u = 1; u < h; u++)
-              ww[u] = rns_red (rns_mont (ww[0], zc[u << (2 - r)], p, pv), p);
+              ww[u] = TAB ? __ldg (&w[(1 << sp) | (bl + (u << lo))])
+                      : rns_red (rns_mont (ww[0], zc[u << (2 - r)], p, pv), p);
 #pragma unroll
             for (int t = 0; t < T; t++)
               if (!(t & h))
@@ -1369,7 +1433,8 @@ ntt_rad_pass (uint32_t *x, int m, int s, uint32_t p, uint32_t pv,
             ww[0] = __ldg (&w[(1 << sp) | bl]);
 #pragma unroll
             for (int u = 1; u < h; u++)
-              ww[u] = rns_red (rns_mont (ww[0], zc[u << (2 - r)], p, pv), p);
+              ww[u] = TAB ? __ldg (&w[(1 << sp) | (bl + (u << lo))])
+                      : rns_red (rns_mont (ww[0], zc[u << (2 - r)], p, pv), p);
 #pragma unroll
             for (int t = 0; t < T; t++)
               if (!(t & h))
@@ -1387,6 +1452,187 @@ ntt_rad_pass (uint32_t *x, int m, int s, uint32_t p, uint32_t pv,
     }
 }
 
+/* The pointwise product of twisted transforms (lg = K + T, r = 2^T; see
+   the top): block q of r entries of a row (entry t1 2^split + n2 for the
+   four-step rows of 2^split, ntt_split; q = n2 >> T) holds H a(f), H the
+   Walsh-Hadamard matrix ((-1)^popcount (i & j)) and a(f) = (A_0 (w^f), ..,
+   A_(r-1) (w^f)), f = bitrev (t1) + R1 bitrev (q), w of order 2^K (tlo,
+   thi).  The product is H z 2^(-2T) 2^-32 (as rns_mont would), z = (H u)
+   (H v) in F_p[x] / (x^r - w^f), so that the inverse (which applies H
+   again, then the scale of length 2^lg) gives the cyclic product.
+   Products summed in 64 bits (U, V < p: 8 of them and m p fit, the
+   Montgomery result is below 3p) and reduced every 8. */
+
+/* w^f of block q of four-step row t1, times 2^32 */
+static __device__ __forceinline__ uint32_t
+tw_c (const tw_args &g, int T, uint32_t t1, uint32_t q, int i, uint32_t p)
+{
+  const uint32_t k1 = g.r1lg > 0 ? __brev (t1) >> (32 - g.r1lg) : 0;
+  const uint32_t k2 = __brev (q) >> (32 - (g.split - T));
+  const uint32_t f = k1 + (k2 << g.r1lg);
+  const uint2 lo = g.tlo[((size_t) i << g.base) + (f & ((1u << g.base) - 1))];
+  const uint2 hi = g.thi[((size_t) i << (g.K - g.base)) + (f >> g.base)];
+  const uint32_t c0 = rns_red (rns_shoup (lo.x, hi.x, hi.y, p), p);
+  const uint4 m32 = g.rr[i];
+  return rns_red (rns_shoup (c0, m32.x, m32.y, p), p);
+}
+
+/* U, V (entries in [0, 4p)) <- the product, in [0, 2p), CM = w^f 2^32,
+   SC = 2^(32 - 2T) */
+template<int T>
+static __device__ __forceinline__ void
+tw_mul (uint32_t (&U)[1 << T], uint32_t (&V)[1 << T], uint32_t cm,
+        uint32_t sc, uint32_t p, uint32_t pv)
+{
+  const int RR = 1 << T;
+  const uint32_t p2 = 2 * p;
+#pragma unroll
+  for (int j = 0; j < RR; j++)
+    {
+      U[j] = rns_red (U[j], p2);
+      V[j] = rns_red (V[j], p2);
+    }
+  /* H, lazily in [0, 2p), then canonical */
+#pragma unroll
+  for (int h = 1; h < RR; h <<= 1)
+#pragma unroll
+    for (int j = 0; j < RR; j++)
+      if (!(j & h))
+        {
+          const uint32_t u0 = U[j], u1 = U[j + h];
+          U[j] = rns_red (u0 + u1, p2);
+          U[j + h] = rns_red (u0 - u1 + p2, p2);
+          const uint32_t v0 = V[j], v1 = V[j + h];
+          V[j] = rns_red (v0 + v1, p2);
+          V[j + h] = rns_red (v0 - v1 + p2, p2);
+        }
+#pragma unroll
+  for (int j = 0; j < RR; j++)
+    {
+      U[j] = rns_red (U[j], p);
+      V[j] = rns_red (V[j], p);
+    }
+  uint32_t Z[RR];
+#pragma unroll
+  for (int k = 0; k < RR; k++)
+    {
+      /* sum_(j <= k) U_j V_(k-j) and sum_(j > k) U_j V_(k+r-j) */
+      uint32_t s0 = 0, s1 = 0;
+      uint64_t acc = 0;
+#pragma unroll
+      for (int j = 0; j <= k; j++)
+        {
+          acc += (uint64_t) U[j] * V[k - j];
+          if ((j & 7) == 7 || j == k)
+            {
+              const uint32_t m = (uint32_t) acc * pv;
+              const uint32_t y = (uint32_t) ((acc + (uint64_t) m * p) >> 32);
+              s0 = rns_red (s0 + rns_red (y, p2), p2);
+              acc = 0;
+            }
+        }
+      if (k < RR - 1)
+        {
+#pragma unroll
+          for (int j = k + 1; j < RR; j++)
+            {
+              acc += (uint64_t) U[j] * V[k + RR - j];
+              if (((j - k - 1) & 7) == 7 || j == RR - 1)
+                {
+                  const uint32_t m = (uint32_t) acc * pv;
+                  const uint32_t y
+                    = (uint32_t) ((acc + (uint64_t) m * p) >> 32);
+                  s1 = rns_red (s1 + rns_red (y, p2), p2);
+                  acc = 0;
+                }
+            }
+          s1 = rns_mont (s1, cm, p, pv);
+        }
+      Z[k] = rns_red (s0 + s1, p2);
+    }
+#pragma unroll
+  for (int h = 1; h < RR; h <<= 1)
+#pragma unroll
+    for (int j = 0; j < RR; j++)
+      if (!(j & h))
+        {
+          const uint32_t z0 = Z[j], z1 = Z[j + h];
+          Z[j] = rns_red (z0 + z1, p2);
+          Z[j + h] = rns_red (z0 - z1 + p2, p2);
+        }
+#pragma unroll
+  for (int j = 0; j < RR; j++)
+    U[j] = rns_mont (Z[j], sc, p, pv);
+}
+
+/* the separate pointwise product (rns_mul): one thread per block */
+template<int T>
+__global__ void __launch_bounds__ (256)
+k_mul_tw (uint32_t *r, const uint32_t *a, const uint32_t *b, size_t rowlen,
+          int rows, int P, int lg, int share, const uint32_t *pr,
+          const uint32_t *pinv, tw_args g)
+{
+  const int RR = 1 << T;
+  const size_t nblk = (size_t) rows << (lg - T);
+  for (size_t x = (size_t) blockIdx.x * blockDim.x + threadIdx.x; x < nblk;
+       x += (size_t) gridDim.x * blockDim.x)
+    {
+      const size_t row = x >> (lg - T);
+      const size_t e0 = (x & (((size_t) 1 << (lg - T)) - 1)) << T;
+      const int i = (int) (row % P);
+      const uint32_t p = pr[i], pv = pinv[i];
+      const size_t off = row * rowlen + e0;
+      const size_t boff = (row / P / share * P + i) * rowlen + e0;
+      uint32_t U[RR], V[RR];
+#pragma unroll
+      for (int j = 0; j < RR; j++)
+        {
+          U[j] = a[off + j];
+          V[j] = b[boff + j];
+        }
+      const uint32_t cm
+        = tw_c (g, T, (uint32_t) (e0 >> g.split),
+                (uint32_t) ((e0 & (((size_t) 1 << g.split) - 1)) >> T), i, p);
+      tw_mul<T> (U, V, cm, g.twc[(size_t) i * (RNS_TWMAX + 1) + T], p, pv);
+#pragma unroll
+      for (int j = 0; j < RR; j++)
+        r[off + j] = U[j];
+    }
+}
+
+/* the first pass of a twisted inverse (k_ntt_rad<true>'s rows of M = 2^mlg
+   entries, four-step row T1, MULB set): the block products into X */
+template<int T>
+static __device__ __forceinline__ void
+tw_load (uint32_t *x, int m, const uint32_t *v, size_t q0, int row, int i,
+         size_t rowlen, uint32_t p, uint32_t pv, const ntt_fuse &f,
+         const tw_args &g, uint32_t t1)
+{
+  const int RR = 1 << T;
+  const uint32_t sc = g.twc[(size_t) i * (RNS_TWMAX + 1) + T];
+  for (int q = threadIdx.x; q < (m >> T); q += blockDim.x)
+    {
+      uint32_t U[RR], V[RR];
+      const size_t o = (size_t) row * rowlen + q0 + ((size_t) q << T);
+      const uint32_t *mb = f.mulb + ((size_t) (row / f.P / f.mshare) * f.P + i)
+                           * rowlen + q0 + ((size_t) q << T);
+#pragma unroll
+      for (int j = 0; j < RR; j++)
+        {
+          U[j] = f.src != NULL ? f.src[o + j] : v[((size_t) q << T) + j];
+          V[j] = mb[j];
+        }
+      tw_mul<T> (U, V, tw_c (g, T, t1, (uint32_t) q, i, p), sc, p, pv);
+#pragma unroll
+      for (int j = 0; j < RR; j++)
+        x[NTT_PADI ((q << T) + j)] = U[j];
+    }
+}
+
+/* TW 0: the ordinary transforms; else twisted rows (TAB, the rounded
+   table): TW < 0 alone, TW = T > 0 with the products of an inverse's first
+   pass (f.mulb, tw_load<T>) */
+template<int TW>
 __global__ void
 k_ntt_rad (uint32_t *res, size_t rowlen, int rows, int P, int mlg,
            size_t qstep, size_t stride, int base, const uint32_t *pr,
@@ -1395,6 +1641,7 @@ k_ntt_rad (uint32_t *res, size_t rowlen, int rows, int P, int mlg,
   /* blockDim.y rows (segments) per block, each with blockDim.x threads and
      its own part of the shared memory */
   extern __shared__ uint32_t xsh[];
+  constexpr bool TAB = TW != 0;
   const int m = 1 << mlg;
   uint32_t *x = xsh + threadIdx.y * m;
   for (int r0 = blockIdx.y * blockDim.y; r0 < rows;
@@ -1406,11 +1653,17 @@ k_ntt_rad (uint32_t *res, size_t rowlen, int rows, int P, int mlg,
       const uint32_t p = pr[i], pv = pinv[i];
       const uint32_t *w = wtab + ((size_t) i << base);
       /* the 8th roots of unity (stage 2's twiddles) */
-      const uint32_t zc[4] = { 0, w[5], w[6], w[7] };
+      const uint32_t *wz = TAB ? f.wz + ((size_t) i << base) : w;
+      const uint32_t zc[4] = { 0, wz[5], wz[6], wz[7] };
       uint32_t *v = res + (size_t) (ok ? row : 0) * rowlen
                     + (size_t) blockIdx.x * qstep;
       const size_t q0 = (size_t) blockIdx.x * qstep;
-      if (ok && !f.zon && f.src == NULL && f.mulb == NULL)
+      if (TW > 0 && ok)
+        /* twisted inverse: the block products (stride 1, row t1 =
+           blockIdx.x of the four-step matrix) */
+        tw_load<(TW > 0 ? TW : 1)> (x, m, v, q0, row, i, rowlen, p, pv, f,
+                                    f.twa, blockIdx.x);
+      else if (ok && !f.zon && f.src == NULL && f.mulb == NULL)
         for (int e = threadIdx.x; e < m; e += blockDim.x)
           x[NTT_PADI (e)] = v[(size_t) e * stride];
       else if (ok)
@@ -1420,11 +1673,21 @@ k_ntt_rad (uint32_t *res, size_t rowlen, int rows, int P, int mlg,
             x[NTT_PADI (e)] = ntt_in (v - q0, o, o, row, i, rowlen, p, pv, f);
           }
       __syncthreads ();
+      /* twisted: the passes with a stage below T from the table alone */
       if (!inv)
         for (int s = mlg - 1; s >= 0; s -= 3)
           {
             const int r = s + 1 < 3 ? s + 1 : 3;
-            if (r == 3)
+            if (TAB && s - r + 1 < f.tlg)
+              {
+                if (r == 3)
+                  ntt_rad_pass<3, true> (x, m, s, p, pv, w, zc, 0);
+                else if (r == 2)
+                  ntt_rad_pass<2, true> (x, m, s, p, pv, w, zc, 0);
+                else
+                  ntt_rad_pass<1, true> (x, m, s, p, pv, w, zc, 0);
+              }
+            else if (r == 3)
               ntt_rad_pass<3> (x, m, s, p, pv, w, zc, 0);
             else if (r == 2)
               ntt_rad_pass<2> (x, m, s, p, pv, w, zc, 0);
@@ -1436,7 +1699,16 @@ k_ntt_rad (uint32_t *res, size_t rowlen, int rows, int P, int mlg,
         for (int s = 0; s < mlg; s += 3)
           {
             const int r = mlg - s < 3 ? mlg - s : 3;
-            if (r == 3)
+            if (TAB && s < f.tlg)
+              {
+                if (r == 3)
+                  ntt_rad_pass<3, true> (x, m, s, p, pv, w, zc, 1);
+                else if (r == 2)
+                  ntt_rad_pass<2, true> (x, m, s, p, pv, w, zc, 1);
+                else
+                  ntt_rad_pass<1, true> (x, m, s, p, pv, w, zc, 1);
+              }
+            else if (r == 3)
               ntt_rad_pass<3> (x, m, s, p, pv, w, zc, 1);
             else if (r == 2)
               ntt_rad_pass<2> (x, m, s, p, pv, w, zc, 1);
@@ -1705,13 +1977,14 @@ k_ntt_cols (uint32_t *res, size_t rowlen, int rows, int P, int base, int sl,
             y[t] = o >= f.nz ? o == f.one_at : v[(size_t) t << sl];
           }
       /* tw[k] = a^k, k >= 1 */
-      if (C <= ncol)
+      if (C <= ncol && f.tw == 0)
         tw[1] = __ldg (&tc[(((size_t) i * ncol + C - 1) << sl) + n2]);
       else
         {
           /* w_(sl+C)^(+-n2) = w^(+-n2 2^(K-sl-C)) from the four-step
-             twiddles (plain, Shoup pairs), times 2^32 (f.rr) */
-          const size_t ex = n2 << (f.K - sl - C);
+             twiddles (plain, Shoup pairs), times 2^32 (f.rr); twisted,
+             n2 rounded down to a multiple of 2^tw */
+          const size_t ex = (n2 >> f.tw) << (f.K - sl - C + f.tw);
           const uint2 lo = f.tlo[((size_t) i << base) + (ex & ((1u << base) - 1))];
           const uint2 hi = f.thi[((size_t) i << (f.K - base)) + (ex >> base)];
           const uint32_t y = rns_red (rns_shoup (lo.x, hi.x, hi.y, p), p);
@@ -1771,14 +2044,153 @@ k_ntt_cols (uint32_t *res, size_t rowlen, int rows, int P, int base, int sl,
     }
 }
 
+/* w^EX (w of order 2^K, f's tables: forward or inverse) times 2^32 */
+static __device__ __forceinline__ uint32_t
+ntt_wpow (const ntt_fuse &f, int base, int i, uint32_t p, uint64_t ex)
+{
+  const uint2 lo = f.tlo[((size_t) i << base) + (ex & ((1u << base) - 1))];
+  const uint2 hi = f.thi[((size_t) i << (f.K - base)) + (ex >> base)];
+  const uint32_t y = rns_red (rns_shoup (lo.x, hi.x, hi.y, p), p);
+  const uint4 r = f.rr[i];
+  return rns_red (rns_shoup (y, r.x, r.y, p), p);
+}
+
+/* Long columns (2^C, C = C1 + C2 = lg - SL > 7, C1, C2 <= 5) of a
+   four-step transform: the column transform as a four-step itself, two
+   passes like k_ntt_cols (one thread per column and other index, the
+   entries in registers): with column index t = t2 + 2^C2 t1 (entry t 2^SL
+   + n2), pass A (PASS 0) the transforms of length 2^C1 over t1, then the
+   twiddle w_(2^C)^(k1 t2), k1 = bitrev (t1); pass B (PASS 1) those of
+   length 2^C2 over t2, then the four-step twiddle w_lg^(k n2), k =
+   bitrev_C (t) (n2 rounded down to a multiple of 2^f.tw when twisted).
+   The column's frequencies then sit in bit-reversed order as with one
+   pass (ntt_split, negmap, k_mul_tw).  Inverse: pass B (twiddle, then
+   transform), then pass A (twiddle, transform, the scaling).  Twiddles
+   from f.tlo, f.thi (forward or inverse), w^(e + j d) by products in
+   registers. */
+template<int C, int PASS>
+__global__ void __launch_bounds__ (256)
+k_ntt_c6 (uint32_t *res, size_t rowlen, int rows, int P, int base, int sl,
+          int c1, int c2, const uint32_t *pr, const uint32_t *pinv,
+          const uint32_t *wtab, int inv, ntt_fuse f)
+{
+  const int T = 1 << C;
+  const int olg = PASS == 0 ? c2 : c1;
+  const size_t R2 = (size_t) 1 << sl;
+  const size_t total = (size_t) rows << (sl + olg);
+  for (size_t x = (size_t) blockIdx.x * blockDim.x + threadIdx.x; x < total;
+       x += (size_t) gridDim.x * blockDim.x)
+    {
+      const uint32_t row = (uint32_t) (x >> (sl + olg));
+      const size_t n2 = x & (R2 - 1);
+      const uint32_t o = (uint32_t) ((x >> sl) & ((1u << olg) - 1));
+      const int i = (int) (row % (uint32_t) P);
+      const uint32_t p = pr[i], p2 = 2 * p, pv = pinv[i];
+      const uint32_t *w = wtab + ((size_t) i << base);
+      uint32_t *v = res + (size_t) row * rowlen + n2;
+      /* entry t of this thread's transform: column index (t2, t1) */
+      auto off = [&] (int t) -> size_t
+        {
+          return (PASS == 0 ? (size_t) o + ((size_t) t << c2)
+                            : (size_t) t + ((size_t) o << c2)) << sl;
+        };
+      uint32_t y[T], tw[T];
+      if (!f.zon)
+#pragma unroll
+        for (int t = 0; t < T; t++)
+          y[t] = v[off (t)];
+      else
+#pragma unroll
+        for (int t = 0; t < T; t++)
+          {
+            const size_t e = off (t) + n2;
+            y[t] = e >= f.nz ? e == f.one_at : v[off (t)];
+          }
+      /* tw[k]: the twiddle of the entry holding frequency k (k1 in pass
+         A, k2 in pass B): b0 a^k */
+      {
+        uint64_t e0, ed;
+        if (PASS == 0)
+          {
+            e0 = 0;
+            ed = (uint64_t) o << (f.K - c1 - c2);
+          }
+        else
+          {
+            const uint64_t m = n2 >> f.tw;
+            const int sh = f.K - f.lg + f.tw;
+            const uint32_t k1 = c1 > 0 ? __brev (o) >> (32 - c1) : 0;
+            e0 = ((uint64_t) k1 * m) << sh;
+            ed = (m << c1) << sh;
+          }
+        const uint32_t a = ntt_wpow (f, base, i, p, ed);
+        tw[0] = ntt_wpow (f, base, i, p, e0);
+#pragma unroll
+        for (int k = 1; k < T; k++)
+          tw[k] = rns_red (rns_mont (tw[k - 1], a, p, pv), p);
+      }
+      if (inv)
+#pragma unroll
+        for (int t = 0; t < T; t++)
+          if (PASS == 1 || t > 0)
+            y[t] = rns_mont (y[t], tw[ntt_brev (t, C)], p, pv);
+      if (!inv)
+#pragma unroll
+        for (int r = C - 1; r >= 0; r--)
+          {
+            const int h = 1 << r;
+#pragma unroll
+            for (int t = 0; t < T; t++)
+              if (!(t & h))
+                {
+                  const uint32_t a = y[t], bb = y[t + h];
+                  y[t] = rns_red (a + bb, p2);
+                  y[t + h] = rns_mont (a - bb + p2, __ldg (&w[h | (t & (h - 1))]),
+                                       p, pv);
+                }
+          }
+      else
+#pragma unroll
+        for (int r = 0; r < C; r++)
+          {
+            const int h = 1 << r;
+#pragma unroll
+            for (int t = 0; t < T; t++)
+              if (!(t & h))
+                {
+                  const uint32_t a = rns_red (y[t], p2);
+                  const uint32_t tt = rns_mont (y[t + h],
+                                                __ldg (&w[h | (t & (h - 1))]),
+                                                p, pv);
+                  y[t] = rns_red (a + tt, p2);
+                  y[t + h] = rns_red (a - tt + p2, p2);
+                }
+          }
+      if (!inv)
+#pragma unroll
+        for (int t = 0; t < T; t++)
+          if (PASS == 1 || t > 0)
+            y[t] = rns_mont (y[t], tw[ntt_brev (t, C)], p, pv);
+      if (f.sc != NULL)
+#pragma unroll
+        for (int t = 0; t < T; t++)
+          y[t] = ntt_scale (y[t], f, i, p);
+#pragma unroll
+      for (int t = 0; t < T; t++)
+        v[off (t)] = y[t];
+    }
+}
+
 /* four-step twiddle: entry t1 R2 + n2 of a row of length 2^lg (after the
    column pass t1 holds frequency k1 = bitrev (t1)) times w^(+-k1 n2), w of
    order 2^lg = w_max^(2^(K - lg)) */
 __global__ void
 k_twiddle (uint32_t *res, size_t rowlen, int rows, int P, int lg, int r1lg,
            int base, int K, const uint32_t *pr, const uint2 *tlo,
-           const uint2 *thi)
+           const uint2 *thi, int tw)
 {
+  /* TW > 0 (twisted, lg = K + TW): n2 rounded down to a multiple of 2^TW,
+     w^(k1 n2) = w_K^(k1 (n2 >> TW)) */
   for (int row = blockIdx.y; row < rows; row += gridDim.y)
   {
   const int i = row % P;
@@ -1793,7 +2205,7 @@ k_twiddle (uint32_t *res, size_t rowlen, int rows, int P, int lg, int r1lg,
       const uint32_t t1 = (uint32_t) (e >> base);
       const uint32_t n2 = (uint32_t) (e & ((1u << base) - 1));
       const uint32_t k1 = __brev (t1) >> (32 - r1lg);
-      const uint64_t ex = ((uint64_t) k1 * n2) << (K - lg);   /* < 2^K */
+      const uint64_t ex = ((uint64_t) k1 * (n2 >> tw)) << (K - lg + tw);
       const uint2 a = lo[ex & ((1u << base) - 1)];
       const uint2 b = hi[ex >> base];
       uint32_t y = rns_shoup (v[e], a.x, a.y, p);
@@ -1969,13 +2381,31 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
     mpz_mul_2exp (Bn, N, 1);
   else
     mpz_setbit (Bn, 32 * (size_t) R->nl);
-  int K;
-  for (K = lg_want; K >= 1; K--)
+  /* Twisted transforms (see the top) when there are too few primes of
+     order 2^lg_want: primes of a lower order K >= 8 (the four-step rows,
+     2^min (K, 14), must be k_ntt_rad's) with lg_want - K <= RNS_TWMAX,
+     enough of them for lg_want's convolutions.  GMPECM_RNS_TWIST=t
+     (development, tests): primes of order at most max (lg_want - t, 8)
+     even if there are enough of a higher one; GMPECM_RNS_TWIST=0: no
+     twisted transforms (the old limit). */
+  int K, KV = 0;
+  int kstart = lg_want, twok = 1;
+  {
+    const char *env = getenv ("GMPECM_RNS_TWIST");
+    if (env != NULL && atoi (env) > 0 && lg_want > 8)
+      kstart = std::max (lg_want - atoi (env), 8);
+    else if (env != NULL && atoi (env) <= 0)
+      twok = 0;
+  }
+  for (K = kstart; K >= 1; K--)
     {
+      const bool twist = K < lg_want && twok && K >= 8
+                         && lg_want - K <= RNS_TWMAX;
+      KV = twist ? lg_want : K;
       R->p.clear ();
       mpz_set_ui (Pm, 1);
       mpz_mul (T, Bn, Bn);
-      mpz_mul_2exp (T, T, K + 1);
+      mpz_mul_2exp (T, T, KV + 1);
       bool enough = false;
       for (uint32_t c = (RNS_PLIM - 2) >> K; c >= 1 && !enough; c--)
         {
@@ -1991,6 +2421,7 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
     }
   assert (K >= 1);
   R->K = K;
+  R->KV = KV;
   R->P = (int) R->p.size ();
   /* in-block transforms up to 2^14 (on an A10, 2^14 in a block is faster
      than four-step 2 x 2^13; the four-step rows stay 2^13) */
@@ -2002,12 +2433,21 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   std::vector<uint32_t> ws ((size_t) P << base, 0), wsi (ws.size (), 0);
   std::vector<uint2> tlo ((size_t) P << base), tloi (tlo.size ());
   std::vector<uint2> thi ((size_t) P << (K - base)), thii (thi.size ());
-  std::vector<uint2> sc ((size_t) P * (K + 1) * 2);
+  std::vector<uint2> sc ((size_t) P * (KV + 1) * 2);
+  const int ntw = KV - K;
+  std::vector<std::vector<uint32_t> > wsr (ntw + 1), wsir (ntw + 1);
+  for (int t = 1; t <= ntw; t++)
+    {
+      wsr[t].assign ((size_t) P << base, 0);
+      wsir[t].assign ((size_t) P << base, 0);
+    }
+  std::vector<uint32_t> twc ((size_t) P * (RNS_TWMAX + 1), 0);
   const int sl = std::min (base, 13);
-  const int ncol = std::max (0, std::min (K - sl, getenv ("GMPECM_RNS_NCOL")
-                                          ? atoi (getenv ("GMPECM_RNS_NCOL"))
-                                          : 5));
-  const int ntc = std::min (ncol, 3);
+  const int ncol = std::max (0, std::min (KV - sl, getenv ("GMPECM_RNS_NCOL")
+                                           ? atoi (getenv ("GMPECM_RNS_NCOL"))
+                                           : 5));
+  /* the tables need roots of order 2^(sl + c) (twisted: c <= K - sl) */
+  const int ntc = std::max (0, std::min (std::min (ncol, 3), K - sl));
   R->split = sl;
   R->ncol = ncol;
   R->ntc = ntc;
@@ -2037,7 +2477,20 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
               x = x * ws1 % p;
               y = y * wsi1 % p;
             }
+          /* twisted: index k rounded down to a multiple of 2^t */
+          for (int t = 1; t <= ntw; t++)
+            for (size_t k = 0; k < ((size_t) 1 << s); k++)
+              {
+                const size_t kr = k & ~(((size_t) 1 << t) - 1);
+                const size_t o = ((size_t) i << base) + ((size_t) 1 << s);
+                wsr[t][o + k] = ws[o + kr];
+                wsir[t][o + k] = wsi[o + kr];
+              }
         }
+      for (int t = 0; t <= RNS_TWMAX; t++)
+        twc[(size_t) i * (RNS_TWMAX + 1) + t]   /* 2^-2t 2^32 mod p */
+          = (uint32_t) mulmod64 (powmod64 ((p + 1) / 2, 2 * t, p),
+                                 (1ull << 32) % p, p);
       uint64_t x = 1, y = 1;
       for (size_t j = 0; j < ((size_t) 1 << base); j++)
         {
@@ -2071,11 +2524,11 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
             }
         }
       const uint64_t inv2 = (p + 1) / 2;
-      for (int lg = 0; lg <= K; lg++)
+      for (int lg = 0; lg <= KV; lg++)
         {
           const uint64_t f = powmod64 (inv2, lg, p);
-          sc[((size_t) i * (K + 1) + lg) * 2] = shoup_pair ((uint32_t) f, p);
-          sc[((size_t) i * (K + 1) + lg) * 2 + 1]
+          sc[((size_t) i * (KV + 1) + lg) * 2] = shoup_pair ((uint32_t) f, p);
+          sc[((size_t) i * (KV + 1) + lg) * 2 + 1]
             = shoup_pair ((uint32_t) (f * r32 % p), p);
         }
     }
@@ -2132,12 +2585,18 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   R->d_tc = ntc > 0 ? upload (R, tc) : NULL;
   R->d_tci = ntc > 0 ? upload (R, tci) : NULL;
   R->d_sc = upload (R, sc);
+  for (int t = 0; t <= RNS_TWMAX; t++)
+    {
+      R->d_wsr[t] = t >= 1 && t <= ntw ? upload (R, wsr[t]) : NULL;
+      R->d_wsir[t] = t >= 1 && t <= ntw ? upload (R, wsir[t]) : NULL;
+    }
+  R->d_tw = upload (R, twc);
   {
     std::vector<uint2> sct (sc.size ());
     for (int i = 0; i < P; i++)
-      for (size_t j = 0; j < (size_t) (K + 1) * 2; j++)
+      for (size_t j = 0; j < (size_t) (KV + 1) * 2; j++)
         {
-          const size_t e = (size_t) i * (K + 1) * 2 + j;
+          const size_t e = (size_t) i * (KV + 1) * 2 + j;
           sct[e] = shoup_pair ((uint32_t) mulmod64 (sc[e].x, minv[i].x,
                                                     R->p[i]), R->p[i]);
         }
@@ -2220,7 +2679,8 @@ gpu_rns_destroy (gpu_rns *R)
 
 int gpu_rns_primes (const gpu_rns *R) { return R->P; }
 const uint32_t *gpu_rns_dev_N (const gpu_rns *R) { return R->d_N; }
-int gpu_rns_lg (const gpu_rns *R) { return R->K; }
+int gpu_rns_lg (const gpu_rns *R) { return R->KV; }
+int gpu_rns_native_lg (const gpu_rns *R) { return R->K; }
 int gpu_rns_limbs (const gpu_rns *R) { return R->nl; }
 
 /* grid y for a loop over N items */
@@ -2489,8 +2949,11 @@ to_z_t (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res,
 static void
 ntt_sub (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int mlg,
          size_t nsub, size_t qstep, size_t stride, int inv,
-         ntt_fuse f = ntt_fuse ())
+         ntt_fuse f = ntt_fuse (), const uint32_t *wt = NULL)
 {
+  /* WT: a twisted transform's rounded table (d_wsr / d_wsir), every
+     twiddle loaded from it */
+  assert (wt == NULL || mlg > 7);
   /* the fused work must have a kernel that does it (see below) */
   assert ((f.tlo == NULL || mlg <= 7)
           && (f.sc == NULL || mlg >= 1));
@@ -2518,17 +2981,37 @@ ntt_sub (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int mlg,
       const int rpb = th >= 128 ? 1 : 128 / th;
       dim3 grid ((unsigned) nsub, gy ((rows + rpb - 1) / rpb));
       const size_t smem = (size_t) m * 4 * rpb;
-      static size_t smem_set = 0;
-      if (smem > 48 * 1024 && smem > smem_set)
+      /* the kernel: 0 ordinary, twisted -1 (TAB) or T (TAB and the
+         products of f.mulb) */
+      const int kt = wt == NULL ? 0 : f.mulb != NULL ? f.tlg : -1;
+      static size_t smem_set[6] = { 0, 0, 0, 0, 0, 0 };
+      if (smem > 48 * 1024 && smem > smem_set[kt + 1])
         {
-          CUDA_CHECK (cudaFuncSetAttribute (k_ntt_rad,
-                      cudaFuncAttributeMaxDynamicSharedMemorySize,
-                      (int) smem));
-          smem_set = smem;
+#define NTT_RAD_ATTR(TW) \
+  case TW:                                                                   \
+    CUDA_CHECK (cudaFuncSetAttribute (k_ntt_rad<TW>,                         \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));   \
+    break
+          switch (kt)
+            {
+            NTT_RAD_ATTR (0); NTT_RAD_ATTR (-1); NTT_RAD_ATTR (1);
+            NTT_RAD_ATTR (2); NTT_RAD_ATTR (3); NTT_RAD_ATTR (4);
+            }
+#undef NTT_RAD_ATTR
+          smem_set[kt + 1] = smem;
         }
-      k_ntt_rad<<<grid, dim3 (th, rpb), smem>>> (
-          res, rowlen, rows, R->P, mlg, qstep, stride, R->base, R->d_p,
-          R->d_pinv, inv ? R->d_wsi : R->d_ws, inv, f);
+#define NTT_RAD(TW) \
+  case TW:                                                                   \
+    k_ntt_rad<TW><<<grid, dim3 (th, rpb), smem>>> (                          \
+        res, rowlen, rows, R->P, mlg, qstep, stride, R->base, R->d_p,        \
+        R->d_pinv, wt != NULL ? wt : inv ? R->d_wsi : R->d_ws, inv, f);      \
+    break
+      switch (kt)
+        {
+        NTT_RAD (0); NTT_RAD (-1); NTT_RAD (1); NTT_RAD (2); NTT_RAD (3);
+        NTT_RAD (4);
+        }
+#undef NTT_RAD
       CUDA_CHECK (cudaGetLastError ());
       return;
     }
@@ -2548,7 +3031,8 @@ ntt_sub (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int mlg,
   k_ntt_sub<<<grid, th, (size_t) 4 << mlg>>> (res, rowlen, rows, R->P, mlg,
                                               qstep, stride, R->base, R->d_p,
                                               R->d_pinv,
-                                              inv ? R->d_wsi : R->d_ws, inv);
+                                              wt != NULL ? wt
+                                              : inv ? R->d_wsi : R->d_ws, inv);
   CUDA_CHECK (cudaGetLastError ());
 }
 
@@ -2606,6 +3090,84 @@ ntt_first_ok ()
   return ok;
 }
 
+static int ntt_split (const gpu_rns *R, int lg);
+
+/* length 2^lg's columns by k_ntt_c6: the rows' length 2^split (2^13, or
+   2^14 = 2^base for 2^24) if so, else 0: 2^8 .. 2^10 columns
+   (GMPECM_RNS_C6MIN=c: from 2^c, c >= 6, instead of k_ntt_small's 2^6,
+   2^7 fused; development); GMPECM_RNS_OLDLONG: never (rows of 2^base,
+   columns by ntt_sub and a twiddle pass, as before them) */
+static int
+ntt_c6 (const gpu_rns *R, int lg)
+{
+  static int old = -1;
+  if (old < 0)
+    old = getenv ("GMPECM_RNS_OLDLONG") != NULL
+          || getenv ("GMPECM_RNS_RADIX2") != NULL;
+  static int cmin = -1;
+  if (cmin < 0)
+    cmin = getenv ("GMPECM_RNS_C6MIN") != NULL
+           ? std::max (6, atoi (getenv ("GMPECM_RNS_C6MIN"))) : 8;
+  if (old || lg <= R->base)
+    return 0;
+  for (int sl = std::min (R->base, 13); sl <= R->base; sl++)
+    {
+      const int c = lg - sl;
+      if (c >= cmin && c <= 10 && R->K >= c)
+        return sl;
+    }
+  return 0;
+}
+
+static void
+ntt_c6_pass (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int sl,
+             int c, int pass, int inv, const ntt_fuse &f)
+{
+  const int c1 = c / 2, c2 = c - c1;
+  const unsigned blocks
+    = flat_blocks ((size_t) rows << (sl + (pass == 0 ? c2 : c1)));
+  const uint32_t *ws = inv ? R->d_wsi : R->d_ws;
+#define NTT_C6(C, PS) \
+  k_ntt_c6<C, PS><<<blocks, 256>>> (res, rowlen, rows, R->P, R->base, sl,   \
+                                    c1, c2, R->d_p, R->d_pinv, ws, inv, f)
+  if (pass == 0)
+    {
+      if (c1 == 3)
+        NTT_C6 (3, 0);
+      else if (c1 == 4)
+        NTT_C6 (4, 0);
+      else
+        NTT_C6 (5, 0);
+    }
+  else
+    {
+      if (c2 == 3)
+        NTT_C6 (3, 1);
+      else if (c2 == 4)
+        NTT_C6 (4, 1);
+      else
+        NTT_C6 (5, 1);
+    }
+#undef NTT_C6
+  CUDA_CHECK (cudaGetLastError ());
+}
+
+/* k_mul_tw's and tw_load's arguments for length 2^lg */
+static tw_args
+tw_make (const gpu_rns *R, int lg)
+{
+  tw_args g;
+  g.tlo = R->d_tlo;
+  g.thi = R->d_thi;
+  g.rr = R->d_rr;
+  g.twc = R->d_tw;
+  g.K = R->K;
+  g.base = R->base;
+  g.split = ntt_split (R, lg);
+  g.r1lg = lg - g.split;
+  return g;
+}
+
 static void
 ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
         int inv, int nmul, const ntt_fuse *first, bool cols_only = false,
@@ -2613,8 +3175,12 @@ ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
 {
   if (sct == NULL)
     sct = R->d_sc;
-  assert (lg <= R->K && rows % R->P == 0);
+  assert (lg <= R->KV && rows % R->P == 0);
   assert (first == NULL || ntt_first_ok ());
+  /* twisted (lg above the primes' K): rows with the rounded tables, the
+     four-step twiddle rounded, the product in an inverse's first pass
+     k_mul_tw's */
+  const int tw = lg > R->K ? lg - R->K : 0;
   ntt_fuse fx = ntt_fuse ();
   if (first != NULL)
     {
@@ -2635,6 +3201,7 @@ ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
   const bool fuse = getenv ("GMPECM_RNS_RADIX2") == NULL;
   ntt_fuse fs = ntt_fuse ();
   fs.K = R->K;
+  fs.KS = R->KV;
   fs.lg = lg;
   fs.nmul = nmul;
   if (inv && fuse && lg >= 1)
@@ -2657,18 +3224,58 @@ ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
          twiddle in the column pass, if the columns are short enough for
          k_ntt_small; else (and in the radix-2 fallback) rows of 2^base
          and a twiddle pass */
-      const bool ftw = fuse && lg - std::min (base, 13) <= 7;
-      const int split = ftw ? std::min (base, 13) : base;
+      const int c6 = ntt_c6 (R, lg);
+      const bool ftw = fuse && lg - std::min (base, 13) <= 7 && !c6;
+      const int split = c6 ? c6 : ftw ? std::min (base, 13) : base;
       const int r1lg = lg - split;
       const size_t R1 = (size_t) 1 << r1lg, R2 = (size_t) 1 << split;
       ntt_fuse ft = fs;
       ft.r1lg = r1lg;
+      ft.tw = tw;
+      /* the twisted rows passes */
+      ntt_fuse fr = ntt_fuse ();
+      if (tw)
+        {
+          fr.tlg = fx.tlg = tw;
+          fr.wz = R->d_ws;
+          fx.wz = R->d_wsi;
+          fx.twa = tw_make (R, lg);
+        }
       if (ftw)
         {
           ft.tlo = inv ? R->d_tloi : R->d_tlo;
           ft.thi = inv ? R->d_thii : R->d_thi;
         }
-      if (!inv)
+      if (c6)
+        {
+          /* long columns in two passes (k_ntt_c6) */
+          ft.tlo = inv ? R->d_tloi : R->d_tlo;
+          ft.thi = inv ? R->d_thii : R->d_thi;
+          ft.rr = R->d_rr;
+          ntt_fuse fa = ft, fb = ft;
+          fb.sc = NULL;
+          if (!inv)
+            {
+              fa.zon = fx.zon;
+              fa.nz = fx.nz;
+              fa.one_at = fx.one_at;
+              fa.sc = NULL;
+              ntt_c6_pass (R, res, rowlen, rows, split, r1lg, 0, 0, fa);
+              ntt_c6_pass (R, res, rowlen, rows, split, r1lg, 1, 0, fb);
+              if (!cols_only)
+                ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 0, fr,
+                         tw ? R->d_wsr[tw] : NULL);                 /* rows */
+            }
+          else
+            {
+              if (!cols_only)
+                ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 1, fx,
+                         tw ? R->d_wsir[tw] : NULL);
+              ntt_c6_pass (R, res, rowlen, rows, split, r1lg, 1, 1, fb);
+              ntt_c6_pass (R, res, rowlen, rows, split, r1lg, 0, 1, fa);
+            }
+        }
+      else if (!inv)
         {
           ntt_fuse fc = ft;
           fc.zon = fx.zon;
@@ -2679,21 +3286,23 @@ ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
             {
               k_twiddle<<<dim3 (gx (len), gy (rows)), 256>>> (
                   res, rowlen, rows, R->P, lg, r1lg, base, R->K, R->d_p,
-                  R->d_tlo, R->d_thi);
+                  R->d_tlo, R->d_thi, tw);
               CUDA_CHECK (cudaGetLastError ());
             }
           if (!cols_only)
-            ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 0);    /* rows */
+            ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 0, fr,
+                     tw ? R->d_wsr[tw] : NULL);                     /* rows */
         }
       else
         {
           if (!cols_only)
-            ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 1, fx);
+            ntt_sub (R, res, rowlen, rows, split, R1, R2, 1, 1, fx,
+                     tw ? R->d_wsir[tw] : NULL);
           if (!cols_only && !ftw)
             {
               k_twiddle<<<dim3 (gx (len), gy (rows)), 256>>> (
                   res, rowlen, rows, R->P, lg, r1lg, base, R->K, R->d_p,
-                  R->d_tloi, R->d_thii);
+                  R->d_tloi, R->d_thii, tw);
               CUDA_CHECK (cudaGetLastError ());
             }
           ntt_cols (R, res, rowlen, rows, r1lg, R2, 1, ft);
@@ -2702,7 +3311,7 @@ ntt_ex (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
   if (inv && fs.sc == NULL)
     {
       k_scale<<<flat_blocks ((size_t) rows << lg), 256>>> (
-          res, rowlen, rows, R->P, lg, R->K, nmul, R->d_p, sct);
+          res, rowlen, rows, R->P, lg, R->KV, nmul, R->d_p, sct);
       CUDA_CHECK (cudaGetLastError ());
     }
   rp_end (RP_NTT);
@@ -2715,6 +3324,18 @@ gpu_rns_ntt (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
   ntt_ex (R, res, rowlen, rows, lg, inv, nmul, NULL);
 }
 
+/* the four-step rows' length 2^split of ntt_ex for length 2^lg (lg >
+   base): rows of 2^13 with the twiddle in the column pass if the columns
+   are short enough, else rows of 2^base */
+static int
+ntt_split (const gpu_rns *R, int lg)
+{
+  const bool fuse = getenv ("GMPECM_RNS_RADIX2") == NULL;
+  const int c6 = ntt_c6 (R, lg);
+  return c6 ? c6 : fuse && lg - std::min (R->base, 13) <= 7
+                   ? std::min (R->base, 13) : R->base;
+}
+
 static void
 rns_mul (gpu_rns *R, uint32_t *r, const uint32_t *a, const uint32_t *b,
          size_t rowlen, int rows, size_t len, int share)
@@ -2725,6 +3346,24 @@ rns_mul (gpu_rns *R, uint32_t *r, const uint32_t *a, const uint32_t *b,
   assert (((size_t) 1 << lg) == len);
   rns_prof.lg = lg;
   rp_begin ();
+  if (lg > R->K)
+    {
+      /* twisted transforms: their own product */
+      const int tw = lg - R->K;
+      const unsigned nb = flat_blocks ((size_t) rows << R->K);
+#define MUL_TW(T) \
+  case T:                                                                    \
+    k_mul_tw<T><<<nb, 256>>> (r, a, b, rowlen, rows, R->P, lg, share,       \
+                              R->d_p, R->d_pinv, tw_make (R, lg));           \
+    break
+      switch (tw)
+        {
+        MUL_TW (1); MUL_TW (2); MUL_TW (3); MUL_TW (4);
+        default: assert (0);
+        }
+#undef MUL_TW
+    }
+  else
   k_mul<<<flat_blocks ((size_t) rows << lg), 256>>> (r, a, b, rowlen, rows,
                                                      R->P, lg, share, R->d_p,
                                                      R->d_pinv);
@@ -2776,7 +3415,7 @@ conv_fused (gpu_rns *R, int mode, int lg, int rows, cf_args g)
   const size_t smem = (size_t) m * 4 * rpb;
   assert (smem <= 48 * 1024);
   g.sc = R->d_sct;
-  g.K = R->K;
+  g.K = R->KV;                      /* g.K: SC's rows of K + 1 */
   if (g.segs == 0)
     {
       g.segs = 1;
@@ -2865,7 +3504,7 @@ seg_ok (const gpu_rns *R, int lg)
   if (on < 0)
     on = getenv ("GMPECM_RNS_SEG") != NULL;
   return on && cf_ok (R, 13) && ntt_first_ok () && R->base >= 13
-         && lg > R->base && lg - 13 <= 7;
+         && lg > R->base && lg - 13 <= 7 && lg <= R->K;
 }
 
 static void
@@ -2922,7 +3561,7 @@ gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
                    const uint32_t *bprep, int share, int lg, int batch,
                    const gpu_rns_add *add)
 {
-  assert (lg <= R->K && share >= 1);
+  assert (lg <= R->KV && share >= 1);
   const size_t len = (size_t) 1 << lg;
   assert (na <= len && o0 + oc <= len);
   const int rows = batch * R->P;
@@ -2961,7 +3600,7 @@ gpu_rns_conv (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
               const uint32_t *a, size_t sa, size_t na, const uint32_t *b,
               size_t sb, size_t nb, const uint32_t *bprep, int lg, int batch)
 {
-  assert (lg <= R->K);
+  assert (lg <= R->KV);
   const size_t len = (size_t) 1 << lg;
   if (bprep != NULL)
     {
@@ -3027,7 +3666,7 @@ gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc, const uint32_t *a,
   int lg = 0;
   while (((size_t) 1 << lg) < 2 * d)
     lg++;
-  assert (((size_t) 1 << lg) == 2 * d && lg <= R->K);
+  assert (((size_t) 1 << lg) == 2 * d && lg <= R->KV);
   const size_t len = 2 * d;
   const int rows = batch * R->P;
   if (cf_ok (R, lg))
@@ -3089,6 +3728,7 @@ gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc, const uint32_t *a,
 static const uint32_t *
 negmap (gpu_rns *R, int lg)
 {
+  assert (lg <= R->K);
   if ((int) R->d_negmap.size () <= lg)
     R->d_negmap.resize (lg + 1, NULL);
   if (R->d_negmap[lg] != NULL)
@@ -3117,9 +3757,7 @@ negmap (gpu_rns *R, int lg)
       {
         /* the designed order: f (e), and its inverse */
         const int base = R->base;
-        const bool ftw = getenv ("GMPECM_RNS_RADIX2") == NULL
-                         && lg - std::min (base, 13) <= 7;
-        const int sl = lg <= base ? lg : ftw ? std::min (base, 13) : base;
+        const int sl = lg <= base ? lg : ntt_split (R, lg);
         const int r1 = lg - sl;
         auto brev = [] (uint32_t v, int bits) -> uint32_t
           {
@@ -3224,6 +3862,7 @@ gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
   int lg = 0;
   while (((size_t) 1 << lg) < 2 * d)
     lg++;
+  /* not for twisted lengths (no negmap: gpu_rns_native_lg) */
   assert (((size_t) 1 << lg) == 2 * d && lg <= R->K && oc <= d);
   const size_t len = 2 * d;
   const int rows = 2 * nodes * R->P;

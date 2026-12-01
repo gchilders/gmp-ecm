@@ -35,12 +35,10 @@ extern "C" {
    power of 2: GMP-ECM's parameters with use_ntt). */
 int gpu_ecm_stage2_poly_supported (const mpz_t N, unsigned long dF);
 
-/* Device memory it needs (an estimate, on the high side). */
-double gpu_ecm_stage2_poly_mem (const mpz_t N, unsigned long dF);
-
-/* The largest power of 2 dF' <= DF for which it can run in the free device
-   memory, or 0. */
-unsigned long gpu_ecm_stage2_poly_fit (const mpz_t N, unsigned long dF);
+/* The largest power of 2 dF' <= DF for which it can run (one curve at a
+   time, the Brent-Suyama degree S) in the free device memory, or 0. */
+unsigned long gpu_ecm_stage2_poly_fit (const mpz_t N, unsigned long dF,
+                                       int S);
 
 /* GMP-ECM's stage 2 (stage2.c, the same polynomials and values) for
    CURVES curves of N: curve i has the Montgomery A of As[i] and the stage 1

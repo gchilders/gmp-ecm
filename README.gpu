@@ -92,7 +92,12 @@ the same numbers as its step 2 on the CPU: the same "Product of G(f_i)" at
 GMP-ECM's default B2 and the GPU's own default Brent-Suyama polynomial (see
 below), for inputs up to 98300 bits.  It always uses the parameters of GMP-ECM's NTT
 step 2 (dF a power of 2), lowered if needed to fit the GPU memory; to compare
-with the CPU above 1920 bits, give the CPU run "-ntt".
+with the CPU above 1920 bits, give the CPU run "-ntt".  The largest dF is set
+by the GPU memory alone up to dF = 2^22 at 1020 bits (2^23 below about 820
+bits): longer products than the NTT primes below 2^30 allow are done with
+twisted transforms at the same cost per coefficient (gpu_rns.cu; with -v the
+"GPU stage 2: polynomial continuation" line says so, and a lowered dF says
+whether the memory or this limit lowered it).
 
 Above 98300 bits, or without enough GPU memory, step 2 is a baby-step
 giant-step prime continuation on the GPU instead; "-gpubsgs" asks for it at
