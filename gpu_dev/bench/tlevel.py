@@ -26,18 +26,25 @@ Usage:
                                    several, ratios to the first over the
                                    common cells
   tlevel.py --measure LABEL [--param P] [--extra "FLAGS"] [--b2 EXPR]
-            [--smode cpu|gpu]      run bench.py (results/LABEL.tsv) with
-                                   these overrides (PARAM, EXTRA, B2, SMODE
-                                   of bench.py; QUICK, SIZES, LEVELS, REPS,
-                                   S2REPS, GPU_LOCK pass through), then
+            [--smode cpu|gpu] [--b2mode cpu|gpu]
+                                   run bench.py (results/LABEL.tsv) with
+                                   these overrides (PARAM, EXTRA, B2, SMODE,
+                                   B2MODE of bench.py; QUICK, SIZES, LEVELS,
+                                   REPS, S2REPS, GPU_LOCK pass through), then
                                    evaluate it.  Without --param / --smode
                                    (or PARAM / SMODE in the environment) it
-                                   measures the -gpu defaults: -param 4 and
-                                   the GPU's own S (PARAM=4 SMODE=gpu).
-                                   The defaults before: --param 2 (with
-                                   --smode gpu, the default here); the
-                                   primary bench's computation (-param 3,
-                                   the CPU's S): --param 3 --smode cpu
+                                   measures the -gpu defaults: -param 4,
+                                   the GPU's own S and the GPU's own B2
+                                   rule (PARAM=4 SMODE=gpu, B2MODE follows
+                                   SMODE).  The defaults before: --b2mode
+                                   cpu (GMP-ECM's default B2, entry I);
+                                   --param 2 --b2mode cpu; the primary
+                                   bench's computation (-param 3, the CPU's
+                                   S and B2): --param 3 --smode cpu
+                                   Cells of the recommended B1 values
+                                   (LEVELS="7.8e6 2.4e7 6e7 1.7e8 4.4e8")
+                                   get the target digits and weights of
+                                   their level (40 .. 60 digits)
   tlevel.py --validate [SIZE:B1:PARAM ...]
                                    check the model against the "Expected
                                    number of curves" table that a CPU
@@ -63,6 +70,12 @@ SIZE_W = {60: 0.03, 100: 0.07, 155: 0.15, 200: 0.20, 250: 0.20, 270: 0.15,
           300: 0.20}
 LEVEL_W = {3e6: 0.1, 11e6: 0.25, 43e6: 0.3, 110e6: 0.25, 260e6: 0.1}
 DIGITS = {3e6: 40, 11e6: 45, 43e6: 50, 110e6: 55, 260e6: 60}
+# the recommended B1 per level for this GPU path (README.gpu, PERF_LOG.md
+# entry I): the same target digits, the weight of their level
+REC_B1 = {7.8e6: 3e6, 2.4e7: 11e6, 6e7: 43e6, 1.7e8: 110e6, 4.4e8: 260e6}
+for _b1, _std in REC_B1.items():
+    LEVEL_W[_b1] = LEVEL_W[_std]
+    DIGITS[_b1] = DIGITS[_std]
 
 
 def choose_S(b2len):
@@ -301,7 +314,7 @@ def main():
         while i < len(a):
             opt, val = a[i], a[i + 1]
             key = {"--param": "PARAM", "--extra": "EXTRA", "--b2": "B2",
-                   "--smode": "SMODE"}[opt]
+                   "--smode": "SMODE", "--b2mode": "B2MODE"}[opt]
             env[key] = val
             i += 2
         subprocess.check_call([sys.executable, os.path.join(HERE, "bench.py"),

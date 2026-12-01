@@ -13,16 +13,19 @@
 # MODES (default "new p2 old"): each cell is checked in each mode
 #   new  the -gpu defaults: -param 4 curves (Edwards stage 1 on the GPU;
 #        bench.py's sigma 4:1000 save, the Montgomery x of the Edwards
-#        result) and the GPU's own default Brent-Suyama degree S; the CPU
-#        run is given the S that the GPU run printed and takes the residues
-#        as Montgomery curves (ecm.c's -param 4).  "edw" is the same mode.
-#   p2   the -gpu defaults before -param 4 (an explicit -param 2 now):
-#        -param 2 curves (sigma 2:1000) and the GPU's own S, as "new"
-#   old  the defaults before those: -param 3 curves (sigma 3:1000) and the
-#        CPU's choice of S (choose_S); the GPU run is given the S that the
-#        CPU run printed
+#        result), the GPU's own default Brent-Suyama degree S and its own
+#        default B2 (PERF_LOG.md entry I); the CPU run is given the S, the
+#        B2 and the -k that the GPU run printed and takes the residues as
+#        Montgomery curves (ecm.c's -param 4).  "edw" is the same mode.
+#   p2   -param 2 curves (sigma 2:1000) with the GPU's own S and B2, as
+#        "new" (the -gpu defaults before -param 4, but for the B2 rule)
+#   old  the original defaults: -param 3 curves (sigma 3:1000), the CPU's
+#        choice of S (choose_S) and GMP-ECM's default B2; the GPU run is
+#        given the S that the CPU run printed and GMPECM_GPU_B2=cpu
+#        (GMP-ECM's default B2 instead of the GPU's)
 # EXTRA: more ecm options for both runs (e.g. "-dickson 3"); an S given
-# there is used by both runs in either mode.
+# there is used by both runs in either mode.  (A -k there makes the GPU
+# keep GMP-ECM's default B2, which the CPU run then gets as well.)
 # TWIST=t: the GPU runs with GMPECM_RNS_TWIST=t, the twisted transforms of
 # gpu_rns.cu forced (NTT primes of order 2^max (lg - t, 8) for transforms
 # of 2^lg = 2 dF, the longer ones twisted) where the ordinary ones would
@@ -33,6 +36,8 @@
 # (B2 3e13); 300 digits at dF 2^20 needs ~8 GB for one curve.  Also 60
 # digits dF 2^21 and 155 digits dF 2^20, which have enough primes (not
 # twisted) but use the long transforms' column passes (k_ntt_c6).
+# A cell's B2 is given to both runs as it is (no rule, no -k); without
+# one the CPU gets the B2 and -k the GPU printed (new / p2).
 set -e
 cd "$(dirname "$0")/.."
 ECM=${ECM:-./ecm}
@@ -45,6 +50,13 @@ cells="$*"
 lock=""
 [ -n "$LOCK" ] && lock="flock $LOCK"
 [ -n "$TWIST" ] && lock="env GMPECM_RNS_TWIST=$TWIST $lock"
+# the B2 an ecm -v run printed, and the k of a GPU run ("dF=..., k=...")
+b2of () {
+  sed -n -e 's/.*Using B1=[0-9-]*, B2=\([0-9]*\),.*/\1/p' "$1" | head -n 1
+}
+kof () {
+  sed -n -e 's/.*dF=[0-9]*, k=\([0-9]*\),.*/\1/p' "$1" | head -n 1
+}
 # the S an ecm -v run printed ("polynomial x^n" / "Dickson(n)") as a flag
 sflag () {
   sed -n -e 's/.*Using B1=.*polynomial x^\([0-9]*\).*/-power \1/p' \
@@ -81,21 +93,32 @@ with open(src) as fi, open('$f', 'w') as fo:
       $lock $ECM -gpu $EXTRA -v -v -v -resume $f $B1 $B2 > $tmp/gout || true
       s=""
       [ -z "$given" ] && s=$(sflag $tmp/gout)
-      $ECM -cpustage2 $EXTRA $s -v -v -v -v -resume $f $B1 $B2 > $tmp/cout || true
+      b2=$B2
+      b2k=""
+      if [ -z "$B2" ]; then
+        b2=$(b2of $tmp/gout)
+        k=$(kof $tmp/gout)
+        [ -n "$b2" ] && [ -n "$k" ] && b2k="-k $k"
+      fi
+      $ECM -cpustage2 $EXTRA $s $b2k -v -v -v -v -resume $f $B1 $b2 > $tmp/cout || true
     else
       $ECM -cpustage2 $EXTRA -v -v -v -v -resume $f $B1 $B2 > $tmp/cout || true
       s=$(sflag $tmp/cout)
-      $lock $ECM -gpu $EXTRA $s -v -v -v -resume $f $B1 $B2 > $tmp/gout || true
+      b2k="GMPECM_GPU_B2=cpu"
+      $lock env GMPECM_GPU_B2=cpu $ECM -gpu $EXTRA $s -v -v -v -resume $f $B1 $B2 > $tmp/gout || true
     fi
+    gb2=$(b2of $tmp/gout)
+    cb2=$(b2of $tmp/cout)
     grep "Product of G" $tmp/gout > $tmp/g || true
     grep "Product of G" $tmp/cout > $tmp/c || true
     gp=$(grep -c "sigma=$param:" $tmp/gout || true)
     if [ "$(grep -c . $tmp/g)" = "$n" ] && cmp -s $tmp/g $tmp/c \
-       && [ "$gp" -ge 1 ] && { [ -n "$given" ] || [ -n "$s" ]; }; then
+       && [ "$gp" -ge 1 ] && { [ -n "$given" ] || [ -n "$s" ]; } \
+       && [ -n "$gb2" ] && [ "$gb2" = "$cb2" ]; then
       tw=$(sed -n 's/.*polynomial continuation, \(dF=[0-9]*\).*(of order \(2^[0-9]*\).*/\1, twisted above \2/p; s/.*polynomial continuation, \(dF=[0-9]*\),.*/\1/p' $tmp/gout | head -n 1)
-      echo "ok   $mode c$d B1=$b1${B2:+ B2=$b2} ($n curves, -param $param ${s:-$EXTRA}; $tw)"
+      echo "ok   $mode c$d B1=$b1 ($n curves, -param $param ${s:-$EXTRA}, B2=$gb2 $b2k; $tw)"
     else
-      echo "FAIL $mode c$d B1=$b1: GPU $(grep -c . $tmp/g) values, CPU $(grep -c . $tmp/c) (S flag '$s')"
+      echo "FAIL $mode c$d B1=$b1: GPU $(grep -c . $tmp/g) values, CPU $(grep -c . $tmp/c) (S flag '$s', B2 GPU '$gb2' CPU '$cb2')"
       rc=1
     fi
   done

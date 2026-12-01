@@ -325,7 +325,10 @@ def check_planted_file(name, param):
             args.append(b1)
             if step == "1":
                 args.append("0")
-            out = ecm(args, n + "\n")
+            # the factors were planted for GMP-ECM's default B2 (find_planted
+            # .py), which GMPECM_GPU_B2=cpu keeps (the GPU's own default B2,
+            # PERF_LOG.md entry I, can be smaller)
+            out = ecm(args, n + "\n", env={"GMPECM_GPU_B2": "cpu"})
             pat = (r"GPU: factor %s found in Step %s with curve \d+ "
                    r"\(-sigma %d:%s\)" % (p, step, param, sigma))
             ok = re.search(pat, out) is not None
@@ -473,7 +476,8 @@ def check_special_planted():
             args.append(b1)
             if step == "1":
                 args.append("0")
-            out = ecm(args, n + "\n")
+            # planted for GMP-ECM's default B2, as check_planted_file
+            out = ecm(args, n + "\n", env={"GMPECM_GPU_B2": "cpu"})
             pat = (r"GPU: factor %s found in Step %s with curve \d+ "
                    r"\(-sigma 4:%s\)" % (p, step, sigma))
             ok = (re.search(pat, out) is not None

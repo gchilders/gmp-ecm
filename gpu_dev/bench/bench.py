@@ -42,6 +42,13 @@ Usage: bench.py LABEL  (environment: ECM, QUICK, SIZES, LEVELS, REPS,
          is what -gpu used before it got its own default, so the primary
          bench measures the same computation as before; "gpu" leaves S to
          the binary (its default; what tlevel.py --measure runs by default)
+  B2MODE default B2 of the polynomial stage 2 when B2 / EXTRA give none:
+         "cpu" GMP-ECM's default (GMPECM_GPU_B2=cpu for every run: the B2,
+         dF, k the GPU used before it got its own B2 rule, PERF_LOG.md
+         entry I), "gpu" the binary's own default (the GPU's B2 rule).
+         Default: the value of SMODE, so the primary bench (SMODE cpu)
+         measures the same computation as before and tlevel.py --measure
+         (SMODE gpu) the -gpu defaults
 The default (none of the three set, SMODE cpu) is the primary benchmark.  The
 per-cell parameters that set the success probability (param, B2, dF, k,
 the flags; S only for the BSGS path, tlevel.py derives the polynomial
@@ -68,6 +75,14 @@ B2EXPR = os.environ.get("B2", "")
 SMODE = os.environ.get("SMODE", "cpu")
 if SMODE not in ("cpu", "gpu"):
     raise SystemExit("SMODE must be cpu or gpu")
+B2MODE = os.environ.get("B2MODE", SMODE)
+if B2MODE not in ("cpu", "gpu"):
+    raise SystemExit("B2MODE must be cpu or gpu")
+if B2MODE == "cpu":
+    # every ecm run (subprocesses inherit it): GMP-ECM's default B2
+    os.environ["GMPECM_GPU_B2"] = "cpu"
+else:
+    os.environ.pop("GMPECM_GPU_B2", None)
 EXTRA_HAS_S = "-power" in EXTRA or "-dickson" in EXTRA
 # save files of other parametrizations or flags get their own names
 TAG = "" if PARAM == 3 else ".p%d" % PARAM
@@ -210,7 +225,9 @@ RE_BMAX = re.compile(r"GPU stage 2: .* at most (\d+) curves")
 RE_PARAM = re.compile(r"sigma=(\d):")
 RE_EXP = re.compile(r"Expected number of curves to find a factor of n digits "
                     r"\(assuming one exists\):\n(.*)\n(.*)\n")
-DIGITS = {3e6: 40, 11e6: 45, 43e6: 50, 110e6: 55, 260e6: 60}
+DIGITS = {3e6: 40, 11e6: 45, 43e6: 50, 110e6: 55, 260e6: 60,
+          # the recommended B1 per level (README.gpu, PERF_LOG.md entry I)
+          7.8e6: 40, 2.4e7: 45, 6e7: 50, 1.7e8: 55, 4.4e8: 60}
 C_DEFAULT = {3e6: 32, 11e6: 16, 43e6: 8, 110e6: 4, 260e6: 2}
 
 
@@ -421,7 +438,9 @@ def main():
                         exp_curves_gpu=r.get("exp_curves_gpu"),
                         flags=" ".join(EXTRA + s_flags(d, b1)
                                        + (["B2=" + B2EXPR]
-                                          if B2EXPR else [])),
+                                          if B2EXPR else [])
+                                       + (["B2MODE=cpu"]
+                                          if B2MODE == "cpu" else [])),
                         s2_path=r["path"], s2_note=r.get("note", ""),
                         s1_kernel_ms=a["ms_per_bit"] * bits / a["curves"],
                         s1_host_ms=(a["host_ms"] + prep_ms) / a["curves"])
