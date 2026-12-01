@@ -1,0 +1,3 @@
+# label=K_c250_old_r2 git=c940b0c+dirty quick=0 reps=3 s2reps=3 headline_curves_per_s=nan elapsed_s=93 noise_med=0.0041 noise_max=0.0078
+size	b1	B2	curves	shape	s1_ms	s2_ms	total_ms	curves_per_s	s1_share	s2_share	s1_kernel_ms	s1_host_ms	s2_path	dF	k	sub	peak_mb	s2_note	S	param	flags	exp_curves_gpu
+250	8.5e+08	25427811509116	11776		4632.95	1398.75	6031.7	0.165791	0.7681	0.2319	4630.98	1.97214	poly	524288	8	1	12121		-6	4	-k 8 B2=2.54e13	65798

@@ -891,9 +891,14 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
           && params->maxmem == 0.
           && !(b2env != NULL && strcmp (b2env, "cpu") == 0))
         {
-          /* -6: the largest Brent-Suyama degree the GPU's rule picks, so
-             the cap holds whatever B2 the rule then chooses */
-          unsigned long cap = gpu_ecm_stage2_poly_fit (n, 1UL << 24, -6),
+          /* the memory model grows with |S|: the S given (-power /
+             -dickson), else -6, the largest Brent-Suyama degree the GPU's
+             S rule (gpu_choose_S) picks, so that the fit below (with the
+             S stage 2 will use) holds the rule's dF and nothing lowers
+             it (unless the free memory changes in between) */
+          unsigned long cap = gpu_ecm_stage2_poly_fit (n, 1UL << 24,
+                                    params->S != ECM_DEFAULT_S
+                                    ? params->S : -6),
                         kr = 0;
           if (cap > 0 && gpu_rule_b2 (B2_parm, &kr, B1, B2min,
                                       mpz_sizeinbase (n, 2), cap, modulus))

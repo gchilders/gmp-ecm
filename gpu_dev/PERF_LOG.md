@@ -75,6 +75,7 @@ stage-1 / stage-2 time per curve, x = speedup.)
 | 16 | H | special-form inputs (N \| 2^n ± 1): the -param 4 stage 1 modulo 2^n ± 1 (gpu_sp.cuh: full product + closed-form quotient, no reduction multiplies; both signs, L 2..32, n at run time), used when it times faster (bb41526; progress lines 2a99de8) | Cunningham-style cofactors had no special arithmetic on the GPU | primary bench unchanged (-0.35 %, noise; generic SASS identical) | special inputs: s1 x2.05-2.22 at full size, x1.73-1.80 at 0.9, x1.37-1.54 at 0.8, break-even 0.62-0.68 of the bits; end to end x1.39-1.68 (3e6 / 43e6) / same | sp_test 8.1 M checks; check.py special (special = generic = CPU, L_F 5..32, both folds, resume, planted in stage 1 and both stage 2s); check_suite, check_products 51 ok, edw_test 112 OK |
 | 17 | I | the GPU's own default B2: 2-3 blocks of the dF level nearest to 3.0e10 (B1/1e7)^1.5 (bits/665)^0.5, dF capped by free memory (20d7ee4, 83b83fc; GMPECM_GPU_B2=cpu = GMP-ECM's); recommended B1 per factor size in README.gpu (ac2e44e, docs) | bestD's default lands on 4-6 blocks; the t4 study (B1 x1.5-2.6) | primary bench unchanged (B2MODE=cpu); f/h at the standard B1 x1.013 (155-300 digits), x1.036 (60/100); recommended B1 + rule vs standard B1 + old B2 x1.036 | - / more p per curve | check_suite, check_products 17 cells x 3 modes, test.gpuecm (GPU vs CPU with the GPU's B2 and -k) |
 | 18 | J | stage 2: twisted transforms past the NTT-prime limit, long columns in two passes (k_ntt_c6), dF fit by the batch memory model, truthful "dF lowered" (2ba617c) | dF stopped at 2^20 (155-200 digits) / 2^19 (250-300) on any card | QUICK bench s2 x0.990-1.012 (same kernels); new dF on 8 GB: c250 / c270 dF 2^20 k 3, c100 dF 2^21 k 2; limit now 2^23 at 820-1020 bits (memory: 96 GB) | - / long products 1.75x faster per coefficient; forced twisted +0-3 % per curve | rns_test, polyalg_test (forced twists), check_products default + TWIST=3 + BIG (dF 2^20 / 2^21 = CPU), planted with TWIST=2, check_suite |
+| - | K | integration of H, I and J on one branch: the B2 rule's CAP from J's memory model with the given S (else -6); check scripts keep both sides (BIG / TWIST cells, the CPU given the GPU's B2 and -k); bench.py parses the twisted-transform line | J lets dF 2^20 fit at 155-270 digits, the rule's CAP | primary QUICK bench 4.1206 (J_base_quick, before H/I/J) -> 4.1852 (every cell 0.96-0.99 of the time; same B2/dF/k) | - / same | check_suite 135 ok, check_products 51 + TWIST=3 51 + TWIST=0 17 + -dickson 3 51 + -power 2 8 + -k 3 2 + BIG 6, edw_test 112, rns/polyalg/sp_test ALL OK |
 
 ### Tried and rejected (one line each; details in the sections)
 
@@ -4002,3 +4003,92 @@ algebra: the block of -f is a reversal with a twist by w^-f); at dF
 2^20 on 8 GB the cache holds at most one level anyway.  k_ntt_c6 for
 columns of 2^6 / 2^7 (above).  No real run above dF 2^21 (does not fit 8
 GB); dF 2^22 / 2^23 are covered by rns_test (2^23 / 2^24 products) only.
+
+### K. Integration of H, I and J
+
+The three pieces were developed on the same base (764af65) and combined
+here: H (special-form stage 1, bb41526 .. 686f41f), J (twisted transforms,
+2ba617c, 9a980ef) and I (the GPU's default B2 rule, cherry-picked as
+20d7ee4, ac2e44e, 83b83fc, c940b0c; hashes in entry I and in J's heading
+updated to these).
+
+Conflicts.  cudawrapper.c (20d7ee4): J's three-argument
+gpu_ecm_stage2_poly_fit for the dF fit kept; the rule's CAP from the same
+function.  check_products.sh / check_suite.sh (ac2e44e): both sides kept:
+H's "special" part, J's TWIST and BIG=1 cells (a cell's B2 still goes to
+both runs as given, no -k), I's new / p2 modes giving the CPU the GPU's
+printed B2 and -k and old mode running the GPU with GMPECM_GPU_B2=cpu.
+check.py: H's planted special-form factors (check_special_planted) run with
+GMPECM_GPU_B2=cpu as I's other planted rows do (they were planted for
+GMP-ECM's default B2).  PERF_LOG.md / README.gpu (c940b0c): all entries in
+the order H, I, J (Summary rows 16-18), all README sections.
+
+Interaction of I with J.
+* CAP.  The rule's CAP is now J's memory model: the largest dF whose stage
+  2 for one curve fits the free memory, for a Brent-Suyama degree S.  The
+  model grows with |S| (the progression tables and the fixed-base table),
+  so the CAP must be computed with the largest S stage 2 can then use:
+  -6 for the GPU's S rule (gpu_choose_S picks 1, 2, -3 or -6), but a
+  given -power / -dickson (which does not turn the rule off) can be
+  larger.  Changed: the CAP uses the given S, else -6.  With that the
+  later fit (with the S stage 2 will use, |S| <= the CAP's) is never
+  smaller than the rule's dF, so the "dF lowered" path (which would drop
+  the rule's k) is not taken; only a change of the free memory between
+  the two calls could still do it, and that path runs (a point that
+  fits).  Checked: -dickson 12 at c250 B1 1.2e9: CAP 2^20, the rule's
+  point runs.
+* CAP values on this 8 GB card (free ~7.6 GB): 2^20 at 155, 200, 250 and
+  270 digits (2^19 at 200-300 before J), 2^19 at 300 digits.
+* The rule's choices at B1 = 3e6, 11e6, 43e6, 110e6, 260e6 and 7.8e6,
+  2.4e7, 6e7, 1.7e8, 4.4e8 for 155/200/250/300 digits (read from the
+  binary's -v line): all 40 the same as entry I's table.  None of them
+  reached k >= 4 at the old CAP, so a larger CAP changes nothing there.
+* Where they moved: at 65 digits (B1 850e6, README's "keep" row) the old
+  CAP 2^19 gave more blocks of 2^19 (2^19 k 7 at c200, k 8 at c250); now
+  2 blocks of 2^20 (B2 2.60e13) at 155-270 digits (c300 unchanged: 2^19
+  k 9, CAP 2^19).  At 1.2e9: 2^20 k 3 (c155-c250), k 4 (c270), 2^19 k 15
+  (c300).  Measured (tlevel.py --measure, LEVELS=8.5e8 with 65 digits,
+  -param 4, the GPU's S; rule vs the old point given as -k K and its B2,
+  two rounds in alternating order; results/K_c200_*, K_c250_*): the new
+  point gives more factors per hour, c250 x1.046 / x1.036 (s2 1166 against
+  1397 ms per curve; same p), c200 x1.041 / x1.041 (p x1.023, s2 858
+  against 921 ms).  No change to the rule.  README.gpu's 65-digit note
+  updated.
+* Tests that hard-code the rule's B2 (test.gpuecm at 2e4 / 1.5e6:
+  1882662, 1426643410; -k 2 keeps 5026572) are far below any CAP and
+  unchanged; the check scripts read B2 from the run.
+
+Fixes made by the integration: check_products.sh compares, for a cell
+with its own B2 (BIG=1), the "dF=..., k=..., d=..., d2=..., i0=..." lines
+instead of the printed B2 (the GPU prints the end of its k blocks, the CPU
+the B2 as given; I's B2 check had made the BIG cells fail).  bench.py's
+stage-2 parameter pattern also takes J's twisted-transform line ("NTT
+primes (of order 2^..: ..), ..."); the bench cells never reached it, the
+8.5e8 cells did.  bench.py / tlevel.py: B1 = 8.5e8 is a 65-digit cell
+(weight of 260e6, outside the weighted sets).
+
+Special form with the new default B2 (2^800+1 cofactor, 225 digits,
+B1 3e6, 32 curves sigma 4:1000): the special stage 1 (1.89x) and -nobase2
+give the same 32 "Product of G(f_i)" with the rule's B2 (5706890290, 2^14
+k 2), and the CPU stage 2 from the special run's save (-dickson 3 -k 2,
+that B2) gives them too; the same save rebased to 43e6 (rule 3.88e11,
+2^17 k 2): GPU = CPU on 8 curves.
+
+Gates on the final full build (all 22 kernel sets full): check_suite.sh
+PASS (135 ok: residues, planted, special, products, test.gpuecm);
+check_products.sh: default 17 cells x new / p2 / old 51 ok; TWIST=3 51
+ok; TWIST=0 (new) 17 ok; EXTRA="-dickson 3" 51 ok; EXTRA="-power 2"
+(new, old; 4 cells) 8 ok; EXTRA="-k 3" (new; 2 cells) 2 ok; BIG=1 (new: 4
+cells, dF 2^21 at c60 / c100, 2^20 at c155 / c250; p2 and old at c250) 6
+ok; gpu_dev/edw_test 112 cases ALL OK; rns_test, polyalg_test ALL OK;
+sp_test 16.2 M checks ALL OK.
+
+Speed: primary bench QUICK=1 (K_primary_quick, -param 3, the CPU's S,
+GMP-ECM's B2) 4.1852 curves/s against J_base_quick (764af65, before H, I
+and J) 4.1206: every cell's time 0.959-0.990 of before, same B2, dF, k.
+tlevel.py --measure QUICK=1 (the -gpu defaults, K_tlevel_quick): 2.0086
+factors per hour, the same B2, dF, k and p in all 15 cells as entry I's
+I_gpu, f/h 0.993-1.029 per cell of I's (another session).  The Summary's
+figures stand: at the B1 sets they cover the rule chooses what it chose
+in entry I.
+

@@ -76,6 +76,10 @@ REC_B1 = {7.8e6: 3e6, 2.4e7: 11e6, 6e7: 43e6, 1.7e8: 110e6, 4.4e8: 260e6}
 for _b1, _std in REC_B1.items():
     LEVEL_W[_b1] = LEVEL_W[_std]
     DIGITS[_b1] = DIGITS[_std]
+# README.gpu's 65-digit row (B1 850e6; PERF_LOG.md entry K), outside the
+# weighted sets: the weight of 260e6
+LEVEL_W[8.5e8] = 0.1
+DIGITS[8.5e8] = 65
 
 
 def choose_S(b2len):

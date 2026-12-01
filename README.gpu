@@ -267,9 +267,13 @@ session on 155/200/250/300-digit inputs, +3.6% weighted; +2.4..+8.2%,
 figures is GMP-ECM's own model (rho.c, with the -param 4 smoothness
 constant 1.268 measured here); the time side was measured on one RTX 3070
 with 8 GB, so another GPU may want other values.  The 60-digit point
-already uses dF = 2^19, the largest that fits 8 GB above 155 digits; at
-65 digits the optimum would need a larger dF, so the usual B1 stays best
-there.  The t4 study behind the table
+uses dF = 2^19; at 65 digits (850e6) the rule takes 2 blocks of dF =
+2^20 on 155-270-digit inputs, which fit 8 GB with the twisted transforms
+(gpu_dev/PERF_LOG.md, entry J), and more blocks of 2^19 at 300 digits
+(2^20 needs about 8 GB per curve there); a larger B1 for 65 digits was
+not studied, so the usual B1 is kept there (2^20 k 2 measured +3.6-4.6%
+over the 2^19 k 7-8 that the rule took before dF 2^20 fitted, entry
+K).  The t4 study behind the table
 (gpu_dev/PERF_LOG.md, entry I) suggested B2 = 2.34e10, 9.6e10, 5.8e11,
 2.38e12, 9.5e12 for these B1; the default rule gives the same dF, and 2
 blocks instead of 3 at 50 digits on inputs below about 230 digits and at

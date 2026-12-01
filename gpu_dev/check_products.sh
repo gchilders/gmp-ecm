@@ -36,8 +36,9 @@
 # (B2 3e13); 300 digits at dF 2^20 needs ~8 GB for one curve.  Also 60
 # digits dF 2^21 and 155 digits dF 2^20, which have enough primes (not
 # twisted) but use the long transforms' column passes (k_ntt_c6).
-# A cell's B2 is given to both runs as it is (no rule, no -k); without
-# one the CPU gets the B2 and -k the GPU printed (new / p2).
+# A cell's B2 is given to both runs as it is (no rule, no -k; their dF,
+# k, d, d2, i0 must agree); without one the CPU gets the B2 and -k the GPU
+# printed (new / p2), and the printed B2 must agree.
 set -e
 cd "$(dirname "$0")/.."
 ECM=${ECM:-./ecm}
@@ -109,6 +110,13 @@ with open(src) as fi, open('$f', 'w') as fo:
     fi
     gb2=$(b2of $tmp/gout)
     cb2=$(b2of $tmp/cout)
+    if [ -n "$B2" ]; then
+      # a given B2: the GPU prints the end of its k blocks, the CPU the B2
+      # as given; the stage-2 parameters ("dF=..., k=..., d=..., d2=...,
+      # i0=...") must agree instead
+      gb2=$(grep -m 1 "^dF=" $tmp/gout || true)
+      cb2=$(grep -m 1 "^dF=" $tmp/cout || true)
+    fi
     grep "Product of G" $tmp/gout > $tmp/g || true
     grep "Product of G" $tmp/cout > $tmp/c || true
     gp=$(grep -c "sigma=$param:" $tmp/gout || true)
@@ -116,7 +124,7 @@ with open(src) as fi, open('$f', 'w') as fo:
        && [ "$gp" -ge 1 ] && { [ -n "$given" ] || [ -n "$s" ]; } \
        && [ -n "$gb2" ] && [ "$gb2" = "$cb2" ]; then
       tw=$(sed -n 's/.*polynomial continuation, \(dF=[0-9]*\).*(of order \(2^[0-9]*\).*/\1, twisted above \2/p; s/.*polynomial continuation, \(dF=[0-9]*\),.*/\1/p' $tmp/gout | head -n 1)
-      echo "ok   $mode c$d B1=$b1 ($n curves, -param $param ${s:-$EXTRA}, B2=$gb2 $b2k; $tw)"
+      echo "ok   $mode c$d B1=$b1 ($n curves, -param $param ${s:-$EXTRA}, B2=$(b2of $tmp/gout) $b2k; $tw)"
     else
       echo "FAIL $mode c$d B1=$b1: GPU $(grep -c . $tmp/g) values, CPU $(grep -c . $tmp/c) (S flag '$s', B2 GPU '$gb2' CPU '$cb2')"
       rc=1

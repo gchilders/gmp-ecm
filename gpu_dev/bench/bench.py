@@ -217,8 +217,9 @@ def measure_s1(d):
 # ---------------------------------------------------------------- stage 2
 RE_S2 = re.compile(r"Computing (\d+) Step 2 took (\d+)ms of CPU time / "
                    r"(\d+)ms of GPU time")
+# (twisted transforms, PERF_LOG.md entry J: "primes (of order 2^.. ..), ")
 RE_DF = re.compile(r"polynomial continuation, dF=(\d+), k=(\d+), (\d+) NTT "
-                   r"primes, (\d+) curves at a time")
+                   r"primes(?: \([^)]*\))?, (\d+) curves at a time")
 RE_B2 = re.compile(r"Using B1=\S+, B2=(\d+)")
 RE_PEAK = re.compile(r"Peak memory usage: (\d+)MB")
 RE_BMAX = re.compile(r"GPU stage 2: .* at most (\d+) curves")
@@ -227,7 +228,9 @@ RE_EXP = re.compile(r"Expected number of curves to find a factor of n digits "
                     r"\(assuming one exists\):\n(.*)\n(.*)\n")
 DIGITS = {3e6: 40, 11e6: 45, 43e6: 50, 110e6: 55, 260e6: 60,
           # the recommended B1 per level (README.gpu, PERF_LOG.md entry I)
-          7.8e6: 40, 2.4e7: 45, 6e7: 50, 1.7e8: 55, 4.4e8: 60}
+          7.8e6: 40, 2.4e7: 45, 6e7: 50, 1.7e8: 55, 4.4e8: 60,
+          # README.gpu's 65-digit row (B1 kept at 850e6; PERF_LOG.md K)
+          8.5e8: 65}
 C_DEFAULT = {3e6: 32, 11e6: 16, 43e6: 8, 110e6: 4, 260e6: 2}
 
 
