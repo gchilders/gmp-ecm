@@ -13,6 +13,7 @@ Table of contents of this file:
 7. Options -save, -resume and -chkpnt.
 8. How to get the best of GMP-ECM?
 9. GMP-ECM and GPU.
+9b. EDS-BGS stage 2 for ECM (option -eds).
 11. Record factors.
 11. Known problems.
 12. GMP-ECM packages.
@@ -750,6 +751,37 @@ parameters "-k 1 <B1> 48e9", "-k 3 <B1> 35e9" or "-k 4 <B1> 46e9".
 
 The stage 1 of ECM can be computed on a Nvidia GPU.
 More details are given in README.gpu.
+
+##############################################################################
+
+9b. EDS-BGS stage 2 for ECM (option -eds)
+
+"ecm -eds B1 B2" replaces ECM's stage 2 by EDS-BGS (eds2.c), a stage 2 built
+on the elliptic divisibility sequence psi_k(Q) of the stage-1 point Q (the
+division-polynomial values): psi_k(Q) = 0 mod p iff kQ = O mod p.  It
+multiplies psi_u over every unit u (modulo a giant-step distance D) in
+[B2min, B2], computing the products over baby-step sets by the sumset
+decomposition of Montgomery and Kruppa and moving them onto all giant steps
+by "shifts" that each cost one NTT convolution, so that stage 2 costs
+O(phi(D)) multiplications plus a few convolutions instead of product trees.
+There is no Brent-Suyama extension (it is a degree-1 stage 2, like
+"-power 1"); the -v success probabilities are printed for that degree.
+The default stage 2 is unchanged when -eds is not given.
+
+  -eds        EDS-BGS stage 2, D and NTT lengths chosen by a cost model
+  -edsD d     same with D = d (d = 2 * odd squarefree number, e.g. 510510)
+  -maxmem m   is respected by the automatic choice of D
+
+Every unit of [B2min, B2] is covered (both ends included: the giant-step
+range is extended at both ends); "-v" prints the range actually covered,
+the phases and their times.  Environment variables for experiments:
+ECM_EDS_MODE=proj (projective recurrences instead of lock-step chains),
+ECM_EDS_CHAIN=c (number of chains), ECM_EDS_LOGL=e (final NTT length 2^e),
+ECM_EDS_THREADS=t (OpenMP threads; default all, build with --enable-openmp),
+ECM_EDS_PLAN=1 (print the chosen parameters and skip stage 2).
+Unit tests: "make check" runs test_eds and test.eds.  Mathematics, proofs
+of the identities and the measurements: see the header of eds2.c and
+gpu_dev/research/r2_elliptic_chirp*/ and gpu_dev/research/r3_eds_cpu/.
 
 ##############################################################################
 
