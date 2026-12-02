@@ -1,0 +1,45 @@
+#!/bin/sh
+
+# test file for the EDS-BGS stage 2 (ecm -eds, eds2.c)
+# Cases come from gpu_dev/research/r3_eds_cpu/e2e_eds.py (PARI-computed orders).
+
+ECM="${1:-./ecm}"
+
+checkcode () {
+  if [ $1 -ne $2 ]
+  then
+    echo "############### ERROR ###############"
+    echo "Expected return code $2 but got $1"
+    exit 1
+  fi
+}
+
+# unit tests (psi, progressions, shifts, build, final shift, failure modes)
+./test_eds 1 quick > /dev/null
+checkcode $? 0
+
+# N = p15 * p40, ord(Q mod p) = 352939 (prime), found in stage 2
+echo 289626628345705471553116177406186208624808431444724253 | $ECM -eds -param 0 -sigma 5002 2000 1e6
+checkcode $? 14
+
+# same N, ord = 16619, forced D = 210
+echo 289626628345705471553116177406186208624808431444724253 | $ECM -edsD 210 -param 0 -sigma 5074 2000 1e6
+checkcode $? 14
+
+# ord = 1599347 > B2: nothing found
+echo 289626628345705471553116177406186208624808431444724253 | $ECM -eds -param 0 -sigma 5030 2000 1e6
+checkcode $? 0
+
+# N | 2^195 - 1 (base-2 reduction), ord = 867463
+echo 19513747561065495810126835881293648540499961 | $ECM -eds -param 0 -sigma 1033 2000 1e6
+checkcode $? 14
+
+# two primes with orders in range on one curve (review case 138): an
+# inversion reveals p22 = 2075098636971001794293 during the build; stage 2
+# must go on modulo the cofactor and also find p20 = 69820224802726903913
+# (ord 6654019); the product is reported, as with -power 1 (Weierstrass
+# point given directly, -param 5, B1 = 1)
+echo 635745200456375031112096947668064379382035862878287172205924358965644048632234277 | $ECM -eds -param 5 -A 28845737140558323651592356556857290675250158009469429278905073720732627402915582 -x0 145151234778762248330537812742015565689932218907387165885859149717626590636965132 -y0 164449593810033238914823178177623506049705203541509886537158652636412043991716103 1 10000-665401900
+checkcode $? 10
+
+echo "All EDS tests are ok."

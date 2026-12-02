@@ -628,6 +628,12 @@ void         mpz_sub_si (mpz_t, mpz_t, long);
 void         mpz_divby3_1op (mpz_t);
 #define double_to_size __ECM(double_to_size)
 size_t   double_to_size (double d);
+/* eds2.c */
+#define eds_stage2 __ECM(eds_stage2)
+int eds_stage2 (mpz_t, curve *, mpmod_t, mpz_t, mpz_t, long, double);
+#define eds_check_params __ECM(eds_check_params)
+int eds_check_params (long, mpz_t);
+
 #define cputime __ECM(cputime)
 long         cputime    (void);
 #define realtime __ECM(realtime)

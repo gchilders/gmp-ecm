@@ -1819,7 +1819,7 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
      (*stop_asap)(void), mpz_t batch_s, double *batch_last_B1_used,
      ATTRIBUTE_UNUSED double gw_k, ATTRIBUTE_UNUSED unsigned long gw_b,
      ATTRIBUTE_UNUSED unsigned long gw_n, ATTRIBUTE_UNUSED signed long gw_c,
-     ATTRIBUTE_UNUSED signed long gw_cl_flag)
+     ATTRIBUTE_UNUSED signed long gw_cl_flag, long eds)
 {
   int youpi = ECM_NO_FACTOR_FOUND;
   int base2 = 0;  /* If n is of form 2^n[+-]1, set base to [+-]n */
@@ -1982,12 +1982,24 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
 			      &root_params, B1, &k, S, use_ntt,
 			      &po2, &dF, TreeFilename, maxmem, Fermat,modulus);
 
+  /* EDS-BGS has no Brent-Suyama extension: degree 1 (also for the -v
+     probability estimates) */
+  if (eds && youpi != ECM_ERROR)
+    root_params.S = 1;
+
   /* if the user gave B2, print that B2 on the Using B1=..., B2=... line */
   if(!ECM_IS_DEFAULT_B2(B2_parm))
     mpz_set (B2, B2_parm);
 
   if (youpi == ECM_ERROR)
       goto end_of_ecm;
+
+  /* -eds: check D and B2 before spending time in stage 1 */
+  if (eds && mpz_cmp (B2, B2min) >= 0 && eds_check_params (eds, B2) != 0)
+    {
+      youpi = ECM_ERROR;
+      goto end_of_ecm;
+    }
 
   if (!resume && sigma_is_A == 0)
     {
@@ -2407,8 +2419,13 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
   P.disc = 0; /* FIXME: should disappear one day */
   
   if (youpi == ECM_NO_FACTOR_FOUND && mpz_cmp (B2, B2min) >= 0)
-    youpi = stage2 (f, &P, modulus, dF, k, &root_params, use_ntt, 
-                    TreeFilename, 0, stop_asap);
+    {
+      if (eds)  /* EDS-BGS stage 2 (eds2.c), covers every unit in [B2min, B2] */
+        youpi = eds_stage2 (f, &P, modulus, B2min, B2, eds, maxmem);
+      else
+        youpi = stage2 (f, &P, modulus, dF, k, &root_params, use_ntt, 
+                        TreeFilename, 0, stop_asap);
+    }
 #ifdef TIMING_CRT
   printf ("mpzspv_from_mpzv_slow: %dms\n", mpzspv_from_mpzv_slow_time);
   printf ("mpzspv_to_mpzv: %dms\n", mpzspv_to_mpzv_time);

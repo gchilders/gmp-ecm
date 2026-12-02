@@ -106,6 +106,9 @@ usage (void)
 	                                                "[ecm, see README]\n");
     printf ("  -k n         perform >= n steps in stage 2\n");
     printf ("  -power n     use x^n for Brent-Suyama's extension\n");
+    printf ("  -eds         ECM stage 2 by EDS-BGS (elliptic divisibility sequences,\n"
+            "               no Brent-Suyama extension; see eds2.c)\n");
+    printf ("  -edsD d      as -eds, with giant-step distance d = 2*odd squarefree\n");
     printf ("  -dickson n   use n-th Dickson's polynomial for Brent-Suyama's extension\n");
     printf ("  -c n         perform n runs for each input\n");
     printf ("  -pm1         perform P-1 instead of ECM\n");
@@ -512,6 +515,7 @@ main (int argc, char *argv[])
                            /*   1=sigma from command line */
   int repr = ECM_MOD_DEFAULT; /* automatic choice */
   int nobase2step2 = 0; /* flag to turn off base 2 arithmetic in ecm stage 2 */
+  long eds = 0; /* ECM stage 2 by EDS-BGS: 0 no, 1 automatic D, > 1 this D */
   unsigned long k = ECM_DEFAULT_K; /* default number of blocks in stage 2 */
   int S = ECM_DEFAULT_S;
              /* Degree for Brent-Suyama extension requested by user.
@@ -637,6 +641,24 @@ main (int argc, char *argv[])
           repr = ECM_MOD_NOBASE2;
 	  argv++;
 	  argc--;
+        }
+      else if (strcmp (argv[1], "-eds") == 0)
+        {
+          if (eds <= 1)
+            eds = 1;
+          argv++;
+          argc--;
+        }
+      else if ((argc > 2) && (strcmp (argv[1], "-edsD") == 0))
+        {
+          eds = atol (argv[2]);
+          if (eds < 6)
+            {
+              fprintf (stderr, "Error, -edsD needs D = 2 * odd squarefree\n");
+              exit (EXIT_FAILURE);
+            }
+          argv += 2;
+          argc -= 2;
         }
       else if (strcmp (argv[1], "-nobase2s2") == 0)
         {
@@ -1158,6 +1180,7 @@ main (int argc, char *argv[])
   params->S = S;
   params->repr = repr;
   params->nobase2step2 = nobase2step2;
+  params->eds = eds;
   params->chkfilename = chkfilename;
   params->TreeFilename = TreeFilename;
   params->maxmem = maxmem;

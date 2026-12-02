@@ -43,7 +43,7 @@ libecm_la_SOURCES = ecm.c ecm2.c pm1.c pp1.c getprime_r.c listz.c lucas.c \
 		   random.c factor.c sp.c spv.c spm.c mpzspm.c mpzspv.c \
 		   ntt_gfp.c ecm_ntt.c pm1fs2.c sets_long.c \
 		   auxarith.c batch.c parametrizations.c cudawrapper.c \
-		   aprtcle/mpz_aprcl.c addlaws.c torsions.c
+		   aprtcle/mpz_aprcl.c addlaws.c torsions.c eds2.c
 # Link the asm redc code (if we use it) into libecm.la
 libecm_la_CPPFLAGS = $(MULREDCINCPATH)
 libecm_la_CFLAGS = $(OPENMP_CFLAGS) -g -lpthread
@@ -66,6 +66,10 @@ libecm_la_LIBADD += $(GMPLIB)
 
 bin_PROGRAMS = ecm
 noinst_PROGRAMS = tune ecmfactor bench_mulredc aprcl LucasChainGen
+# unit tests of the EDS-BGS stage 2 (eds2.c is included by test_eds.c)
+test_eds_SOURCES = test_eds.c
+test_eds_CPPFLAGS = $(MULREDCINCPATH)
+test_eds_LDADD = libecm.la $(GMPLIB) -lm
 # Most binaries want to link libecm.la, and the ones which don't will
 # have their own _LDADD which overrides the default LDADD here
 LDADD = libecm.la $(GMPLIB)
@@ -176,9 +180,9 @@ ecm-params:	bench_mulredc$(EXEEXT) tune$(EXEEXT)
 		./bench_mulredc > ecm-params.h
 		./tune >> ecm-params.h
 
-check_PROGRAMS = ecm$(EXEEXT)
+check_PROGRAMS = ecm$(EXEEXT) test_eds$(EXEEXT)
 
-dist_check_SCRIPTS = test.pp1 test.pm1 test.ecm test.ecmfactor
+dist_check_SCRIPTS = test.pp1 test.pm1 test.ecm test.ecmfactor test.eds
 if WANT_GPU
 dist_check_SCRIPTS += test.gpuecm
 endif
