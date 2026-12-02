@@ -1997,7 +1997,7 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
   /* -eds: check D and B2 before spending time in stage 1 */
   if (eds && mpz_cmp (B2, B2min) >= 0 && eds_check_params (eds, B2) != 0)
     {
-      youpi = ECM_ERROR;
+      youpi = ECM_USER_ERROR; /* bad -edsD or B2 */
       goto end_of_ecm;
     }
 

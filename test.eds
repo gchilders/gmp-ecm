@@ -1,7 +1,7 @@
 #!/bin/sh
 
 # test file for the EDS-BGS stage 2 (ecm -eds, eds2.c)
-# Cases come from gpu_dev/research/r3_eds_cpu/e2e_eds.py (PARI-computed orders).
+# Cases come from eds_research/e2e_eds.py (PARI-computed orders).
 
 ECM="${1:-./ecm}"
 

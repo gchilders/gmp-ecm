@@ -1050,6 +1050,17 @@ main (int argc, char *argv[])
       exit (EXIT_FAILURE);
     }
 
+  if (eds && method != ECM_ECM)
+    {
+      fprintf (stderr, "Error, -eds%s is for ECM only, not %s\n",
+               eds > 1 ? "D" : "", method == ECM_PM1 ? "-pm1" : "-pp1");
+      exit (EXIT_FAILURE);
+    }
+  if (eds && (S != ECM_DEFAULT_S || k != ECM_DEFAULT_K
+              || TreeFilename != NULL || use_ntt == 0))
+    fprintf (stderr, "Warning, EDS-BGS stage 2 ignores -power, -dickson, "
+             "-k, -treefile and -no-ntt\n");
+
   if (argc < 2)
     {
       fprintf (stderr, "Invalid arguments. See %s --help.\n", argv0[0]);

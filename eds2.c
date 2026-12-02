@@ -8,10 +8,10 @@ Copyright 2026 (EDS-BGS additions).
 This file is part of the ECM Library.  It is distributed under the same
 licence as the rest of the library (GNU LGPL version 3 or later).
 
-MATHEMATICS (sources of truth: gpu_dev/research/r2_elliptic_chirp/ and the
-independent review gpu_dev/research/r2_elliptic_chirp_review/, edsr.py being
-the cleaner reference; the CPU implementation and its measurements are in
-gpu_dev/research/r3_eds_cpu/).
+MATHEMATICS (README.research is the self-contained account; the CPU
+implementation's working log and measurements are in eds_research/.  The
+derivation notes and their independent review, with the Python reference
+edsr.py, are not part of this repository).
 
   Q = (x, y) is the stage-1 residue on y^2 = x^3 + a x + b over Z/NZ (the
   Weierstrass point produced by montgomery_to_weierstrass in ecm.c).
@@ -81,8 +81,10 @@ gpu_dev/research/r3_eds_cpu/).
      then mult_by_3 replaces it by 3 times itself (if that multiplication
      fails, GMP-ECM keeps the point unchanged: still a valid point of the
      same curve, so stage 2 stays sound but may see a 3-part of the order).
+   With -gpu -eds, gpu_ecm (cudawrapper.c) converts each GPU stage-1 residue
+   with montgomery_to_weierstrass and calls eds_stage2 per curve, as above.
    Nothing else reaches eds_stage2 (a factor found in stage 1 or in a
-   conversion ends the curve; -gpu stage 2 runs on the GPU).
+   conversion ends the curve).
 
   TORSION AND SMALL ORDERS.  Let o = ord(Q mod p) for a prime p | N
   (rational torsion of the curve only makes the group order divisible by a
@@ -102,7 +104,7 @@ gpu_dev/research/r3_eds_cpu/).
   singular mod p (discriminant 0 mod p) only changes the group to the
   multiplicative or additive group; the same argument holds there (and
   psi_2 = 2y = 0 again means 2Q = O).  The constructed tests are in
-  gpu_dev/research/r3_eds_cpu/small_order.py.
+  eds_research/small_order.py.
 */
 
 #include "config.h"
@@ -121,7 +123,6 @@ gpu_dev/research/r3_eds_cpu/).
 #define EDS_TID 0
 #endif
 
-__extension__ typedef __int128 eds_i128;
 
 /* cost-model constants (see eds_final_cost) */
 #define EDS_CB 150.0     /* build, per phi(D), in mulmods */
@@ -1154,7 +1155,7 @@ static int
 shift (eds_t *E, mpres_t *out, mpres_t *T, size_t n, int64_t v0, int64_t w0,
        size_t M)
 {
-  eds_i128 sumv, c128;
+  double t1, t2;
   int64_t c, delta, D = E->D;
   size_t L = n + M - 1, Ls, i, k;
   mpres_t *seq, *sinv, *bseq = NULL, *ker, *u;
@@ -1168,19 +1169,22 @@ shift (eds_t *E, mpres_t *out, mpres_t *T, size_t n, int64_t v0, int64_t w0,
       error (E, "shift: R table too small");
       return E->status;
     }
-  sumv = (eds_i128) n * v0 + (eds_i128) D * ((eds_i128) n * (n - 1) / 2);
-  c128 = -sumv;
-  if (c128 == 0)
-    {
-      error (E, "shift: c = 0 (exactly symmetric source window)");
-      return E->status;
-    }
-  if (c128 > INT64_MAX / 4 || c128 < -(INT64_MAX / 4))
+  /* c = -(n v0 + D n (n - 1) / 2): both terms checked in double precision
+     (far from the bound in practice), then summed exactly in 64 bits */
+  t1 = (double) n * (double) v0;
+  t2 = (double) D * ((double) n * (double) (n - 1) / 2.0);
+  if (fabs (t1) > 0x1p60 || fabs (t2) > 0x1p60
+      || fabs (t1 + t2) > (double) (INT64_MAX / 4))
     {
       error (E, "shift: c out of range");
       return E->status;
     }
-  c = (int64_t) c128;
+  c = -((int64_t) n * v0 + D * (int64_t) (n * (n - 1) / 2));
+  if (c == 0)
+    {
+      error (E, "shift: c = 0 (exactly symmetric source window)");
+      return E->status;
+    }
   delta = w0 - v0;
   /* a(d) = psi_{delta + dD}, d = -(n-1) .. M-1: a target on the source grid
      makes some a(d) = psi_0 */
@@ -1873,7 +1877,7 @@ ATTRIBUTE_UNUSED static const int64_t eds_Dlist[] = {
   0 };
 
 /* Cost model, in seconds, fitted to single-thread measurements on c200 and
-   c300 (gpu_dev/research/r3_eds_cpu/results.md, "cost model"):
+   c300 (eds_research/results.md, "cost model"):
      build      ~ EDS_CB * phi(D) * t_mul
      final      ~ t_mul * (EDS_CS * (K + 2 phi) + EDS_CI * (K + nb phi)
                            + EDS_CO * K)

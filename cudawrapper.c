@@ -300,6 +300,10 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
      (much larger) default.  2: stage 2 on the CPU. */
   gpu_poly = (params->gpu == 3);
   gpu_stage2 = (params->gpu == 1 || gpu_poly);
+  /* -eds: stage 2 by EDS-BGS (eds2.c) on the CPU, one curve at a time
+     (there is no GPU EDS-BGS stage 2 yet) */
+  if (params->eds)
+    gpu_poly = gpu_stage2 = 0;
   mpz_init_set (B2_parm, params->B2);
   if (gpu_stage2 && !gpu_poly && !ECM_IS_DEFAULT_B2 (B2_parm)
       && mpz_sizeinbase (B2_parm, 2) > 62)
@@ -328,6 +332,21 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
     {
       mpz_clear (B2_parm);
       goto end_gpu_ecm;
+    }
+  if (params->eds)
+    {
+      /* as in ecm(): no Brent-Suyama extension, a given B2 is covered as
+         given, and D and B2 are checked before stage 1 */
+      root_params.S = 1;
+      if (!ECM_IS_DEFAULT_B2 (B2_parm))
+        mpz_set (B2, B2_parm);
+      if (mpz_cmp (B2, B2min) >= 0
+          && eds_check_params (params->eds, B2) != 0)
+        {
+          youpi = ECM_USER_ERROR; /* bad -edsD or B2 */
+          mpz_clear (B2_parm);
+          goto end_gpu_ecm;
+        }
     }
 
   /* Initialize the GPU if necessary and determine nb_curves.  The
@@ -702,8 +721,13 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
           mpz_clear (t);
         }
 
-      youpi = stage2 (factors[i], &P, modulus, dF, k, &root_params,
-                      params->use_ntt, params->TreeFilename, i+1, params->stop_asap);
+      if (params->eds)
+        youpi = eds_stage2 (factors[i], &P, modulus, B2min, B2, params->eds,
+                            params->maxmem);
+      else
+        youpi = stage2 (factors[i], &P, modulus, dF, k, &root_params,
+                        params->use_ntt, params->TreeFilename, i+1,
+                        params->stop_asap);
 
     next_curve:
       set_verbose (params->verbose);

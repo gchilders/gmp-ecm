@@ -367,7 +367,7 @@ test_shift (mpz_t N, int repr)
       for (i = 0; i < n; i++)
         theta_direct (E, T[i], Sset, n, v0 + (int64_t) i * D);
       {
-        eds_i128 sv = (eds_i128) n * v0 + (eds_i128) D * (n * (n - 1) / 2);
+        int64_t sv = (int64_t) n * v0 + D * (int64_t) (n * (n - 1) / 2);
         if (sv == 0) { v0 += 2; for (i = 0; i < n; i++) theta_direct (E, T[i], Sset, n, v0 + (int64_t) i * D); }
       }
       E->status = EDS_OK;
