@@ -14,6 +14,51 @@ are the 200- and 300-digit inputs of the benchmarks.  All raw data and
 scripts are in eds_research/ (section 10).
 
 
+Where to look (to check this yourself)
+--------------------------------------
+
+Sections of this file: 1 claims, 2 mathematics, 3 implementation, 4 how the
+numbers were measured, 5 results, 6 correctness testing, 7 a bug found in
+GMP-ECM, 8 prior art, 9 limitations, 10 how to reproduce.
+
+The code is one file, eds2.c.  Its header comment states the identities.
+The functions, in the order of section 2:
+
+    psi_single    psi_k at one index (double-and-add)
+    prog          psi along an arithmetic progression, identity (I2)
+    shift         the one-convolution shift, identity (I3)
+    build_home    Theta_Z from the sumset decomposition
+    final_shift   Theta_Z moved onto all giant steps
+    inv_robust    what happens when an inversion fails
+    eds_stage2    the whole stage 2 (called from ecm.c)
+
+The tests:
+
+    test_eds.c    130 unit checks: each function above against a direct
+                  computation, and every failure case of section 2.9
+    test.eds      command-line cases, including a two-factor input
+    eds_research/e2e_eds.py
+                  planted factors: GMP-ECM's own stage 2 (-power 1) and
+                  -eds on the same stage-1 residue, truth from PARI/gp
+
+To check the identities without reading any of the code, compute psi_k
+from the recurrences of section 2.1 for a random curve modulo a small prime
+and test (I1), (I2) and (I3) directly; each is a few lines of PARI/gp or
+Python.
+
+The quickest end-to-end check (about two minutes after the build):
+
+    autoreconf -i && ./configure --with-gmp=/usr/local && make -j4
+    make check        # the last two tests are test_eds and test.eds
+    ./ecm -v -eds -resume eds_research/bench_out/c200.save 1e6 1e12
+    ./ecm -v -power 1 -resume eds_research/bench_out/c200.save 1e6 1e12
+
+The last two lines run the new and the existing stage 2 on the same
+stage-1 residue of a 200-digit number and print their times.  To try it on
+your own number: `ecm -eds B1 B2`, with any B1 and B2 you would otherwise
+use.  Section 10 has the commands behind every table.
+
+
 1. What the method is and what is claimed
 -----------------------------------------
 
