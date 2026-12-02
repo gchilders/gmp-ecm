@@ -665,7 +665,7 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
   timespec ts;
   clock_gettime (CLOCK_MONOTONIC, &ts);
   const double w0 = ts.tv_sec + 1e-9 * ts.tv_nsec;
-  double wg = w0;
+  double wg = w0, prog_next = 0.05;
 
   /* Every launch gets about BUDGET modular products' worth of work per
      curve, paced to ~100 ms (gpu_pace); the first ones are small, since
@@ -772,11 +772,14 @@ gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
           pos += cnt;
           k += cnt;
           batches++;
-          if (verbose >= OUTPUT_VERBOSE && (batches < 3 || batches % 100 == 0))
+          /* a line for the first call, then one per 5% of the giant steps */
+          const double frac = (double) (k - kstart) / (kend - kstart);
+          if (verbose >= OUTPUT_VERBOSE
+              && (batches == 1 || frac >= prog_next))
             {
               /* ETA from the wall time of the giant steps so far (the
                  setup before them is done) */
-              const double frac = (double) (k - kstart) / (kend - kstart);
+              prog_next = frac + 0.05;
               clock_gettime (CLOCK_MONOTONIC, &ts);
               const double now = ts.tv_sec + 1e-9 * ts.tv_nsec;
               printf ("GPU stage 2: giant step %lu/%lu (%.1f%%), %u "

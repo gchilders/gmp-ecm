@@ -109,10 +109,11 @@ struct s2p_prof {
    block's roots of G return after their stream synchronises, the
    sub-batch's values are copied back): no synchronisation is added.  A
    line once a sub-batch ends ("curves d/n") or a block ends ("curves d/n, block
-   b/k of the next m"), but only from S2P_PROG_FIRST seconds on and at
-   most one per S2P_PROG_EVERY seconds: a short stage 2 prints none. */
+   b/k of the next m"), but only from S2P_PROG_FIRST seconds on and only
+   when the progress has advanced by S2P_PROG_STEP of the whole since the
+   last line (about 20 lines for a long stage 2): a short one prints none. */
 #define S2P_PROG_FIRST 5.0
-#define S2P_PROG_EVERY 10.0
+#define S2P_PROG_STEP 0.05
 
 static double
 s2p_now ()
@@ -124,22 +125,23 @@ s2p_now ()
 
 struct s2p_progress {
   bool on;
-  double t0, last, total;
+  double t0, last, total, lastfrac;
   uint32_t curves;
   s2p_progress (int verbose, uint32_t todo, unsigned long k)
-    : on (verbose >= OUTPUT_VERBOSE), t0 (s2p_now ()), last (0),
+    : on (verbose >= OUTPUT_VERBOSE), t0 (s2p_now ()), last (0), lastfrac (0),
       total ((double) todo * (k + 2)), curves (todo) { }
   /* DONE units of TOTAL; true if a line is due (and then its tail is
      printed by eta ()) */
-  bool due ()
+  bool due (double done)
   {
     if (!on)
       return false;
     const double now = s2p_now ();
-    if (now - t0 < S2P_PROG_FIRST || (last > 0 && now - last
-                                                  < S2P_PROG_EVERY))
+    const double frac = done / std::max (total, 1.0);
+    if (now - t0 < S2P_PROG_FIRST || frac - lastfrac < S2P_PROG_STEP)
       return false;
     last = now;
+    lastfrac = frac;
     return true;
   }
   void eta (double done)
@@ -484,7 +486,9 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
               prof.mark (PH_RG);
               /* block b's roots are in (their stream synchronised): the
                  blocks before it are done or nearly */
-              if (!found && b > 0 && prog.due ())
+              if (!found && b > 0
+                  && prog.due ((double) ndone * (k + 2)
+                               + (double) live * (1 + b)))
                 {
                   outputf (OUTPUT_VERBOSE, "GPU stage 2: curves %u/%u, "
                            "block %lu/%lu of the next %u", ndone, todo, b,
@@ -559,7 +563,7 @@ gpu_ecm_stage2_poly (mpz_t *xs, int *array_found, mpz_t *As, const mpz_t N,
         }
       prof.mark (PH_HOST);
       ndone += live;
-      if (ndone < todo && prog.due ())
+      if (ndone < todo && prog.due ((double) ndone * (k + 2)))
         {
           outputf (OUTPUT_VERBOSE, "GPU stage 2: curves %u/%u", ndone, todo);
           prog.eta ((double) ndone * (k + 2));
