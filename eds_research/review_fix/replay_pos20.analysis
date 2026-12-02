@@ -1,0 +1,7 @@
+runs 1140 cases 60 {'pos20': 60}
+{'eds_checked': 1020, 'eds_found': 1020, 'eds_nominal': 960, 'pow1_checked': 120, 'pow1_found': 120, 'pow1_nominal': 120}
+eds vs -power 1 (range, eds, p1): count
+   ('big', 'eds', 'p1') 60
+   ('eqB2', 'eds', 'p1') 60
+detail {}
+violations: 0

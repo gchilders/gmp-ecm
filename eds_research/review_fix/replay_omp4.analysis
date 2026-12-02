@@ -1,0 +1,7 @@
+runs 1178 cases 62 {'pos25': 30, 'pos30': 8, 'two3': 12, 'two2': 12}
+{'eds_checked': 1462, 'eds_found': 1352, 'eds_nominal': 1280, 'pow1_checked': 172, 'pow1_found': 172, 'pow1_nominal': 172, 'EXTRA': 6}
+eds vs -power 1 (range, eds, p1): count
+   ('big', 'eds', 'p1') 86
+   ('eqB2', 'eds', 'p1') 86
+detail {('EXTRA', 'two3', 'D2310pt'): 1, ('EXTRA', 'two2', 'D2310pt'): 1, ('EXTRA', 'two3', 'D30030pt'): 2, ('EXTRA', 'two2', 'D30030pt'): 2}
+violations: 0

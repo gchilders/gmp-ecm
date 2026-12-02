@@ -1,0 +1,9 @@
+runs 2698 cases 142 {'neg20': 20, 'pos25': 30, 'neg25': 10, 'p1_25': 15, 'p3_25': 15, 'pos30': 8, 'edge20': 20, 'two3': 12, 'two2': 12}
+{'eds_checked': 2822, 'pow1_checked': 332, 'eds_found': 2202, 'eds_nominal': 2080, 'pow1_found': 272, 'pow1_nominal': 272, 'EXTRA': 6}
+eds vs -power 1 (range, eds, p1): count
+   ('big', '-', '-') 30
+   ('big', 'eds', 'p1') 136
+   ('eqB2', '-', '-') 30
+   ('eqB2', 'eds', 'p1') 136
+detail {('EXTRA', 'two3', 'D2310pt'): 1, ('EXTRA', 'two2', 'D2310pt'): 1, ('EXTRA', 'two3', 'D30030pt'): 2, ('EXTRA', 'two2', 'D30030pt'): 2}
+violations: 0
