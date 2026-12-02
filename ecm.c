@@ -2088,6 +2088,11 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
 #ifdef HAVE_ADDLAWS
 	      else if(E->type == ECM_EC_TYPE_MONTGOMERY)
 		  mpres_set_z(P.A, zE->a2, modulus);
+	      /* Hessian torsion curves (Z3xZ3, Z3xZ6): x^3+y^3+1 = 3 D x y with
+		 D in a4; hessian_to_weierstrass needs D in P.A (it was left
+		 unset, so stage 2 ran on the D = 0 curve) */
+	      else if(E->type == ECM_EC_TYPE_HESSIAN)
+		  mpres_set_z(P.A, zE->a4, modulus);
 #endif
               mpres_set_z (P.x, x, modulus);
               mpres_set_z (P.y, y, modulus);

@@ -1118,6 +1118,9 @@ build_curves_with_torsion_Z3xZ3(mpz_t f, mpmod_t n,
 	    ret = ECM_ERROR;
 	    break;
 	}
+	/* the curve's D (it was set to D = 0 before the loop and never
+	   updated, so the Weierstrass conversion used the wrong curve) */
+	mpz_set(tE[nc]->a4, D);
 	mpz_set(tP[nc]->x, u0);
 	mpz_set(tP[nc]->y, v0);
 	mpz_set_ui(tP[nc]->z, 1);
