@@ -40,6 +40,12 @@ SOFTWARE.
 #define htole64(x) (x)
 #define le64toh(x) (x)
 #endif
+#elif defined (__APPLE__)
+#include <libkern/OSByteOrder.h>
+#define htole32(x) OSSwapHostToLittleInt32(x)
+#define le32toh(x) OSSwapLittleToHostInt32(x)
+#define htole64(x) OSSwapHostToLittleInt64(x)
+#define le64toh(x) OSSwapLittleToHostInt64(x)
 #endif  /* HAVE_ENDIAN_H */
 #include <inttypes.h>
 #ifdef HAVE_MMAP
