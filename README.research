@@ -32,11 +32,11 @@ What is claimed:
 * The identities used are classical (division polynomials and their
   recurrences; the addition formula for x-coordinates; Lagrange
   interpolation of theta functions).  Nothing new is claimed about them.
-* The algorithm -- using these identities to move products of psi values
-  between arithmetic progressions of indices by one convolution, and so to
-  build an ECM stage 2 in the style of Montgomery-Kruppa's P+-1 stage 2 --
-  is, as far as the searches described in section 8 found, not previously
-  published.  Section 8 lists exactly what was and was not read; a
+* The algorithm uses these identities to move products of psi values
+  between arithmetic progressions of indices by one convolution, and so
+  builds an ECM stage 2 in the style of Montgomery-Kruppa's P+-1 stage 2.
+  As far as the searches described in section 8 found, it has not been
+  published before.  Section 8 lists exactly what was and was not read; a
   publication we did not find may exist.
 * On one CPU core, at equal effective coverage, its stage 2 is 2.7-3.65 times
   faster than GMP-ECM's strongest stage-2 configuration and 3.8-7.3 times
@@ -83,8 +83,8 @@ directly.
 2.3 Baby steps, giant steps and the sumset
 
 D = 2M with M odd and squarefree, h = D/2, giant steps g_m = (2m+1) h.  Z is
-a set of representatives of the units modulo D written as a sumset of
-symmetric arithmetic progressions:
+a set of phi(D) even integers, one for each class of units modulo D (the
+unit being h - z), written as a sumset of symmetric arithmetic progressions:
 
     R_f = { -(f-1), -(f-3), ..., f-3, f-1 },   R_{fr} = r R_f + R_r,
     Z = sum over primes p | M of (D/p) R_{p-1},
@@ -553,57 +553,88 @@ explains how to reproduce the bug on unpatched code.
 8. Prior art
 ------------
 
-What was searched and read is stated per item.  "Read" means read by one
-of the agents; most full texts were not accessible to them.
+A separate agent did the literature search (about 50 web searches plus
+direct downloads).  "Read" below means that agent read the passage named.
+Nothing here was checked by a human.
 
 * P. L. Montgomery and A. Kruppa, "Improved stage 2 to P+-1 factoring
-  algorithms", ANTS-VIII, LNCS 5011 (2008), 180-195.  The template: P+-1
-  stage 2 by evaluation along geometric progressions with one convolution,
-  and the sumset decomposition used here.  Not read in full (PDF not
-  accessible); its method is known to the authors through GMP-ECM's
-  pm1fs2.c and sets_long.c, which were read.
+  algorithms", ANTS-VIII, LNCS 5011 (2008), 180-195 (HAL inria-00188192).
+  The template for this work: a P+-1 stage 2 that evaluates along geometric
+  progressions with one convolution, and the sumset decomposition used
+  here.  Read: the introduction ("Those patterns are not present in ECM, so
+  these techniques do not apply there") and the reply to referees appended
+  to the HAL version ("No adaptation to ECM is imminent ... there is no
+  analogue of a geometric progression").  It has no Brent-Suyama extension.
 * A. Kruppa, "Speeding up integer multiplication and factorization", PhD
-  thesis, Universite Henri Poincare, Nancy, 2010 (HAL tel-01748662).
-  Existence confirmed; not read.
+  thesis, Nancy, 2010 (HAL tel-01748662).  Read: section 2.1 and the
+  conclusion, which asks "Is a stage 2 for ECM possible that is similarly
+  fast as stage 2 for P-1 and P+1?  Currently it is not clear how it might
+  work".
 * A. Bostan, P. Gaudry and E. Schost, "Linear recurrences with polynomial
   coefficients and application to integer factorization and Cartier-Manin
-  operator", SIAM J. Comput. 36 (2007), 1777-1806, Theorem 5 (shifting the
-  values of a polynomial on an arithmetic progression).  The name "BGS" is
-  from this result; EDS-BGS is its elliptic analogue.  Read only through
-  search snippets.
+  operator", SIAM J. Comput. 36 (2007), 1777-1806.  Read: section 3 and
+  Theorem 5 of the preprint (shifting the values of a polynomial on an
+  arithmetic progression, with kernel 1/(a + i - d)).  The name "BGS" comes
+  from this result.  (I3) on progressions is its elliptic counterpart; no
+  elliptic version appears in the paper.
 * H. Rosengren, "Elliptic hypergeometric functions", lecture notes,
-  arXiv:1608.06161, Prop. 1.6.1 (the elliptic Lagrange interpolation
-  formula behind (I3)).  Named in the user's prior-art list; not read by
-  the agent that wrote this file.
-* J. Tannery and J. Molk, "Elements de la theorie des fonctions
-  elliptiques", Gauthier-Villars, 1893-1902 (the volume of 1898):
-  classical theta-function identities.  Not read.
+  arXiv:1608.06161.  Read: section 1.6.  Prop. 1.6.1, eqs. (1.21)-(1.22),
+  is the interpolation identity behind (I3) in theta-function notation; a
+  footnote traces it to Tannery and Molk, "Elements de la theorie des
+  fonctions elliptiques", vol. III (1898), p. 46 (not read).  The notes give
+  no algorithm and no statement for progressions.
 * M. Ward, "Memoir on elliptic divisibility sequences", Amer. J. Math. 70
-  (1948), 31-74.  Elliptic divisibility sequences.  Not read.
+  (1948), 31-74.  Not read.  The relation behind (I2) was read in A. J. van
+  der Poorten and C. S. Swart, "Recurrence relations for elliptic
+  sequences" (arXiv:math/0412293), eq. (1), and in K. Stange's "Formulary
+  for elliptic divisibility sequences and elliptic nets", which also gives
+  (I1).
+* Z. Liao and F. Zhang, "Accelerating Stage 2 in ECM Using Elliptic
+  Divisibility Sequences", Theory of Computing Systems 70(3), 2026, DOI
+  10.1007/s00224-026-10284-9.  THE FULL TEXT WAS NOT READ (paywalled).
+  Read: the abstract and the reference list.  The abstract says the
+  recurrences of the sequence replace the group operations in stage 2 and
+  reports a 10.09% stage-2 speed-up over EECM-MPFQ at Dickson degree 1.
+  The reference list has no Bostan-Gaudry-Schost, no Montgomery-Kruppa and
+  no interpolation or convolution work.  The same authors' "Accelerating
+  Baby-step Giant-step Algorithm for Solving ECDLP Using Elliptic
+  Divisibility Sequences", IACR TCHES 2026(3), 518-540, was read in full:
+  it walks the sequence term by term and uses no convolution.  Our
+  inference is that the ECM paper is a standard continuation with cheaper
+  steps, a different and smaller technique.  That is an inference, and
+  this paper is the main gap in the search.
 * Zhihong Li, "Elliptic curve factoring method via FFTs with division
-  polynomials", PhD thesis, Purdue University (2006, the year given in the
-  user's prior-art list; the catalogue page read did not state it).
-  Abstract read: it uses division polynomials in the Weierstrass
-  parameter, not values along index progressions, and its abstract does
-  not describe a stage 2 of this kind.  Full text not read.
-* Liao and Zhang (2026), identified by the user's prior-art search: only
-  its abstract and reference list were read (by another agent); the full
-  text was not read, and the author of this file could not check its title,
-  venue or content, so no statement about it is made here.
-* Prime95/mprime 30.19 (G. Woltman): used as a measured baseline (5.2).
-  Its source was not read; what is said about its stage 2 comes from its
-  own log lines.  P. Atnashev and G. Woltman, "Prime pairing in algorithms
-  searching for smooth group order", IACR ePrint 2021/1462 (abstract read).
-* Also searched (abstract or snippet level): P. L. Montgomery's 1992 UCLA
-  thesis; Bostan-Schost on evaluation at special point sets; the ECFFT
-  papers of Ben-Sasson, Carmon, Kopparty and Levit (arXiv:2107.08473);
-  K. Stange, "Elliptic nets and elliptic curves" (arXiv:0710.1316).  None
-  of them describes this method.
+  polynomials", PhD thesis, Purdue, 2006 (CERIAS TR 2006-43).  Read: table
+  of contents, abstract, sections 1.3, 3.3 and Algorithm 4.1.1.  It treats
+  psi_m as a polynomial in the curve parameter and evaluates it at many
+  curves at once by FFT.  It is in effect a many-curve stage 1, with no
+  stage 2 of this kind.
+* Prime95/mprime 30.19 (G. Woltman).  Read: ecm.cpp and the header of
+  gwnum/polymult.c in the source.  Its ECM stage 2 builds product trees and
+  goes down a scaled remainder tree ("similar to the GMP-ECM program" in
+  the release notes); only its P-1 stage 2 follows Montgomery-Kruppa.  No
+  division polynomials and no Brent-Suyama extension.  It is also a
+  measured baseline here (5.2).
+* J.-M. Couveignes and R. Lercier, "Elliptic butterflies"
+  (arXiv:2510.27375), introduction read, and the ECFFT papers of
+  Ben-Sasson, Carmon, Kopparty and Levit (arXiv:2107.08473), abstract only.
+  These are FFT analogues that need a rational point of 2-power order, not
+  a shift along the multiples of an arbitrary point.
+* Checked at abstract or snippet level only, and found to use the standard
+  continuation or tree stage 2: Brent-Kruppa-Zimmermann's FFT chapter
+  (section 8.2.4 read in full), GMP-ECM's NEWS and TODO (read), AVX-ECM,
+  EECM, Bos-Kleinjung 2012, Bouvier-Imbert 2020, Miele et al. 2014, FLINT,
+  and A. Hone's Somos-sequence ECM papers (stage 1 only).
+* Not obtained: P. L. Montgomery's 1992 UCLA thesis; D. V. and G. V.
+  Chudnovsky, "Sequences of numbers generated by addition in formal groups
+  and new primality and factorization tests" (1986); R. Shipsey's and
+  C. Swart's theses on elliptic divisibility sequences.
 
-No source found describes an ECM stage 2 that multiplies division
-polynomial values moved between index progressions by convolutions.  Since
-most full texts were not read, this is a statement about what was found,
-not a proof of novelty.
+No source found describes an ECM stage 2 that moves products of division
+polynomial values between index progressions by convolutions.  The search
+agent put its confidence that the algorithm is new at about 75-80%, with
+the unread Liao-Zhang paper as the main reason it is not higher.  This is
+a statement about what was found, not a proof of novelty.
 
 
 9. Known limitations and open questions
@@ -621,7 +652,9 @@ not a proof of novelty.
   Prime95's arithmetic is much faster for numbers of this special form.
 * The cost model's constants were fitted on this machine.
 * The probability model used for Prime95's Edwards curves was not checked.
-* Not tested: GPU stage 2 (it is separate); numbers above 300 digits.
+* Not tested: -eds in a build configured with --enable-gpu beyond
+  compiling it and running test_eds (the GPU stage 2 is separate code and
+  does not use this method on this branch); numbers above 300 digits.
 
 
 10. How to reproduce
