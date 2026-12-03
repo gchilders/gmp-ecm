@@ -420,6 +420,56 @@ product.
     steeply (1000 and 2000 bits), which E5 should look at, e.g. solo or
     2-thread kernels at L 16-32.
 
+### E3 (2026-12-02, T4, jobs 522795 and 522797)
+
+- **ed_mp**, the middle product: y[i] = sum_j u[j] ker[i + j], i < M.
+  - It uses gpu_rns, created on first use with below_2n set. Numbers are
+    repacked from n words to gpu_rns's NL words and back.
+  - u is transformed once per curve batch (gpu_rns_prep). The kernel is
+    convolved in blocks of Mb = lb - n1 + 1 outputs (gpu_rns_conv_prep,
+    window from n1 - 1, cyclic length lb >= n1 + Mb - 1), so the wrap falls
+    in the discarded low outputs. That is eds2.c's layout.
+  - lb is the smallest power of two >= n1 + M - 1, capped by gpu_rns's limit
+    (2^18 here). Curves go in batches sized by GMPECM_EDS_CONV_MB (1 GB by
+    default).
+  - Development overrides: GMPECM_EDS_MP_LG forces short blocks.
+- **ed_shift** is eds2.c's shift() step by step, including both of its
+  forms:
+  - one sequence when c is a non-positive multiple of D, offset -c/D;
+  - otherwise two sequences.
+  - It returns -1 where eds2.c fails: c = 0, or a target on the grid.
+- **Montgomery factors.** The convolution of two Montgomery inputs carries
+  R^2. The extra R goes into 1/psi_{-c} through one multiply by the raw 1, so
+  no separate pass is needed.
+- **Correctness.** gpu_eds_shift is compared with eds2.c's shift() (through
+  eds_ref_shift; the schoolbook middle product, since mpzspm is NULL) for:
+  - the home window (n1 = 480, M = 1000);
+  - a build-like shift (M = 1100, off the step-D grid);
+  - two sequences (n1 = 100, M = 300);
+  - D = 2310 with M < n1;
+  - 300, 665, 1000 and 2000 bits, 16 curves;
+  - forced short blocks (MP_LG 11 and 10) and curve batches (CONV_MB 1,
+    21 curves).
+
+  The test passes with 22,650,683 values equal and 0 failures.
+- **Speed (c200, T4; one complete shift: sequences with inverses, kernel,
+  middle product, final products):**
+
+  | curves | D | n1 -> M | per curve | per output per curve |
+  |---|---|---|---|---|
+  | 256 | 30030 | 5760 -> 10625 | 1.57 ms | 148 ns |
+  | 1024 | 2310 | 480 -> 15905 | 1.20 ms | 75 ns |
+
+  - The middle products are 16-29% of the profile. Most of the time goes to
+    the length n1 + M - 1 progressions (a, b and their inverses).
+  - The final shift (E4) continues these sequences across blocks instead of
+    rebuilding them, so it should cost less per output.
+- **Memory.** A single shift holds all curves' full-length vectors at once.
+  At c200 that is about 14 MB per curve for n1 + M = 16K, so 1024 curves at
+  D = 30030 and 2048 at D = 2310 ran out of memory on the T4 (16 GB). E4's
+  block-continued final shift and curve sub-batching against cudaMemGetInfo
+  will fix this.
+
 ### Measurements and default criteria
 
 Measure factors per hour (curves/s x per-curve success probability at the

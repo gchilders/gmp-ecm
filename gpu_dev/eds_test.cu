@@ -20,6 +20,8 @@ void eds_ref_psi (int64_t k, mpz_t r);
 int eds_ref_prog (int64_t e, int64_t step, size_t L, mpz_t *out, mpz_t *inv,
                   int mode);
 int eds_ref_IF (int64_t D, size_t nmax, mpz_t *out);
+int eds_ref_shift (int64_t D, mpz_t *T, size_t n1, int64_t v0, int64_t w0,
+                   size_t M, mpz_t *out);
 }
 
 static gmp_randstate_t rs;
@@ -217,6 +219,84 @@ run (int bits, int C, uint32_t tpi, uint32_t L, int ydead)
   mpz_clears (N, p, t, NULL);
 }
 
+struct scase { int64_t D; size_t n1; int64_t v0, w0; size_t M; const char *what; };
+
+/* eds2.c's shift against the GPU's, on random T for C curves */
+static void
+run_shift (int bits, int C)
+{
+  mpz_t N, p, t;
+  mpz_inits (N, p, t, NULL);
+  mpz_urandomb (p, rs, bits / 2);
+  mpz_setbit (p, bits / 2 - 1);
+  mpz_nextprime (p, p);
+  mpz_urandomb (t, rs, bits - bits / 2);
+  mpz_setbit (t, bits - bits / 2 - 1);
+  mpz_nextprime (t, t);
+  mpz_mul (N, p, t);
+  gpu_eds *E = gpu_eds_create (N, C, 0);
+  printf ("%5d bits, %3d curves, shift (v %u, p %u, r %u):", bits, C,
+          E->fv.tpi, E->fp.tpi, E->fr.tpi);
+  fflush (stdout);
+  long f0 = failures;
+  mpz_t *x = zvec (C), *y = zvec (C), *a = zvec (C), *ref = zvec (6);
+  for (int c = 0; c < C; c++)
+    {
+      mpz_urandomm (x[c], rs, N);
+      mpz_urandomm (y[c], rs, N);
+      mpz_urandomm (a[c], rs, N);
+    }
+  gpu_eds_setup (E, x, y, a);
+  const int64_t h = 15015, k0 = -239;        /* D = 30030, n1 = 480 */
+  const scase sc[] = {
+    /* home window -> the next window (c = -D n1: one sequence) */
+    { 30030, 480, (2 * k0 + 1) * h, (2 * (k0 + 480) + 1) * h, 1000, "home" },
+    /* a build step: targets off the grid by a summand */
+    { 30030, 480, (2 * k0 + 1) * h, (2 * (k0 - 300) + 1) * h - 2002, 1100,
+      "build" },
+    /* c not a multiple of D: two sequences */
+    { 30030, 100, 12345, 12345 + 7 * 30030 + 11, 300, "two seq" },
+    /* M < n1 */
+    { 2310, 480, 1155 * (2 * k0 + 1), 1155 * (2 * k0 + 1) - 4, 50, "short" },
+  };
+  for (const scase &q : sc)
+    {
+      mpz_t *T = zvec ((size_t) C * q.n1), *go = zvec ((size_t) C * q.M);
+      mpz_t *ro = zvec (q.M);
+      for (size_t i = 0; i < (size_t) C * q.n1; i++)
+        mpz_urandomm (T[i], rs, N);
+      int gr = gpu_eds_shift (E, q.D, T, q.n1, q.v0, q.w0, q.M, go);
+      for (int c = 0; c < C && gr == 0; c++)
+        {
+          eds_ref_init (N, x[c], y[c], a[c], ref);
+          if (eds_ref_shift (q.D, T + (size_t) c * q.n1, q.n1, q.v0, q.w0, q.M,
+                             ro))
+            {
+              fprintf (stderr, "cpu shift failed (%s)\n", q.what);
+              failures++;
+              break;
+            }
+          for (size_t i = 0; i < q.M; i++)
+            cmp (q.what, c, i, go[(size_t) c * q.M + i], ro[i]);
+        }
+      if (gr != 0)
+        {
+          fprintf (stderr, "gpu shift failed (%s)\n", q.what);
+          failures++;
+        }
+      zfree (T, (size_t) C * q.n1);
+      zfree (go, (size_t) C * q.M);
+      zfree (ro, q.M);
+    }
+  printf (" %s\n", failures == f0 ? "ok" : "FAILED");
+  zfree (x, C);
+  zfree (y, C);
+  zfree (a, C);
+  zfree (ref, 6);
+  gpu_eds_destroy (E);
+  mpz_clears (N, p, t, NULL);
+}
+
 /* throughput of the pieces at BITS for C curves: psi_single and the
    progression recurrence (mulmods per second, all curves) */
 static void
@@ -280,11 +360,65 @@ bench (int bits, int C, const char *shape = NULL)
   mpz_clear (N);
 }
 
+/* time of one shift of N1 values to M targets for C curves (D = 30030 or
+   DD, random T), per output per curve */
+static void
+bench_shift (int bits, int C, size_t n1, size_t M, int64_t D)
+{
+  mpz_t N;
+  mpz_init (N);
+  mpz_urandomb (N, rs, bits);
+  mpz_setbit (N, bits - 1);
+  mpz_nextprime (N, N);
+  gpu_eds *E = gpu_eds_create (N, C, 0);
+  mpz_t *x = zvec (C), *y = zvec (C), *a = zvec (C);
+  for (int c = 0; c < C; c++)
+    {
+      mpz_urandomm (x[c], rs, N);
+      mpz_urandomm (y[c], rs, N);
+      mpz_urandomm (a[c], rs, N);
+    }
+  gpu_eds_setup (E, x, y, a);
+  const int64_t h = D / 2, k0 = -(int64_t) (n1 / 2) + 1;
+  ed_set_IF (E, D, n1);
+  uint32_t *T = ed_alloc (E, (size_t) C * n1), *o = ed_alloc (E, (size_t) C * M);
+  ed_vop (E, VO_COPY, n1, ed_o (T, n1, 1), ed_o (E->d_IF, E->nIF, 1),
+          ed_o (NULL, 0, 0));
+  CUDA_CHECK (cudaDeviceSynchronize ());
+  for (int rep = 0; rep < 2; rep++)
+    {
+      auto t0 = std::chrono::steady_clock::now ();
+      int r = ed_shift (E, o, M, T, n1, n1, (2 * k0 + 1) * h,
+                        (2 * (k0 + (int64_t) n1 + 1000 * rep) + 1) * h, M);
+      CUDA_CHECK (cudaDeviceSynchronize ());
+      double s = std::chrono::duration<double> (
+          std::chrono::steady_clock::now () - t0).count ();
+      if (rep == 1)
+        printf ("%5d bits, %d curves: shift n1 = %zu -> M = %zu (D = %ld): "
+                "%.1f ms, %.3f ms per curve, %.1f ns per output per curve%s\n",
+                bits, C, n1, M, (long) D, s * 1e3, s * 1e3 / C,
+                s * 1e9 / ((double) C * M), r ? " (FAILED)" : "");
+    }
+  ed_free (E, T);
+  ed_free (E, o);
+  zfree (x, C);
+  zfree (y, C);
+  zfree (a, C);
+  gpu_eds_destroy (E);
+  mpz_clear (N);
+}
+
 int
 main (int argc, char **argv)
 {
   gmp_randinit_default (rs);
   gmp_randseed_ui (rs, 20261202);
+  if (argc > 5 && strcmp (argv[1], "shift") == 0)
+    {
+      bench_shift (atoi (argv[2]), atoi (argv[3]), atol (argv[4]),
+                   atol (argv[5]), argc > 6 ? atol (argv[6]) : 30030);
+      return 0;
+    }
   if (argc > 3 && strcmp (argv[1], "one") == 0)
     {
       bench (atoi (argv[2]), atoi (argv[3]), argc > 4 ? argv[4] : NULL);
@@ -320,6 +454,17 @@ main (int argc, char **argv)
   setenv ("GMPECM_EDS_CHAINS", "7", 1);
   run (1000, 37, 0, 0, 5);
   unsetenv ("GMPECM_EDS_CHAINS");
+  /* the shift: default, blocked transforms (2^11, 2^10), small curve
+     batches */
+  for (int b : { 300, 665, 1000, 2000 })
+    run_shift (b, 16);
+  setenv ("GMPECM_EDS_MP_LG", "11", 1);
+  run_shift (665, 16);
+  setenv ("GMPECM_EDS_MP_LG", "10", 1);
+  setenv ("GMPECM_EDS_CONV_MB", "1", 1);
+  run_shift (665, 21);
+  unsetenv ("GMPECM_EDS_MP_LG");
+  unsetenv ("GMPECM_EDS_CONV_MB");
   /* solo and narrow at the same sizes */
   run (300, 37, 2, 5, -1);
   run (665, 37, 1, 24, 7);

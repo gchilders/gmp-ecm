@@ -1,6 +1,7 @@
 /* gpu_eds.h: EDS-BGS stage 2 (eds2.c) on the GPU, for a batch of curves
-   on one N.  Work in progress (gpu_dev/eds_plan.md, Phase 3): E1 has the
-   curve setup, psi_single, projective progressions and the R_k table.
+   on one N.  Work in progress (gpu_dev/eds_plan.md, Phase 3): it has the
+   curve setup, psi_single, progressions, the R_k table (E1-E2) and the
+   shift as an RNS middle product (E3).
 
 Copyright 2026 Greg Childers
 
@@ -58,5 +59,11 @@ int gpu_eds_prog (gpu_eds *E, int64_t e, int64_t step, size_t L, mpz_t *out,
 
 /* The R_k table for D: OUT[c * NMAX + k] = 1/prod_{d=1..k} psi_{dD} */
 int gpu_eds_IF (gpu_eds *E, int64_t D, size_t nmax, mpz_t *out);
+
+/* eds2.c's shift: OUT[c * M + i] = Theta_S[w0 + iD], i < M, from
+   T[c * N1 + j] = Theta_S[v0 + jD], j < N1 (any values: the same formula).
+   Returns 0, or -1 for eds2.c's errors. */
+int gpu_eds_shift (gpu_eds *E, int64_t D, const mpz_t *T, size_t n1,
+                   int64_t v0, int64_t w0, size_t M, mpz_t *out);
 
 #endif /* _GPU_EDS_H */

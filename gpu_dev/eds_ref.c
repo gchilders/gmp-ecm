@@ -107,3 +107,34 @@ eds_ref_IF (int64_t D, size_t nmax, mpz_t *out)
     mpres_get_z (out[k], ref_E->IF[k], ref_mod);
   return r != EDS_OK;
 }
+
+/* eds2.c's shift for the current curve: OUT[i] = Theta_S[w0 + iD], i < M,
+   from T[j], j < N1 (R_k table of D made for N1; schoolbook middle
+   products).  Returns 0 or nonzero (eds2.c error). */
+int
+eds_ref_shift (int64_t D, mpz_t *T, size_t n1, int64_t v0, int64_t w0,
+               size_t M, mpz_t *out)
+{
+  mpres_t *t, *o;
+  size_t i;
+  int r;
+  if (ref_E->IF != NULL)
+    {
+      vec_clear (ref_E->IF, ref_E->nIF, ref_E);
+      ref_E->IF = NULL;
+    }
+  ref_E->D = D;
+  ref_E->status = EDS_OK;
+  if (make_IF (ref_E, n1) != EDS_OK)
+    return 1;
+  t = vec_init (n1, ref_E);
+  o = vec_init (M, ref_E);
+  for (i = 0; i < n1; i++)
+    mpres_set_z (t[i], T[i], ref_mod);
+  r = shift (ref_E, o, t, n1, v0, w0, M);
+  for (i = 0; r == EDS_OK && i < M; i++)
+    mpres_get_z (out[i], o[i], ref_mod);
+  vec_clear (t, n1, ref_E);
+  vec_clear (o, M, ref_E);
+  return r != EDS_OK;
+}
