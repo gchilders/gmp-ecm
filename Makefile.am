@@ -49,8 +49,9 @@ libecm_la_CPPFLAGS = $(MULREDCINCPATH)
 libecm_la_CFLAGS = $(OPENMP_CFLAGS) -g -lpthread
 # www.gnu.org/software/libtool/manual/html_node/Updating-version-info.html
 # If any interfaces have been added, removed, or changed since the last
-# update, increment current, and set revision to 0.
-libecm_la_LDFLAGS = $(LIBECM_LDFLAGS) -version-info 1:0:0 -g
+# update, increment current, and set revision to 0.  2:0:0: ecm_params
+# gained the eds field and ecm() its eds argument (EDS-BGS stage 2).
+libecm_la_LDFLAGS = $(LIBECM_LDFLAGS) -version-info 2:0:0 -g
 libecm_la_LIBADD = $(MULREDCLIBRARY)
 if WANT_GPU 
   libecm_la_SOURCES += cudacommon.cu

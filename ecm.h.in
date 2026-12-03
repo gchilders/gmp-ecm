@@ -122,10 +122,12 @@ typedef struct
   unsigned long gw_b;  /* use for gwnum stage 1 if input has form k*b^n+c */
   unsigned long gw_n;  /* use for gwnum stage 1 if input has form k*b^n+c */
   signed long gw_c;    /* use for gwnum stage 1 if input has form k*b^n+c */
-  long eds;            /* ECM stage 2 by EDS-BGS (eds2.c): 0 = no (default),
-                          1 = yes with automatic D, > 1: yes with this D */
   signed long gw_cl_flag; /* command line flag: -1 = -force-no-gwnum, 1 = -force-gwnum,
                           0 = no command, use default thresholds */
+  /* added after gw_cl_flag so that the older fields keep their offsets
+     (the struct still grows: libecm's version-info is 2:0:0) */
+  long eds;            /* ECM stage 2 by EDS-BGS (eds2.c): 0 = no (default),
+                          1 = yes with automatic D, > 1: yes with this D */
 } __ecm_param_struct;
 typedef __ecm_param_struct ecm_params[1];
 typedef __ecm_param_struct *ecm_params_ptr;

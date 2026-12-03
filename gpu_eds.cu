@@ -800,6 +800,11 @@ struct gpu_eds {
   gpu_rns *rns;                  /* middle products */
   double conv_bytes;             /* memory for one batch of them */
   uint64_t chains;               /* chains per progression (0: automatic) */
+  bool coarse;                   /* chain starts by one coarse recurrence */
+  bool pool;                     /* stream-ordered allocations */
+  bool failed;                   /* an inversion failed for no one curve */
+  int (*stop) (void);            /* stop_asap (or NULL), see ed_final */
+  cudaMemPool_t mp;              /* ... from this pool (E's own) */
   cudaStream_t st;
 };
 
@@ -807,16 +812,18 @@ struct gpu_eds {
    by gpu_eds_destroy */
 #include <chrono>
 enum { EP_VOP, EP_PSI, EP_UP, EP_HOST, EP_DOWN, EP_REC, EP_PREFIX,
-       EP_SETUP, EP_ALLOC, EP_CONV, EP_N };
+       EP_SETUP, EP_ALLOC, EP_CONV, EP_OTHER, EP_N };
 static const char *ep_name[EP_N] = { "elementwise", "psi_single",
                                      "inverse up", "inverse host",
                                      "inverse down", "recurrence", "prefix",
                                      "setup", "alloc/free",
-                                     "middle products" };
+                                     "middle products", "other" };
 static struct {
   int on = -1;
   double ms[EP_N] = { 0 };
   long calls[EP_N] = { 0 };
+  double psi_k = 0;              /* psi_single indices (per curve) */
+  double rec_t = 0;              /* recurrence terms (per curve) */
   std::chrono::steady_clock::time_point t0;
 } edp;
 
@@ -848,7 +855,10 @@ static void
 ed_free (const gpu_eds *E, void *p)
 {
   ed_pb (E);
-  CUDA_CHECK (cudaFree (p));
+  if (E->pool)
+    CUDA_CHECK (cudaFreeAsync (p, E->st));
+  else
+    CUDA_CHECK (cudaFree (p));
   ed_pe (E, EP_ALLOC);
 }
 
@@ -891,15 +901,39 @@ ed_watch (void)
     }
 }
 
+/* WORDS 32-bit words of device memory: cudaMalloc, or with
+   GMPECM_EDS_POOL stream-ordered from E's own pool (freed blocks are kept
+   for reuse until ed_trim gives them back) */
 static uint32_t *
-ed_alloc (const gpu_eds *E, size_t numbers)
+ed_walloc (const gpu_eds *E, size_t words)
 {
   uint32_t *p;
   ed_pb (E);
-  CUDA_CHECK (cudaMalloc (&p, (numbers ? numbers : 1) * E->n * 4));
+  if (E->pool)
+    CUDA_CHECK (cudaMallocFromPoolAsync ((void **) &p,
+                                         (words ? words : 1) * 4, E->mp,
+                                         E->st));
+  else
+    CUDA_CHECK (cudaMalloc (&p, (words ? words : 1) * 4));
   ed_pe (E, EP_ALLOC);
   ed_watch ();
   return p;
+}
+
+/* give the pool's free blocks back to the device: between phases whose
+   sizes differ, and for gpu_rns's own allocations */
+static void
+ed_trim (const gpu_eds *E)
+{
+  CUDA_CHECK (cudaStreamSynchronize (E->st));
+  if (E->pool)
+    CUDA_CHECK (cudaMemPoolTrimTo (E->mp, 0));
+}
+
+static uint32_t *
+ed_alloc (const gpu_eds *E, size_t numbers)
+{
+  return ed_walloc (E, numbers * E->n);
 }
 
 static uint32_t
@@ -989,11 +1023,12 @@ ed_psi (gpu_eds *E, const std::vector<int64_t> &ks, ed_opd out)
       if (E->d_ks != NULL)
         ed_free (E, E->d_ks);
       E->ks_cap = ks.size () * 2;
-      CUDA_CHECK (cudaMalloc (&E->d_ks, E->ks_cap * sizeof (int64_t)));
+      E->d_ks = (int64_t *) ed_walloc (E, E->ks_cap * 2);
     }
   CUDA_CHECK (cudaMemcpyAsync (E->d_ks, ks.data (),
                                ks.size () * sizeof (int64_t),
                                cudaMemcpyHostToDevice, E->st));
+  edp.psi_k += (double) ks.size ();
   uint64_t w = 32 / E->fp.tpi, Cp = (E->C + w - 1) / w * w;
   uint64_t count = Cp * ks.size ();
   ed_pb (E);
@@ -1105,9 +1140,15 @@ ed_inv (gpu_eds *E, uint32_t *buf, uint64_t cnt)
       if (!found)
         {
           /* the product of all is not invertible but no curve's is: N
-             has a factor in common with R, or something is wrong */
+             has a factor in common with R, or something is wrong.  The
+             run fails (gpu_eds_stage2 returns -1 and the CPU takes over);
+             the elements become 1 so that the work in flight stays
+             defined. */
           fprintf (stderr, "GPU EDS: inversion failed with no culprit\n");
-          abort ();
+          E->failed = true;
+          ed_vop (E, VO_SET1, cnt, ed_o (buf, cnt, 1), ed_o (NULL, 0, 0),
+                  ed_o (NULL, 0, 0));
+          break;
         }
     }
   mpz_clears (v, t, NULL);
@@ -1133,7 +1174,6 @@ ed_coef (gpu_eds *E, int64_t s)
   ed_vop (E, VO_SQR, 1, ed_o (AB, 2, 0), ed_o (AB, 2, 0), ed_o (NULL, 0, 0));
   ed_vop (E, VO_MUL, 1, ed_o (ed_at (E, AB, 1), 2, 0),
           ed_o (ed_at (E, tmp, 2), 3, 0), ed_o (iv, 1, 0));
-  CUDA_CHECK (cudaStreamSynchronize (E->st));
   ed_free (E, tmp);
   ed_free (E, iv);
   E->coef[s] = AB;
@@ -1172,18 +1212,25 @@ ed_prog (gpu_eds *E, uint32_t *out, uint64_t osc, uint32_t *inv,
           ed_inv (E, T, len);
           ed_vop (E, VO_COPY, len, ed_o (inv, isc, 1), ed_o (T, len, 1),
                   ed_o (NULL, 0, 0));
-          CUDA_CHECK (cudaStreamSynchronize (E->st));
           ed_free (E, T);
         }
       return 0;
     }
-  /* chains: enough instances to fill the GPU, at least ED_LC_MIN terms */
-  uint64_t Ch = (E->target + C - 1) / C, Lc;
+  /* chains of Lc terms: Lc a power of 2 (so the coarse steps Lc step
+     repeat and their coefficients are cached), at least ED_LC_MIN, giving
+     about enough instances to fill the GPU */
+  uint64_t Ch, Lc;
   if (E->chains > 0)
-    Ch = E->chains;
-  Lc = (len + Ch - 1) / Ch;
-  if (Lc < ED_LC_MIN)
-    Lc = ED_LC_MIN;
+    {
+      Ch = E->chains;
+      Lc = std::max ((len + Ch - 1) / Ch, (uint64_t) ED_LC_MIN);
+    }
+  else
+    {
+      Lc = ED_LC_MIN;
+      while (Lc < len && ((len + Lc - 1) / Lc) * C > E->target)
+        Lc *= 2;
+    }
   if (Lc > len)
     Lc = len;
   Ch = (len + Lc - 1) / Lc;
@@ -1192,6 +1239,41 @@ ed_prog (gpu_eds *E, uint32_t *out, uint64_t osc, uint32_t *inv,
   uint32_t *st = ed_alloc (E, C * Ch * 4);
   if (Ch == 1)
     ed_psi (E, { e, e + step, e + 2 * step, e + 3 * step }, ed_o (st, 4, 1));
+  else if (Ch >= 5 && E->coarse)
+    {
+      /* the starts of all chains at once: start t of chain h is term h of
+         the coarse progression t (step Lc step, from e + t step), and the
+         recurrence over the 4 coarse progressions as chains (term h of
+         chain t at 4 h + t) leaves them in ST's order.  Chain h < 4 is
+         full (Ch >= 5), so the 16 coarse starts are terms. */
+      const int64_t S = (int64_t) Lc * step;
+      uint32_t *AB2 = ed_coef (E, S);
+      std::vector<int64_t> ks (16);
+      for (int t = 0; t < 4; t++)
+        for (int u = 0; u < 4; u++)
+          ks[t * 4 + u] = e + t * step + u * S;
+      uint32_t *st2 = ed_alloc (E, C * 16);
+      uint32_t *n2 = ed_alloc (E, C * 4 * Ch), *d2 = ed_alloc (E, C * 4 * Ch);
+      ed_psi (E, ks, ed_o (st2, 16, 1));
+      edp.rec_t += 4.0 * Ch;
+      ed_pb (E);
+      E->fr.k->rec<<<ed_blk (E->fr.tpi, C * 4), GPU_TPB, 0, E->st>>> (
+           E->fr.tpi, C, 4, Ch, 4 * Ch, ed_c (E), n2, d2, st2, AB2);
+      CUDA_CHECK (cudaGetLastError ());
+      ed_pe (E, EP_REC);
+      /* the last chain's missing starts (t >= Llast): 1 / 1 */
+      if (Llast < 4)
+        for (uint32_t *V : { n2, d2 })
+          ed_vop (E, VO_SET1, 4 - Llast,
+                  ed_o (ed_at (E, V, 4 * (Ch - 1) + Llast), 4 * Ch, 1),
+                  ed_o (NULL, 0, 0), ed_o (NULL, 0, 0));
+      ed_inv (E, d2, 4 * Ch);
+      ed_vop (E, VO_MUL, 4 * Ch, ed_o (st, 4 * Ch, 1), ed_o (n2, 4 * Ch, 1),
+              ed_o (d2, 4 * Ch, 1));
+      ed_free (E, st2);
+      ed_free (E, n2);
+      ed_free (E, d2);
+    }
   else
     {
       /* term t of every chain from a coarse progression of step Lc step */
@@ -1210,11 +1292,11 @@ ed_prog (gpu_eds *E, uint32_t *out, uint64_t osc, uint32_t *inv,
           ed_vop (E, VO_COPY, Ct, ed_o (ed_at (E, st, t), Ch * 4, 4),
                   ed_o (cs, Ct, 1), ed_o (NULL, 0, 0));
         }
-      CUDA_CHECK (cudaStreamSynchronize (E->st));
       ed_free (E, cs);
     }
   /* interleaved chains (see ed_rec_kernel): P places per curve */
   const uint64_t P = Ch * Lc;
+  edp.rec_t += (double) P;
   uint32_t *num = ed_alloc (E, C * P), *den = ed_alloc (E, C * P);
   ed_pb (E);
   E->fr.k->rec<<<ed_blk (E->fr.tpi, C * Ch), GPU_TPB, 0, E->st>>> (
@@ -1245,10 +1327,8 @@ ed_prog (gpu_eds *E, uint32_t *out, uint64_t osc, uint32_t *inv,
       di.ch = ni.ch = Ch;
       ed_vop (E, VO_MUL, len, ed_o (out, osc, 1), nu, di);
       ed_vop (E, VO_MUL, len, ed_o (inv, isc, 1), ni, de);
-      CUDA_CHECK (cudaStreamSynchronize (E->st));
       ed_free (E, T);
     }
-  CUDA_CHECK (cudaStreamSynchronize (E->st));
   ed_free (E, num);
   ed_free (E, den);
   ed_free (E, st);
@@ -1289,7 +1369,6 @@ ed_prefix (gpu_eds *E, ed_opd v, uint64_t len)
   ed_pe (E, EP_PREFIX);
   if (tot != NULL)
     {
-      CUDA_CHECK (cudaStreamSynchronize (E->st));
       ed_free (E, tot);
     }
 }
@@ -1309,7 +1388,6 @@ ed_IF (gpu_eds *E, uint32_t *IF, int64_t D, uint64_t nmax)
     {
       ed_prefix (E, ed_o (IF, nmax, 1), nmax);
     }
-  CUDA_CHECK (cudaStreamSynchronize (E->st));
   ed_free (E, seq);
   return r;
 }
@@ -1363,8 +1441,7 @@ ed_mp_prep (gpu_eds *E, uint32_t *prep, uint32_t *u, uint64_t usc,
     B = 1;
   if (B > C)
     B = C;
-  uint32_t *Up;
-  CUDA_CHECK (cudaMalloc (&Up, B * n1 * NL * 4));
+  uint32_t *Up = ed_walloc (E, B * n1 * NL);
   for (uint64_t g0 = 0; g0 < C; g0 += B)
     {
       const uint64_t Bg = C - g0 < B ? C - g0 : B, t = Bg * n1 * NL;
@@ -1377,7 +1454,7 @@ ed_mp_prep (gpu_eds *E, uint32_t *prep, uint32_t *u, uint64_t usc,
       CUDA_CHECK (cudaDeviceSynchronize ());
       ed_pe (E, EP_CONV);
     }
-  CUDA_CHECK (cudaFree (Up));
+  ed_free (E, Up);
 }
 
 /* LG for a middle product of N1 + M - 1 terms (capped) */
@@ -1412,8 +1489,6 @@ ed_mp (gpu_eds *E, uint32_t *y, uint64_t ysc, uint32_t *u, uint64_t usc,
   if (lb < n1 + 1)
     return -1;
   const uint64_t Mb = lb - n1 + 1;
-  /* words per curve: transforms of u and of a kernel block, packed u,
-     kernel and outputs */
   /* per curve: gpu_rns's transform scratch (kept between calls), u's
      transforms unless given, packed u, kernel and outputs */
   const double per = 4.0 * ((prep0 != NULL ? 1.0 : 2.0) * P * lb
@@ -1426,11 +1501,11 @@ ed_mp (gpu_eds *E, uint32_t *y, uint64_t ysc, uint32_t *u, uint64_t usc,
   uint32_t *Up = NULL, *Kp, *Yp, *prep = NULL;
   if (prep0 == NULL)
     {
-      CUDA_CHECK (cudaMalloc (&Up, B * n1 * NL * 4));
-      CUDA_CHECK (cudaMalloc (&prep, B * P * lb * 4));
+      Up = ed_walloc (E, B * n1 * NL);
+      prep = ed_walloc (E, B * P * lb);
     }
-  CUDA_CHECK (cudaMalloc (&Kp, B * L * NL * 4));
-  CUDA_CHECK (cudaMalloc (&Yp, B * M * NL * 4));
+  Kp = ed_walloc (E, B * L * NL);
+  Yp = ed_walloc (E, B * M * NL);
   for (uint64_t g0 = 0; g0 < C; g0 += B)
     {
       const uint64_t Bg = C - g0 < B ? C - g0 : B;
@@ -1464,13 +1539,9 @@ ed_mp (gpu_eds *E, uint32_t *y, uint64_t ysc, uint32_t *u, uint64_t usc,
       CUDA_CHECK (cudaGetLastError ());
       ed_pe (E, EP_CONV);
     }
-  CUDA_CHECK (cudaStreamSynchronize (E->st));
-  if (Up != NULL)
-    CUDA_CHECK (cudaFree (Up));
-  CUDA_CHECK (cudaFree (Kp));
-  CUDA_CHECK (cudaFree (Yp));
-  if (prep != NULL)
-    CUDA_CHECK (cudaFree (prep));
+  for (uint32_t *x : { Up, Kp, Yp, prep })
+    if (x != NULL)
+      ed_free (E, x);
   return 0;
 }
 
@@ -1569,7 +1640,6 @@ ed_shift (gpu_eds *E, uint32_t *out, uint64_t osc, uint32_t *T,
             ed_o (ed_at (E, kp, n1 - 1), L, 1));
   }
  done:
-  CUDA_CHECK (cudaStreamSynchronize (E->st));
   for (uint32_t *x : { seq, sinv, bseq, tb, u, ker, kp })
     if (x != NULL)
       ed_free (E, x);
@@ -1691,7 +1761,6 @@ ed_get_home (gpu_eds *E, uint32_t *out, uint64_t osc, const ed_home &H,
     }
   if (X != H.T)
     {
-      CUDA_CHECK (cudaStreamSynchronize (E->st));
       ed_free (E, X);
     }
   return r;
@@ -1736,7 +1805,6 @@ ed_build_home (gpu_eds *E, ed_home &H)
                 ed_vop (E, first ? VO_COPY : VO_MUL, n2, ed_o (newT, n2, 1),
                         ed_o (vals, n2, 1),
                         first ? none : ed_o (newT, n2, 1));
-              CUDA_CHECK (cudaStreamSynchronize (E->st));
               ed_free (E, vals);
             }
           else
@@ -1770,19 +1838,18 @@ ed_build_home (gpu_eds *E, ed_home &H)
                     ed_vop (E, VO_NEG, n2, ed_o (newT, n2, 1),
                             ed_o (newT, n2, 1), none);
                 }
-              CUDA_CHECK (cudaStreamSynchronize (E->st));
               ed_free (E, vals);
             }
           first = false;
         }
       if (H.T != NULL)
         {
-          CUDA_CHECK (cudaStreamSynchronize (E->st));
           ed_free (E, H.T);
         }
       H.T = newT;
       H.n = n2;
       H.k0 = k0n;
+      ed_trim (E);
     }
   return r;
 }
@@ -1837,11 +1904,8 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
     ed_vop (E, VO_MUL, n, ed_o (u, n, 1), ed_o (u, n, 1),
             ed_o (H.T, n, 1));
   }
-  ed_pb (E);
-  CUDA_CHECK (cudaMalloc (&prep, C * P * l * 4));
-  ed_pe (E, EP_ALLOC);
+  prep = ed_walloc (E, C * P * l);
   ed_mp_prep (E, prep, u, n, n, lg);
-  CUDA_CHECK (cudaStreamSynchronize (E->st));
   ed_free (E, u);
   uint32_t *A = ed_alloc (E, C * W), *IA = ed_alloc (E, C * W);
   uint32_t *tmp = ed_alloc (E, C * keep);
@@ -1850,6 +1914,11 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
   int r = 0;
   for (int64_t s0 = ms; s0 < me && r == 0; )
     {
+      if (E->stop != NULL && E->stop ())
+        {
+          r = 2;
+          break;
+        }
       const uint64_t Mb = std::min (Mmax, (uint64_t) (me - s0));
       const uint64_t L = n + Mb - 1;
       /* A[p] = psi_{jD}, j = jbase + p */
@@ -1883,12 +1952,9 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
         ed_acc_prod (E, acc, y, Mmax, Mb);
       s0 += (int64_t) Mb;
     }
-  CUDA_CHECK (cudaStreamSynchronize (E->st));
   for (uint32_t *x : { A, IA, tmp, ker, y })
     ed_free (E, x);
-  ed_pb (E);
-  CUDA_CHECK (cudaFree (prep));
-  ed_pe (E, EP_ALLOC);
+  ed_free (E, prep);
   return r;
 }
 
@@ -1938,18 +2004,21 @@ ed_stage2 (gpu_eds *E, int64_t D, int64_t m0, int64_t m1, uint64_t l,
                       ed_o (ed_at (E, H.T, m0 - H.k0), H.n, 1),
                       ed_o (NULL, 0, 0));
               ed_acc_prod (E, acc, v, cnt, cnt);
-              CUDA_CHECK (cudaStreamSynchronize (E->st));
               ed_free (E, v);
             }
         }
       if (r == 0 && m1 >= kn)
-        r = ed_final (E, H, std::max (m0, kn), m1 + 1, l, acc);
+        {
+          ed_trim (E);
+          r = ed_final (E, H, std::max (m0, kn), m1 + 1, l, acc);
+        }
     }
   if (H.T != NULL)
     {
-      CUDA_CHECK (cudaStreamSynchronize (E->st));
       ed_free (E, H.T);
     }
+  if (r == 0 && E->failed)
+    r = -1;
   return r;
 }
 
@@ -2012,6 +2081,8 @@ gpu_eds_create (const mpz_t N, int C, int verbose, uint32_t tpi, uint32_t L)
   E->d_ks = NULL;
   E->ks_cap = 0;
   E->dead.assign (C, 0);
+  E->failed = false;
+  E->stop = NULL;
   {
     int dev;
     cudaDeviceProp pr;
@@ -2022,6 +2093,27 @@ gpu_eds_create (const mpz_t N, int C, int verbose, uint32_t tpi, uint32_t L)
                 * pr.maxThreadsPerMultiProcessor / E->fr.tpi;
     const char *ev = getenv ("GMPECM_EDS_CHAINS");    /* development */
     E->chains = ev != NULL ? strtoull (ev, NULL, 10) : 0;
+    E->coarse = getenv ("GMPECM_EDS_OLDSTARTS") == NULL; /* development */
+    int pools = 0;
+    CUDA_CHECK (cudaDeviceGetAttribute (&pools,
+                                        cudaDevAttrMemoryPoolsSupported, dev));
+    /* a stream-ordered pool measured 12% slower than cudaMalloc on a T4
+       (c200, B2 1e9), so it is opt-in */
+    E->pool = pools && getenv ("GMPECM_EDS_POOL") != NULL; /* development */
+    if (E->pool)
+      {
+        /* a pool of E's own (the device's default pool is shared by the
+           process), keeping freed blocks until ed_trim */
+        cudaMemPoolProps pp;
+        memset (&pp, 0, sizeof (pp));
+        pp.allocType = cudaMemAllocationTypePinned;
+        pp.location.type = cudaMemLocationTypeDevice;
+        pp.location.id = dev;
+        CUDA_CHECK (cudaMemPoolCreate (&E->mp, &pp));
+        uint64_t thr = UINT64_MAX;
+        CUDA_CHECK (cudaMemPoolSetAttribute (
+            E->mp, cudaMemPoolAttrReleaseThreshold, &thr));
+      }
   }
   CUDA_CHECK (cudaStreamCreate (&E->st));
   mpz_inits (E->N, E->R, E->R2, E->Rinv, NULL);
@@ -2060,6 +2152,17 @@ gpu_eds_destroy (gpu_eds *E)
 {
   if (E == NULL)
     return;
+  for (auto &kv : E->coef)
+    ed_free (E, kv.second);
+  for (void *x : { (void *) E->d_N, (void *) E->d_one, (void *) E->d_cv,
+                   (void *) E->d_tree, (void *) E->d_ks, (void *) E->d_IF,
+                   (void *) E->d_raw1 })
+    if (x != NULL)
+      ed_free (E, x);
+  ed_trim (E);
+  if (E->pool)
+    CUDA_CHECK (cudaMemPoolDestroy (E->mp));
+  /* the profile after the frees, which it times */
   if (edp.on > 0)
     {
       double tot = 0;
@@ -2070,21 +2173,12 @@ gpu_eds_destroy (gpu_eds *E)
           fprintf (stderr, "GPU EDS profile: %-13s %9.2f ms %5.1f%% (%ld)\n",
                    ep_name[i], edp.ms[i], 100 * edp.ms[i] / tot,
                    edp.calls[i]);
+      fprintf (stderr, "GPU EDS profile: %.0f psi_single and %.0f "
+               "recurrence terms per curve\n", edp.psi_k, edp.rec_t);
+      edp.psi_k = edp.rec_t = 0;
       memset (edp.ms, 0, sizeof (edp.ms));
       memset (edp.calls, 0, sizeof (edp.calls));
     }
-  for (auto &kv : E->coef)
-    CUDA_CHECK (cudaFree (kv.second));
-  CUDA_CHECK (cudaFree (E->d_N));
-  CUDA_CHECK (cudaFree (E->d_one));
-  CUDA_CHECK (cudaFree (E->d_cv));
-  if (E->d_tree != NULL)
-    CUDA_CHECK (cudaFree (E->d_tree));
-  if (E->d_ks != NULL)
-    CUDA_CHECK (cudaFree (E->d_ks));
-  if (E->d_IF != NULL)
-    CUDA_CHECK (cudaFree (E->d_IF));
-  CUDA_CHECK (cudaFree (E->d_raw1));
   if (E->rns != NULL)
     gpu_rns_destroy (E->rns);
   CUDA_CHECK (cudaStreamDestroy (E->st));
@@ -2116,7 +2210,6 @@ gpu_eds_setup (gpu_eds *E, mpz_t *x, mpz_t *y, mpz_t *a)
   ed_inv (E, iv, 1);
   ed_vop (E, VO_COPY, 1, ed_o (ed_at (E, E->d_cv, EC_IP2), EC_COUNT, 0),
           ed_o (iv, 1, 0), ed_o (NULL, 0, 0));
-  CUDA_CHECK (cudaStreamSynchronize (E->st));
   ed_free (E, iv);
   for (auto &kv : E->coef)
     ed_free (E, kv.second);
@@ -2214,7 +2307,8 @@ ed_pow2_ge (uint64_t x)
 extern "C" int
 gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
                 const mpz_t N, uint32_t curves, int64_t D, int64_t m0,
-                int64_t m1, unsigned long l, float *gputime, int verbose)
+                int64_t m1, unsigned long l, float *gputime, int verbose,
+                int (*stop_asap) (void))
 {
   auto t0 = std::chrono::steady_clock::now ();
   ed_summand sm[64];
@@ -2284,14 +2378,30 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
              (long) D, (long) phi, (long) m0, (long) m1,
              (int) __builtin_ctzll (lg_), (unsigned long) Cb);
   int ret = 0;
+  gpu_rns *rns = NULL;           /* shared by the batches (same N) */
   ed_memwatch = verbose != 0;
   ed_minfree = fr;
   for (uint64_t c0 = 0; c0 < curves && ret == 0; c0 += Cb)
     {
+      if (stop_asap != NULL && stop_asap ())
+        {
+          ret = 2;
+          break;
+        }
       const uint64_t Cg = std::min (Cb, (uint64_t) curves - c0);
+      /* profile: the batch's time outside the timed kinds of work */
+      double pms = 0;
+      for (int i = 0; i < EP_N; i++)
+        pms += edp.ms[i];
+      auto tb = std::chrono::steady_clock::now ();
       gpu_eds *E = gpu_eds_create (N, (int) Cg, verbose && c0 == 0);
       if (E == NULL)
-        return -1;
+        {
+          ret = -1;
+          break;
+        }
+      E->rns = rns;
+      E->stop = stop_asap;
       uint64_t lb = lg_;
       if (lb > ((uint64_t) 1 << gpu_rns_lg (ed_rns (E))))
         lb = (uint64_t) 1 << gpu_rns_lg (ed_rns (E));
@@ -2308,8 +2418,22 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
             dead[c0 + c] = E->dead[c];
           ed_free (E, acc);
         }
+      if (edp.on > 0)
+        {
+          CUDA_CHECK (cudaStreamSynchronize (E->st));
+          double now = 0;
+          for (int i = 0; i < EP_N; i++)
+            now += edp.ms[i];
+          edp.ms[EP_OTHER] += std::chrono::duration<double, std::milli> (
+              std::chrono::steady_clock::now () - tb).count () - (now - pms);
+          edp.calls[EP_OTHER]++;
+        }
+      rns = E->rns;
+      E->rns = NULL;
       gpu_eds_destroy (E);
     }
+  if (rns != NULL)
+    gpu_rns_destroy (rns);
   if (verbose)
     fprintf (stderr, "GPU EDS stage 2: device memory %.0f MB free, %.0f MB "
              "estimated for a batch, %.0f MB used at most\n",

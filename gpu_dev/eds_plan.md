@@ -535,6 +535,88 @@ product.
   CPU. Development also needs to touch synced sources on turing before
   make (clock skew made one build keep a stale object).
 
+### E5 (2026-12-03, T4, jobs 522851, 522853 and 522854)
+
+- **Correctness.** GPU products and step 2 factors are still equal to CPU
+  `-eds` at 300 bits, c200, 1000, 2200 and 4096 bits and for the planted
+  factor. This holds with every E5 switch: other chain counts, the old
+  starts, the pool on and off, and short batches (which share one gpu_rns).
+- **Progression starts.** ed_prog used to start every chain from psi_singles
+  (about 47 per progression). Now it starts 4 coarse chains with step
+  Lc·step, whose terms are the fine chains' 4 starting terms, from 16
+  psi_singles and one short recurrence. The coarse terms land in st's
+  layout directly. At c200, psi_single calls drop from 87 to 45 per batch
+  and the wall time from 65.2 s to 59.5 s (-9%).
+  GMPECM_EDS_OLDSTARTS restores the old starts.
+  - Continuing each block's chains into the next (the Design idea) would
+    save the remaining psi_singles (now 10% of the time). It is not done:
+    the gain is at most about 10%, and the final shift's windows would
+    have to carry recurrence state.
+- **Allocations and syncs.** 19 stream syncs before frees are gone.
+  - A stream-ordered pool (cudaMallocFromPoolAsync from a pool of the
+    gpu_eds's own, trimmed at phase boundaries)
+    cut the profiled alloc/free time from 185 to 55 ms per batch. Yet the
+    wall time went up: 59.3 and 60.9 s with the pool vs 53.0 and 53.5 s
+    with cudaMalloc (c200, 10240 curves). So it is opt-in
+    (GMPECM_EDS_POOL).
+  - The profile now also reports "other": the time of a batch outside the
+    timed kinds of work (setup, uploads, gpu_rns_create, and ed_trim). In
+    the first batch it was 328 ms with the pool and 70 ms without, so the
+    pool's trims (cudaMemPoolTrimTo after every summand and before the
+    final shift, which give memory back to the driver) are the likely
+    reason the pool loses.
+  - gpu_rns_create used to run once per batch. One gpu_rns is now shared
+    by all the batches of a run, which takes the c200 run from 53.0 and
+    53.5 s to 51.3 and 52.2 s (about 3%; pool on: 59.9 s). "Other" is then
+    68 ms in the first batch (which still creates the gpu_rns) and 18 ms
+    in the next (job 522869).
+- **D and l.** The CPU plan's D is the fastest of every D tried, on the GPU
+  too, despite fewer curves per batch. Smaller D drowns in psi_singles and
+  short middle products, larger D in memory (T4, wall time with the
+  pool on, with the profiler on except where marked †; * = the CPU plan's
+  D):
+
+  | N, B1, B2, curves | D (curves per batch): Step 2 time |
+  |---|---|
+  | c200, 1e4, 1e9, 10240 | 2310 (7542): 536 s; 4290 (3772): 237 s; 10010 (1035): 94 s; **30030* (517): 59 s**; 72930 (235): 102 s† |
+  | c200, 1e4, 1e11, 2048 | 30030 (517): 502 s; 72930 (235): 256 s; **225330* (63): 152 s**; 510510 (32): 172 s (also †) |
+  | 2200 bits, 1e3, 1e9, 2560 | 2310 (2322): 916 s; 10010 (318): 141 s; **30030* (159): 87 s**; 72930 (72): 139 s† |
+
+  The E4 guess (smaller D for occupancy) is wrong. The GPU keeps the
+  CPU plan's D. For l (without the profiler, pool on), the plan's 2^14 at c200
+  (59.3 and 60.9 s) beats 2^13 (73.0 s, with 801 curves per batch); 2^15 does not fit with full batches and is halved
+  back to 2^14.
+- **Against the polynomial GPU stage 2** (same B1 and B2 request; the
+  polynomial stage 2 rounds B2 up; T4, per curve):
+
+  | N | B1, B2 | EDS (D) | polynomial (its B2) | ratio |
+  |---|---|---|---|---|
+  | c200 | 1e4, 1e9 | 5.0 ms (30030) | 11.8 ms (1.04e9) | 2.3x |
+  | c200 | 1e4, 1e11 | 67.2 ms (225330) | 211 ms (1.44e11) | 3.1x |
+  | 2200 bits | 1e3, 1e9 | 30.1 ms (30030) | 68.4 ms (1.04e9) | 2.3x |
+
+  Against E4, EDS per curve went from 6.2 to 5.0 ms, 86.8 to 67.2 ms and
+  35.6 to 30.1 ms (-15 to -23%). At these points EDS-BGS stage 2 is 2-3x
+  faster than the polynomial one, before counting the polynomial stage 2's
+  larger B2. E6 has to weigh
+  that at each size's default B1 and B2, in factors per hour.
+- **Memory** (job 522866, peak nvidia-smi use sampled every 50 ms, T4 with
+  14.8 GB free). The polynomial stage 2 works on a fixed small batch of
+  curves, so its peak does not depend on the curve count. EDS sizes its
+  batch to fill the card, so its per-curve cost is what matters:
+
+  | N, B1, B2 | EDS per curve | EDS peak, 64 curves | EDS peak, full run | polynomial peak (any count) |
+  |---|---|---|---|---|
+  | c200, 1e4, 1e9 | about 23 MB | 1.8 GB | 12.2 GB (517 per batch) | 2.0 GB |
+  | c200, 1e4, 1e11 | about 160 MB | 11.8 GB (63 per batch) | 12.1 GB | 2.5 GB |
+  | 2200 bits, 1e3, 1e9 | about 75 MB | 5.2 GB | 12.3 GB (159 per batch) | 6.3 GB |
+
+  EDS memory per curve grows with D (phi) and with N. At B2 1e11 one T4
+  holds only 63 curves, and on a card with less memory EDS's batches get
+  smaller and less efficient, while the polynomial stage 2 still fits. At
+  64 curves (c200, 1e9) EDS still wins, 614 ms vs 740 ms. E6 must check
+  speed at the batch size each target GPU allows, not only on a full T4.
+
 ### Measurements and default criteria
 
 Measure factors per hour (curves/s x per-curve success probability at the

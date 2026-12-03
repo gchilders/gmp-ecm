@@ -1118,6 +1118,13 @@ build_curves_with_torsion_Z3xZ3(mpz_t f, mpmod_t n,
 	    ret = ECM_ERROR;
 	    break;
 	}
+	/* tE[0] and tP[0] are set up before the loop; the later ones here
+	   (nE > 1, as multiecm asks for) */
+	if(nc > 0){
+	    ell_curve_init_set(tE[nc],ECM_EC_TYPE_HESSIAN,ECM_LAW_HOMOGENEOUS,
+			       D,n);
+	    ell_point_init(tP[nc], tE[nc], n);
+	}
 	/* the curve's D (it was set to D = 0 before the loop and never
 	   updated, so the Weierstrass conversion used the wrong curve) */
 	mpz_set(tE[nc]->a4, D);

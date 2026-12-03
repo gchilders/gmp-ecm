@@ -201,6 +201,41 @@ then
   exit 1
 fi
 rm -f test.gpuecm.p1 test.gpuecm.p2
+# the same with a small forced D
+echo $N300 | $ECM -edsD 210 -sigma 3:1000 -v -v -v -v 20000 2000000 | grep "EDS product" > test.gpuecm.p1
+echo $N300 | $ECM -edsD 210 -cpustage2 -sigma 3:1000 -v -v -v -v 20000 2000000 | grep "EDS product" > test.gpuecm.p2
+if [ $(grep -c . test.gpuecm.p1) != 32 ] || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
+then
+  echo "############### ERROR ###############"
+  echo "GPU EDS-BGS stage 2 values differ from the CPU's (-edsD 210)"
+  exit 1
+fi
+rm -f test.gpuecm.p1 test.gpuecm.p2
+# when the GPU cannot run (here: no memory left for a batch), every curve
+# goes to the CPU EDS-BGS stage 2, with the same factors
+echo "(2^40-87)*(2^521-1)" | GMPECM_EDS_CONV_MB=1000000 $ECM -eds -sigma 3:1224 4000 200000 > test.gpuecm.out
+checkcode $? 14
+checkfactorcount test.gpuecm.out 0 3 1
+if ! grep -q "cannot run on the GPU" test.gpuecm.out
+then
+  echo "############### ERROR ###############"
+  echo "expected the GPU EDS-BGS stage 2 to fall back to the CPU"
+  exit 1
+fi
+rm -f test.gpuecm.out
+# curve 23 of -sigma 3:4488 ends stage 1 (B1 = 10) on a 2-torsion point
+# mod 3001, so its Weierstrass conversion finds 3001: the curve is done
+# then, and is not rerun on the CPU (whose loop prints "x=" lines)
+echo "3001*(2^127-1)" | $ECM -eds -sigma 3:4488 -v -v -v -v 10 100000 > test.gpuecm.out
+checkcode $? 14
+if ! grep -q "factor 3001 found in Step 2 with curve 23 " test.gpuecm.out \
+   || grep -q "^x=3001$" test.gpuecm.out
+then
+  echo "############### ERROR ###############"
+  echo "the Weierstrass conversion's factor was not taken as found"
+  exit 1
+fi
+rm -f test.gpuecm.out
 
 # test -v option
 $ECM -v 1e3 < ${GMPECM_DATADIR}/c155

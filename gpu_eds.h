@@ -38,11 +38,14 @@ extern "C" {
    prod_{home m} Theta_Z((2m+1)D/2) times the final-shift outputs; DEAD[i]
    = 1 if an inversion failed for curve i (PROD[i] is then meaningless:
    rerun it on the CPU).  L: the CPU plan's final-shift transform length
-   (the GPU may use another; the product does not depend on it).  Returns
-   0, or -1 if it cannot run (N too large, D unsuitable, no memory). */
+   (the GPU may use another; the product does not depend on it).
+   STOP_ASAP (or NULL) is polled between batches and final-shift blocks.
+   Returns 0; -1 if it cannot run (N too large, D unsuitable, no memory, an
+   inversion that fails for no single curve); 2 if STOP_ASAP said stop. */
 int gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
                     const mpz_t N, uint32_t curves, int64_t D, int64_t m0,
-                    int64_t m1, unsigned long l, float *gputime, int verbose);
+                    int64_t m1, unsigned long l, float *gputime, int verbose,
+                    int (*stop_asap) (void));
 
 #ifdef __cplusplus
 }

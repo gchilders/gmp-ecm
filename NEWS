@@ -1,4 +1,8 @@
 Changes between GMP-ECM 7.0.? and 7.1:
+* new ECM stage 2 by EDS-BGS (elliptic divisibility sequences): -eds and
+  -edsD d, on the CPU (eds2.c) and with -gpu on the GPU (gpu_eds.cu).
+  Library interface change: ecm_params has a new field eds (at the end)
+  and ecm() a new last argument eds; libecm's version-info is now 2:0:0
 * With --enable-mmap, allow mmap-ing batch s data with -bsavems and -bloadms
   to reduce memory use when multiple processes do ECM with the same B1
 
