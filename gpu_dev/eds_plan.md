@@ -225,6 +225,102 @@ RNS words), so batches are smaller and the final-shift block length l is the
 knob: a shorter l trades memory for more blocks. Step 1 of the port is a GPU
 memory model checked against cudaMemGetInfo.
 
+### Design (2026-12-02)
+
+**Shape.** One batch of curves on one N, as in our GPU stage 1. Every step
+of eds2.c is either
+- elementwise over (curve, element), e.g. ker = A[i+n] IA[i], u = T R^-1, the
+  shift's out *= P;
+- sequential per curve: the progression recurrence, prefix products and the
+  psi_single ladder. These run in parallel over curves and independent
+  instances, as stage 1 does;
+- a batched inversion; or
+- a middle product.
+
+The host drives a fixed kernel sequence that mirrors eds_stage2. Its control
+flow (D, summands, windows, lengths, start indices) is the same for all curves.
+
+**Files.**
+- gpu_eds.cu and gpu_eds.h, with a kernel set on the gpu_mont.cuh groups
+  (shape tables as in gpu_roots: L limbs x TPI lanes).
+- Vectors are curve-major: number i of curve c at (c S + i) NW words, below
+  2N, in Montgomery form for R_g = 2^(32 NW). That is the layout gpu_rns_conv
+  takes (pair j at A + j SA).
+- Entry point: `gpu_eds_stage2 (N, curves (x, y, a), B2min, B2, plan,
+  out: per-curve product or flag)`, called from cudawrapper.c in place of
+  the per-curve CPU loop.
+
+**Values are exact; only scaling is free.** prog() returns exact psi_k
+(projective or chains, any start scheme), the build's shift is exact (it
+multiplies in 1/psi_{-c} and the raw one), and the final shift's outputs are
+the exact middle products of u_k = T_k / R_k with ker. So the GPU can generate
+sequences however it likes, for example continuing a block's sequence from
+the previous block instead of restarting with 4 psi_singles. It must then
+reproduce, per curve:
+
+  P = prod_{home m} Theta_Z((2m+1)h) * prod_{final m} y_m,
+
+where y_m is the true value of the final-shift output (eds2.c's raw convolution
+carries one extra R_cpu per output). E0 prints this P. It does not depend on
+l, threads, mode or representation, so CPU and GPU compare bit for bit for
+the same D, m0 and m1.
+
+**Inversions.** A single host mpz_invert per batched inversion, through a
+product tree over all curves x elements, as in rt_vec_kernel / rt_finish.
+- Projective progressions invert numerators and denominators in one tree:
+  out = n/d and IA = d/n. That is one tree per block, not two.
+- get_coef (1/psi_s), 1/psi_{-c} and 1/(2y) go in one tree per call across
+  curves.
+- On failure (gcd > 1 at the root), the host scans per curve, as rt_finish
+  does. Curves whose element is non-invertible are flagged, the rest go on,
+  and flagged curves are rerun with CPU `-eds`. A non-invertible psi_k means
+  kQ = O mod p, so this is usually a find; the CPU rerun reports it the same
+  way eds2.c does (inv_robust).
+
+**psi_single.** The 8-term double-and-add ladder, about 48 mulmods per bit,
+uniform in k. One kernel takes a list of indices k_j for all curves (grid
+curve x j, curve fastest, so a warp shares k_j). get_coef's psi_s, psi_2s and
+psi_3s and progression starts are batched into one call where the order
+allows. 445k of the 777k build mulmods at c200 are psi_singles (728 calls),
+so cache the coefficients across shifts as eds2.c does (cstep table).
+
+**Progressions.** Projective (15 mul/term), one lane group per (curve,
+sequence); parallelism comes from the curves (thousands per batch). The final
+shift needs one sequence of K + 2n terms per curve, made block by block and
+continued across blocks. Chains (8 mul/term) need an inversion per step,
+i.e. a host round trip per term, so they are out.
+
+**Middle products.**
+- gpu_rns_conv with output window [n-1, n-1+Mb) and cyclic length l. That is
+  eds2.c's wrap layout: the lower n-1 outputs absorb the wrap.
+- The final shift prepares u's transform once per curve (gpu_rns_prep, one
+  per pair) and reuses it for every block.
+- Inputs are Montgomery xR_g and yR_g, so outputs carry R_g^2. One
+  Montgomery multiply by 1 brings them back to R_g (or the extra R_g is
+  folded into the next product and counted).
+- Build shifts are short (lengths <= build_max_len(D)). They are batched
+  over curves the same way.
+
+**Hand-off.** Done on the host with mpz, one inversion per curve (about 1 us at
+c200, negligible): Montgomery (x, A) -> Weierstrass (x, y, a), as
+montgomery_to_weierstrass does. The GPU computes b, psi_2..psi_5 and 1/(2y)
+(batched), then the IF table: projective prog of length phi, prefix
+product.
+
+**Memory and plan.**
+- Per curve in the final shift:
+  - A and IA windows: 2 (Mb + 2n - 1) NW words;
+  - ker: Mb + n - 1;
+  - y: Mb;
+  - u's transform: P l words;
+  - the conv scratch.
+- At c200, D = 30030 (n = 5760), l = 2^14: about 10 MB per curve, so about
+  1500 curves per T4. Sub-batch the curves to fit cudaMemGetInfo.
+- E4 uses the CPU plan (exported by E0) so products compare.
+- E5 fits a GPU cost model. Smaller D (2310, n = 480) cuts memory about 12x
+  and makes psi_singles a smaller share, at the cost of more giant steps.
+  Compare at equal B2 coverage.
+
 ### Milestones
 
 | | Work | Done when |
@@ -236,6 +332,46 @@ memory model checked against cudaMemGetInfo.
 | E4 | Build + final shift end to end, `-gpu -eds` in cudawrapper.c, memory fitting | final products equal to CPU `-eds` for all curves at 300, 600, 1000, 2200, 4096, 16K bits; same factors; test.gpuecm cases (planted p in stage 2) |
 | E5 | Performance: batching, streams, block length l, D choice | measured below |
 | E6 | Default decision | criteria below |
+
+### E0 (2026-12-02)
+
+- `eds_plan()` (exported; eds_plan_t in ecm-impl.h) is now eds_stage2's
+  planning: D, phi, zmax, m0, m1, kn, l, lb, the model's t_mul, cost and
+  memory. ECM_EDS_LOGL and the l >= phi + 2 rule are applied inside it.
+- At -v -v -v (OUTPUT_RESVERBOSE), eds_stage2 prints `EDS product (D=...,
+  m=m0..m1): P`, the representation-free product above. It prints only when no
+  inversion revealed a factor.
+- Checked on c200, sigma 3:12345, B1 1e5, B2 1e10, D = 71610: P is the same
+  for 1 and 4 threads, chains and projective, ECM_EDS_CHAIN=7, and l = 2^15
+  vs 2^16. With sigma 0:12345, P is the same under -mpzmod, -modmuln and
+  -redc. test.eds passes and test_eds passes 130/130.
+
+### E1 (2026-12-02, T4, job 522550)
+
+- gpu_eds.cu and gpu_eds.h cover:
+  - curve setup (b, psi_2..psi_5, 1/(2y));
+  - psi_single for a list of indices (warp-shared k);
+  - projective progressions: one inversion tree for the denominators and,
+    when inverses are wanted, the numerators;
+  - get_coef, cached per step;
+  - the R_k table: prog plus a prefix product;
+  - the batched inversion with dead-curve marking.
+- Narrow groups only for now: L in {1, 2, 3, 4, 5, 6, 8}, TPI <= 32, i.e. N up
+  to about 8188 bits.
+- gpu_dev/eds_test.cu against eds2.c (through gpu_dev/eds_ref.c):
+  - 120 to 8000 bits;
+  - 37 curves, with shape overrides at c200;
+  - a y = 0 curve marked dead while the others stay right;
+  - progressions compared with chains and projective modes;
+  - 1,960,514 values equal, 0 failures.
+- First speed at c200 (8 x 3 limbs, 1024 curves):
+  - psi_single runs at about 6e8 mulmod/s;
+  - the progression takes 31 ns per term per curve, about 3.5e8 mulmod/s.
+  - Stage 1 manages about 1.7e9 mulmod/s on the same GPU. The gap is because
+    one sequence per curve leaves the GPU under-occupied, and psi_single's
+    24 L-limb arrays create register pressure. Both are E2/E5 work.
+- The bench at 4096 curves x 20000 terms ran out of memory. That is the test's
+  size choice, not a bug.
 
 ### Measurements and default criteria
 
