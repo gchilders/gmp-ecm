@@ -2087,43 +2087,29 @@ eds_check_params (long Dopt, mpz_t B2)
   return 0;
 }
 
-/* EDS-BGS stage 2.  P holds the Weierstrass point (x, y) and a = P->A on
-   y^2 = x^3 + a x + b (b implied).  Covers every unit in [B2min, B2].
-   Dopt = 1 for automatic D, else D itself.  Returns ECM_NO_FACTOR_FOUND,
-   ECM_FACTOR_FOUND_STEP2 (factor in f) or ECM_ERROR. */
+/* The plan eds_stage2 uses for these parameters (see eds_plan_t);
+   exported so that the GPU port covers the same giant steps.  Returns 0,
+   or 1 for a bad D or B2 (after an error message). */
 int
-eds_stage2 (mpz_t f, curve *P, mpmod_t modulus, mpz_t B2min, mpz_t B2,
-            long Dopt, double maxmem)
+eds_plan (eds_plan_t *pl, mpmod_t modulus, mpz_t B2min, mpz_t B2, long Dopt,
+          double maxmem)
 {
-  eds_t E[1];
-  home_t H[1];
-  int64_t D, m0, m1, kn, h, zmax, phi;
-  spv_size_t l, lb;
-  mpres_t acc;
-  long st0, st, wt0, t_seq = 0, t_conv = 0, t_build, t_final;
-  int youpi = ECM_NO_FACTOR_FOUND;
+  int64_t D = 0, m0 = 0, m1 = 0;
+  spv_size_t l = 0;
   double bestc = -1., climit;
-  size_t resbytes;
   eds_model_t mo[1];
   char *env;
-
-  st0 = cputime ();
-  wt0 = realtime ();
-  resbytes = (mpz_size (modulus->orig_modulus) + 1) * sizeof (mp_limb_t) + 32;
 
   if (mpz_sizeinbase (B2, 2) > 61)
     {
       outputf (OUTPUT_ERROR, "EDS stage 2: B2 too large\n");
-      return ECM_ERROR;
+      return 1;
     }
-  /* choice of D */
   mo->t_mul = model_tmul (modulus);
   mo->bits = (double) mpz_sizeinbase (modulus->orig_modulus, 2);
-  mo->resbytes = (double) resbytes;
+  mo->resbytes = (double) ((mpz_size (modulus->orig_modulus) + 1)
+                           * sizeof (mp_limb_t) + 32);
   mo->maxbytes = maxmem;
-  D = 0;
-  l = 0;
-  m0 = m1 = 0;
   if (Dopt > 1)
     {
       summand_t sm[EDS_MAXSUM];
@@ -2132,7 +2118,7 @@ eds_stage2 (mpz_t f, curve *P, mpmod_t modulus, mpz_t B2min, mpz_t B2,
         {
           outputf (OUTPUT_ERROR, "EDS stage 2: D = %ld must be 2 * (odd "
                    "squarefree > 1)\n", (long) D);
-          return ECM_ERROR;
+          return 1;
         }
       mo->maxbytes = 0.;
       bestc = eds_total_cost (mo, D, B2min, B2, &l, &m0, &m1);
@@ -2147,23 +2133,64 @@ eds_stage2 (mpz_t f, curve *P, mpmod_t modulus, mpz_t B2min, mpz_t B2,
       eds_best_D (mo, B2min, B2, &D, &bestc, climit, &mb, 0, 2, 1);
       bestc = eds_total_cost (mo, D, B2min, B2, &l, &m0, &m1);
     }
+  pl->D = D;
+  pl->phi = eulerphi_D (D);
+  pl->zmax = zmax_D (D);
+  pl->m0 = m0;
+  pl->m1 = m1;
+  pl->kn = window ((size_t) pl->phi) + pl->phi;
+  pl->t_mul = mo->t_mul;
+  pl->cost = bestc;
+  pl->lb = build_max_len (D);
+  pl->mem = eds_mem (mo, pl->phi, l, (spv_size_t) pl->lb);
+  if ((env = getenv ("ECM_EDS_LOGL")) != NULL)
+    l = (spv_size_t) 1 << atoi (env);
+  if (l < (spv_size_t) pl->phi + 2)
+    l = next_pow2 ((size_t) pl->phi + 2);
+  pl->l = l;
+  return 0;
+}
+
+/* EDS-BGS stage 2.  P holds the Weierstrass point (x, y) and a = P->A on
+   y^2 = x^3 + a x + b (b implied).  Covers every unit in [B2min, B2].
+   Dopt = 1 for automatic D, else D itself.  Returns ECM_NO_FACTOR_FOUND,
+   ECM_FACTOR_FOUND_STEP2 (factor in f) or ECM_ERROR. */
+int
+eds_stage2 (mpz_t f, curve *P, mpmod_t modulus, mpz_t B2min, mpz_t B2,
+            long Dopt, double maxmem)
+{
+  eds_t E[1];
+  home_t H[1];
+  eds_plan_t pl[1];
+  int64_t D, m0, m1, kn, h, zmax, phi;
+  spv_size_t l, lb;
+  mpres_t acc;
+  long st0, st, wt0, t_seq = 0, t_conv = 0, t_build, t_final;
+  int youpi = ECM_NO_FACTOR_FOUND;
+  char *env;
+
+  st0 = cputime ();
+  wt0 = realtime ();
+  if (eds_plan (pl, modulus, B2min, B2, Dopt, maxmem) != 0)
+    return ECM_ERROR;
+  D = pl->D;
+  l = (spv_size_t) pl->l;
+  m0 = pl->m0;
+  m1 = pl->m1;
   outputf (OUTPUT_VERBOSE, "EDS: modelled mulmod %.1fns, modelled stage 2 time %.2fs, "
-           "memory %.0fMB\n", mo->t_mul * 1e9, bestc,
-           eds_mem (mo, eulerphi_D (D), l, build_max_len (D)) / 1048576.);
+           "memory %.0fMB\n", pl->t_mul * 1e9, pl->cost, pl->mem / 1048576.);
   if (getenv ("ECM_EDS_PLAN") != NULL)   /* print the plan only */
     {
       outputf (OUTPUT_NORMAL, "EDS plan: t_mul=%.1fns D=%ld phi=%ld l=2^%d K=%ld model %.2fs "
-               "%.0fMB\n", mo->t_mul * 1e9, (long) D, (long) eulerphi_D (D), (int) ceil_log2 (l),
-               (long) (m1 - m0 + 1), bestc,
-               eds_mem (mo, eulerphi_D (D), l, build_max_len (D)) / 1048576.);
+               "%.0fMB\n", pl->t_mul * 1e9, (long) D, (long) pl->phi,
+               (int) ceil_log2 (l), (long) (m1 - m0 + 1), pl->cost,
+               pl->mem / 1048576.);
       return ECM_NO_FACTOR_FOUND;
     }
-  if ((env = getenv ("ECM_EDS_LOGL")) != NULL)
-    l = (spv_size_t) 1 << atoi (env);
 
   eds_init (E, modulus, P->x, P->y, P->A);
   E->D = D;
-  E->t_mul = mo->t_mul;
+  E->t_mul = pl->t_mul;
   if ((env = getenv ("ECM_EDS_MODE")) != NULL)
     E->mode = (strcmp (env, "proj") == 0);
   if ((env = getenv ("ECM_EDS_CHAIN")) != NULL)
@@ -2175,9 +2202,7 @@ eds_stage2 (mpz_t f, curve *P, mpmod_t modulus, mpz_t B2min, mpz_t B2,
   mpres_init (acc, modulus);
   mpres_set (acc, E->one, modulus);
 
-  lb = build_max_len (D);
-  if (l < (spv_size_t) phi + 2)
-    l = next_pow2 ((size_t) phi + 2);
+  lb = (spv_size_t) pl->lb;
   E->ntt_max = MAX (l, lb);
   outputf (OUTPUT_VERBOSE, "EDS stage 2: D=%ld, phi(D)=%ld, giant steps "
            "m=%ld..%ld (K=%ld), covers units in [%ld, %ld]\n",
@@ -2243,6 +2268,26 @@ eds_stage2 (mpz_t f, curve *P, mpmod_t modulus, mpz_t B2min, mpz_t B2,
            E->tf_out);
 
 check:
+  if (E->status == EDS_OK && E->dead->n == 0
+      && test_verbose (OUTPUT_RESVERBOSE))
+    {
+      /* reference value for other implementations (GPU): the product of
+         Theta_Z over the home giant steps times the exact final-shift
+         outputs; each raw convolution output carries one extra 1/rawone */
+      mpz_t pr, ro;
+      int64_t kf = (m1 >= kn) ? m1 + 1 - MAX (m0, kn) : 0;
+      mpz_init (pr);
+      mpz_init (ro);
+      mpres_get_z (pr, acc, modulus);
+      mpres_get_z (ro, E->rawone, modulus);
+      mpz_powm_ui (ro, ro, (unsigned long) kf, E->N);
+      mpz_mul (pr, pr, ro);
+      mpz_mod (pr, pr, E->N);
+      outputf (OUTPUT_RESVERBOSE, "EDS product (D=%ld, m=%ld..%ld): %Zd\n",
+               (long) D, (long) m0, (long) m1, pr);
+      mpz_clear (pr);
+      mpz_clear (ro);
+    }
   if (E->status == EDS_OK)
     {
       /* factor = (primes revealed by inversions) * gcd (product, cofactor):

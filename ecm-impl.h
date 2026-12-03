@@ -633,6 +633,16 @@ size_t   double_to_size (double d);
 int eds_stage2 (mpz_t, curve *, mpmod_t, mpz_t, mpz_t, long, double);
 #define eds_check_params __ECM(eds_check_params)
 int eds_check_params (long, mpz_t);
+typedef struct
+{
+  int64_t D, phi, zmax;   /* D, phi(D), max |z| of the baby-step set */
+  int64_t m0, m1;         /* giant steps g_m = (2m+1) D/2, m0 <= m <= m1 */
+  int64_t kn;             /* giant steps m >= kn need the final shift */
+  unsigned long l, lb;    /* NTT lengths: final shift, build */
+  double t_mul, cost, mem; /* modelled mulmod time, total time, bytes */
+} eds_plan_t;
+#define eds_plan __ECM(eds_plan)
+int eds_plan (eds_plan_t *, mpmod_t, mpz_t, mpz_t, long, double);
 
 #define cputime __ECM(cputime)
 long         cputime    (void);
