@@ -49,7 +49,7 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 
 /* kernels for L up to this */
 #ifndef GPU_EDS_MAX_L
-#define GPU_EDS_MAX_L 8
+#define GPU_EDS_MAX_L 12
 #endif
 
 /* per-curve constants */
@@ -72,7 +72,18 @@ struct ed_cst {
 struct ed_opd {
   uint32_t *p;
   uint64_t sc, se;
+  uint64_t lc, ch;       /* lc != 0: element i is at (i % lc) ch + i / lc
+                            (chains interleaved, see ed_rec_kernel) */
 };
+
+/* number index of element I of curve C */
+__host__ __device__ __forceinline__ uint64_t
+ed_ix (const ed_opd &o, uint64_t c, uint64_t i)
+{
+  if (o.lc != 0)
+    i = (i % o.lc) * o.ch + i / o.lc;
+  return c * o.sc + i * o.se;
+}
 
 /* ---- device helpers ---------------------------------------------------- */
 
@@ -117,7 +128,7 @@ ed_zero (uint32_t (&r)[L])
 }
 
 /* arithmetic mod N for one group (inputs and outputs below 2N) */
-template<int L, class G>
+template<int L, class G, bool SOLO>
 struct ed_ar {
   const G &g;
   uint32_t N[L], N2[L], np0;
@@ -126,34 +137,34 @@ struct ed_ar {
 #pragma unroll
     for (int k = 0; k < L; k++)
       N[k] = c.N[off + k];
-    gm_dbl<L, false> (g, N2, N);
+    gm_dbl<L, SOLO> (g, N2, N);
     np0 = c.np0;
   }
   GM_DEV void mul (uint32_t (&r)[L], const uint32_t (&a)[L],
                    const uint32_t (&b)[L])
   {
-    gm_mul<L, false> (g, r, a, b, N, np0);
+    gm_mul<L, SOLO> (g, r, a, b, N, np0);
   }
   GM_DEV void sqr (uint32_t (&r)[L], const uint32_t (&a)[L])
   {
-    gm_sqr<L, false> (g, r, a, N, np0);
+    gm_sqr<L, SOLO> (g, r, a, N, np0);
   }
   GM_DEV void add (uint32_t (&r)[L], const uint32_t (&a)[L],
                    const uint32_t (&b)[L])
   {
-    gm_add<L, false> (g, r, a, b);
-    gm_sub<L, false> (g, r, r, N2, N2);
+    gm_add<L, SOLO> (g, r, a, b);
+    gm_sub<L, SOLO> (g, r, r, N2, N2);
   }
   GM_DEV void sub (uint32_t (&r)[L], const uint32_t (&a)[L],
                    const uint32_t (&b)[L])
   {
-    gm_sub<L, false> (g, r, a, b, N2);
+    gm_sub<L, SOLO> (g, r, a, b, N2);
   }
   GM_DEV void neg (uint32_t (&r)[L], const uint32_t (&a)[L])
   {
     uint32_t z[L];
     ed_zero<L> (z);
-    gm_sub<L, false> (g, r, z, a, N2);
+    gm_sub<L, SOLO> (g, r, z, a, N2);
   }
   /* r = k a, k >= 1 a constant */
   GM_DEV void muls (uint32_t (&r)[L], const uint32_t (&a)[L], uint32_t k)
@@ -177,7 +188,7 @@ struct ed_ar {
 /* ---- kernels ----------------------------------------------------------- */
 
 /* b, psi_2 .. psi_5 of C curves from x, y, a (eds_curve_setup) */
-template<int L>
+template<int L, bool SOLO>
 __global__ void
 ed_setup_kernel (uint32_t tpi, uint64_t count, ed_cst c,
                  uint32_t * __restrict__ cv)
@@ -188,7 +199,7 @@ ed_setup_kernel (uint32_t tpi, uint64_t count, ed_cst c,
   const bool live = inst < count;
   const uint64_t i = live ? inst : count - 1;
   const uint32_t n = c.n, off = g.lane * L;
-  ed_ar<L, gm_group> m (g, c, off);
+  ed_ar<L, gm_group, SOLO> m (g, c, off);
   const uint64_t o = i * EC_COUNT;
   uint32_t x[L], y[L], a[L], b[L], x2[L], x3[L], x4[L], x6[L], t[L], u[L];
   uint32_t p2[L], p3[L];
@@ -260,9 +271,9 @@ ed_setup_kernel (uint32_t tpi, uint64_t count, ed_cst c,
 
 /* one doubling step of psi_single: blk[i] = psi_{k-3+i} -> nb[j] =
    psi_{2k+BASE+j} (BASE = bit - 3), as eds2.c */
-template<int L, class G, int BASE>
+template<int L, class G, bool SOLO, int BASE>
 GM_DEV void
-ed_lstep (ed_ar<L, G> &m, uint32_t (&blk)[8][L], uint32_t (&sq)[8][L],
+ed_lstep (ed_ar<L, G, SOLO> &m, uint32_t (&blk)[8][L], uint32_t (&sq)[8][L],
           uint32_t (&nb)[8][L], const uint32_t (&ip2)[L])
 {
   uint32_t t0[L], t1[L];
@@ -296,7 +307,7 @@ ed_lstep (ed_ar<L, G> &m, uint32_t (&blk)[8][L], uint32_t (&sq)[8][L],
 
 /* OUT (c, j) = psi_{KS[j]} of curve c, for j < NK, c < C.  Instance
    j CP + c (CP: C rounded up to whole warps, so that a warp shares k). */
-template<int L>
+template<int L, bool SOLO>
 __global__ void
 ed_psi_kernel (uint32_t tpi, uint64_t C, uint64_t Cp, uint64_t nk,
                const int64_t * __restrict__ ks, ed_cst c,
@@ -312,7 +323,7 @@ ed_psi_kernel (uint32_t tpi, uint64_t C, uint64_t Cp, uint64_t nk,
   if (ci >= C)
     ci = C - 1;
   const uint32_t n = c.n, off = g.lane * L;
-  ed_ar<L, gm_group> m (g, c, off);
+  ed_ar<L, gm_group, SOLO> m (g, c, off);
   const uint64_t o = ci * EC_COUNT;
   int64_t k = ks[j];
   uint32_t r[L];
@@ -335,13 +346,15 @@ ed_psi_kernel (uint32_t tpi, uint64_t C, uint64_t Cp, uint64_t nk,
       int top = 63 - __clzll ((long long) un);
       for (int bit = top - 1; bit >= 0; bit--)
         {
+          /* only psi_{k-2} .. psi_{k+3} are squared (eds2.c squares all
+             8) */
 #pragma unroll
-          for (int i = 0; i < 8; i++)
+          for (int i = 1; i < 7; i++)
             m.sqr (sq[i], blk[i]);
           if ((un >> bit) & 1)
-            ed_lstep<L, gm_group, -2> (m, blk, sq, nb, ip2);
+            ed_lstep<L, gm_group, SOLO, -2> (m, blk, sq, nb, ip2);
           else
-            ed_lstep<L, gm_group, -3> (m, blk, sq, nb, ip2);
+            ed_lstep<L, gm_group, SOLO, -3> (m, blk, sq, nb, ip2);
 #pragma unroll
           for (int i = 0; i < 8; i++)
             ed_cp<L> (blk[i], nb[i]);
@@ -352,62 +365,92 @@ ed_psi_kernel (uint32_t tpi, uint64_t C, uint64_t Cp, uint64_t nk,
         ed_cp<L> (r, blk[3]);
     }
   if (live)
-    ed_st<L> (out.p, r, ci * out.sc + j * out.se, n, off);
+    ed_st<L> (out.p, r, ed_ix (out, ci, j), n, off);
 }
 
-/* Projective recurrence (prog_proj): numerators into OUT (terms 0..3 in
-   place, the starts), denominators into DEN (terms 4 .. LEN-1; terms 0..3
-   have denominator 1), with A = AB[2c], B = AB[2c + 1]:
-     s_i = (A s_{i-1} s_{i-3} - B s_{i-2}^2) / s_{i-4}. */
-template<int L>
+/* Projective recurrence (prog_proj) in CH chains of LC terms per curve.
+   Chains are interleaved, so that the instances of a warp (consecutive
+   chains) load and store neighbouring numbers: term t of chain h of curve
+   c is number c CH LC + t CH + h of NUM (numerators) and DEN
+   (denominators); it is term h LC + t of the progression, of LEN terms
+   (an ed_opd with lc = LC, ch = CH reads them in order).  Chain h starts
+   from the 4 terms ST[(c CH + h) 4 + t] (normalised: denominators 1).
+   Places past the end of the progression get 1 / 1.  With A = AB[2c],
+   B = AB[2c + 1]:  s_i = (A s_{i-1} s_{i-3} - B s_{i-2}^2) / s_{i-4}. */
+template<int L, bool SOLO>
 __global__ void
-ed_rec_kernel (uint32_t tpi, uint64_t C, uint64_t len, ed_cst c,
-               ed_opd out, ed_opd den, const uint32_t * __restrict__ AB)
+ed_rec_kernel (uint32_t tpi, uint64_t C, uint64_t Ch, uint64_t Lc,
+               uint64_t len, ed_cst c, uint32_t * __restrict__ num,
+               uint32_t * __restrict__ den, const uint32_t * __restrict__ st,
+               const uint32_t * __restrict__ AB)
 {
   gm_group g;
   g.init (tpi);
-  const uint64_t inst = ED_INST (g);
-  const bool live = inst < C;
-  const uint64_t ci = live ? inst : C - 1;
+  const uint64_t inst = ED_INST (g), cnt = C * Ch;
+  const bool live = inst < cnt;
+  const uint64_t ii = live ? inst : cnt - 1;
+  const uint64_t ci = ii / Ch, h = ii % Ch, t0i = h * Lc;
+  const uint64_t lenc = len - t0i < Lc ? len - t0i : Lc;
   const uint32_t n = c.n, off = g.lane * L;
-  ed_ar<L, gm_group> m (g, c, off);
-  uint32_t n0[L], n1[L], n2[L], n3[L], d0[L], d1[L], d2[L], d3[L];
-  uint32_t A[L], B[L], X[L], Y[L], t0[L], t2[L], t3[L];
-  const uint64_t ob = ci * out.sc, db = ci * den.sc;
-  ed_ld<L> (A, AB, 2 * ci, n, off);
-  ed_ld<L> (B, AB, 2 * ci + 1, n, off);
-  ed_ld<L> (n0, out.p, ob, n, off);
-  ed_ld<L> (n1, out.p, ob + out.se, n, off);
-  ed_ld<L> (n2, out.p, ob + 2 * out.se, n, off);
-  ed_ld<L> (n3, out.p, ob + 3 * out.se, n, off);
-  ed_ld<L> (d0, c.one, 0, n, off);
-  ed_cp<L> (d1, d0);
-  ed_cp<L> (d2, d0);
-  ed_cp<L> (d3, d0);
-  for (uint64_t i = 4; i < len; i++)
+  ed_ar<L, gm_group, SOLO> m (g, c, off);
+  /* 10 numbers live: the window s_{i-3} .. s_{i-1} (numerators n1..n3,
+     denominators d1..d3) and 4 temporaries; s_{i-4}, A and B are read
+     from memory when needed (s_{i-4} was stored by this instance) */
+  uint32_t n1[L], n2[L], n3[L], d1[L], d2[L], d3[L], t0[L], t2[L], t3[L];
+  uint32_t Y[L];
+  const uint64_t b0 = ci * Ch * Lc + h;       /* term t at b0 + t Ch */
+  ed_ld<L> (d1, c.one, 0, n, off);
+  for (int t = 0; t < 4 && (uint64_t) t < Lc; t++)
     {
-      m.mul (X, n3, n1);
-      m.mul (Y, d3, d1);
-      m.sqr (t2, d2);
-      m.sqr (t3, n2);
-      m.mul (t0, X, A);
-      m.mul (t0, t0, t2);
-      m.mul (t3, t3, B);
-      m.mul (t3, t3, Y);
-      m.sub (t0, t0, t3);
-      m.mul (t0, t0, d0);              /* numerator */
-      m.mul (Y, Y, t2);
-      m.mul (Y, Y, n0);                /* denominator */
+      ed_ld<L> (t0, st, 4 * ii + t, n, off);
+      if ((uint64_t) t >= lenc)
+        ed_cp<L> (t0, d1);
       if (live)
         {
-          ed_st<L> (out.p, t0, ob + i * out.se, n, off);
-          ed_st<L> (den.p, Y, db + i * den.se, n, off);
+          ed_st<L> (num, t0, b0 + t * Ch, n, off);
+          ed_st<L> (den, d1, b0 + t * Ch, n, off);
         }
-      ed_cp<L> (n0, n1);
+    }
+  ed_ld<L> (n1, st, 4 * ii + 1, n, off);
+  ed_ld<L> (n2, st, 4 * ii + 2, n, off);
+  ed_ld<L> (n3, st, 4 * ii + 3, n, off);
+  ed_cp<L> (d2, d1);
+  ed_cp<L> (d3, d1);
+  for (uint64_t i = 4; i < Lc; i++)
+    {
+      m.sqr (t3, n2);
+      m.mul (Y, d3, d1);
+      m.mul (t3, t3, Y);
+      m.sqr (t2, d2);
+      m.mul (Y, Y, t2);
+      m.mul (t0, n3, n1);
+      m.mul (t0, t0, t2);
+      ed_ld<L> (t2, AB, 2 * ci, n, off);              /* A */
+      m.mul (t0, t0, t2);
+      ed_ld<L> (t2, AB, 2 * ci + 1, n, off);          /* B */
+      m.mul (t3, t3, t2);
+      m.sub (t0, t0, t3);
+      ed_ld<L> (t3, den, b0 + (i - 4) * Ch, n, off);  /* d_{i-4} */
+      m.mul (t0, t0, t3);              /* numerator */
+      ed_ld<L> (t3, num, b0 + (i - 4) * Ch, n, off);  /* n_{i-4} */
+      m.mul (Y, Y, t3);                /* denominator */
+      if (live)
+        {
+          if (i < lenc)
+            {
+              ed_st<L> (num, t0, b0 + i * Ch, n, off);
+              ed_st<L> (den, Y, b0 + i * Ch, n, off);
+            }
+          else
+            {
+              ed_ld<L> (t3, c.one, 0, n, off);
+              ed_st<L> (num, t3, b0 + i * Ch, n, off);
+              ed_st<L> (den, t3, b0 + i * Ch, n, off);
+            }
+        }
       ed_cp<L> (n1, n2);
       ed_cp<L> (n2, n3);
       ed_cp<L> (n3, t0);
-      ed_cp<L> (d0, d1);
       ed_cp<L> (d1, d2);
       ed_cp<L> (d2, d3);
       ed_cp<L> (d3, Y);
@@ -417,7 +460,7 @@ ed_rec_kernel (uint32_t tpi, uint64_t C, uint64_t len, ed_cst c,
 /* elementwise over C curves x LEN elements (COUNT = C LEN):
    VO_COPY r = a, VO_MUL r = a b, VO_SQR r = a^2, VO_SET1 r = 1,
    VO_NEG r = -a */
-template<int L>
+template<int L, bool SOLO>
 __global__ void
 ed_vop_kernel (uint32_t tpi, int mode, uint64_t count, uint64_t len,
                ed_cst c, ed_opd r, ed_opd a, ed_opd b)
@@ -429,15 +472,15 @@ ed_vop_kernel (uint32_t tpi, int mode, uint64_t count, uint64_t len,
   const uint64_t t = live ? inst : count - 1;
   const uint64_t ci = t / len, i = t % len;
   const uint32_t n = c.n, off = g.lane * L;
-  ed_ar<L, gm_group> m (g, c, off);
+  ed_ar<L, gm_group, SOLO> m (g, c, off);
   uint32_t x[L], y[L];
   if (mode == VO_SET1)
     ed_ld<L> (x, c.one, 0, n, off);
   else
-    ed_ld<L> (x, a.p, ci * a.sc + i * a.se, n, off);
+    ed_ld<L> (x, a.p, ed_ix (a, ci, i), n, off);
   if (mode == VO_MUL)
     {
-      ed_ld<L> (y, b.p, ci * b.sc + i * b.se, n, off);
+      ed_ld<L> (y, b.p, ed_ix (b, ci, i), n, off);
       m.mul (x, x, y);
     }
   else if (mode == VO_SQR)
@@ -445,14 +488,14 @@ ed_vop_kernel (uint32_t tpi, int mode, uint64_t count, uint64_t len,
   else if (mode == VO_NEG)
     m.neg (x, x);
   if (live)
-    ed_st<L> (r.p, x, ci * r.sc + i * r.se, n, off);
+    ed_st<L> (r.p, x, ed_ix (r, ci, i), n, off);
 }
 
 /* product tree levels (contiguous numbers):
    TR_UP:   OUT[i] = A[2i] A[2i+1] (A[2i] if 2i+1 = NA), i < COUNT;
    TR_DOWN: A holds the inverses of the COUNT parents of the NA numbers of
             B, which are replaced by their inverses. */
-template<int L>
+template<int L, bool SOLO>
 __global__ void
 ed_tree_kernel (uint32_t tpi, int mode, uint64_t count,
                 const uint32_t * __restrict__ a, uint64_t na,
@@ -465,7 +508,7 @@ ed_tree_kernel (uint32_t tpi, int mode, uint64_t count,
   const bool live = inst < count;
   const uint64_t i = live ? inst : count - 1;
   const uint32_t n = c.n, off = g.lane * L;
-  ed_ar<L, gm_group> m (g, c, off);
+  ed_ar<L, gm_group, SOLO> m (g, c, off);
   uint32_t x[L], y[L];
   if (mode == TR_UP)
     {
@@ -499,7 +542,7 @@ ed_tree_kernel (uint32_t tpi, int mode, uint64_t count,
 }
 
 /* prefix products along each curve: v[i] *= v[i-1], i < LEN */
-template<int L>
+template<int L, bool SOLO>
 __global__ void
 ed_prefix_kernel (uint32_t tpi, uint64_t C, uint64_t len, ed_cst c,
                   ed_opd v)
@@ -510,78 +553,129 @@ ed_prefix_kernel (uint32_t tpi, uint64_t C, uint64_t len, ed_cst c,
   const bool live = inst < C;
   const uint64_t ci = live ? inst : C - 1;
   const uint32_t n = c.n, off = g.lane * L;
-  ed_ar<L, gm_group> m (g, c, off);
+  ed_ar<L, gm_group, SOLO> m (g, c, off);
   uint32_t acc[L], x[L];
-  ed_ld<L> (acc, v.p, ci * v.sc, n, off);
+  ed_ld<L> (acc, v.p, ed_ix (v, ci, 0), n, off);
   for (uint64_t i = 1; i < len; i++)
     {
-      ed_ld<L> (x, v.p, ci * v.sc + i * v.se, n, off);
+      ed_ld<L> (x, v.p, ed_ix (v, ci, i), n, off);
       m.mul (acc, acc, x);
       if (live)
-        ed_st<L> (v.p, acc, ci * v.sc + i * v.se, n, off);
+        ed_st<L> (v.p, acc, ed_ix (v, ci, i), n, off);
     }
 }
 
 /* ---- kernel table ------------------------------------------------------ */
 
 struct ed_kset {
-  decltype (&ed_setup_kernel<1>) setup;
-  decltype (&ed_psi_kernel<1>) psi;
-  decltype (&ed_rec_kernel<1>) rec;
-  decltype (&ed_vop_kernel<1>) vop;
-  decltype (&ed_tree_kernel<1>) tree;
-  decltype (&ed_prefix_kernel<1>) prefix;
+  decltype (&ed_setup_kernel<1, false>) setup;
+  decltype (&ed_psi_kernel<1, false>) psi;
+  decltype (&ed_rec_kernel<1, false>) rec;
+  decltype (&ed_vop_kernel<1, false>) vop;
+  decltype (&ed_tree_kernel<1, false>) tree;
+  decltype (&ed_prefix_kernel<1, false>) prefix;
 };
 
-static const uint32_t ed_Ls[] = { 1, 2, 3, 4, 5, 6, 8 };
+/* Limbs per thread with kernels: groups of TPI = 2..32 threads (narrow)
+   for ED_NL, one thread per curve (solo, the even/odd products of
+   gpu_mont.cuh) for the even L of ED_SL.  Development builds can take
+   fewer (GPU_EDS_MAX_L, GPU_EDS_SOLO_ONLY). */
+#ifndef GPU_EDS_SOLO_MAX_L
+#define GPU_EDS_SOLO_MAX_L 24
+#endif
+static const uint32_t ed_NL[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+static const uint32_t ed_SL[] = { 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24 };
 
-template<int L>
+template<int L, bool SOLO>
 static void
 ed_put (ed_kset *t)
 {
-  if constexpr (L <= GPU_EDS_MAX_L)
+  constexpr bool want = SOLO
+#ifdef GPU_EDS_SOLO_ONLY
+    ? L == GPU_EDS_SOLO_ONLY
+#else
+    ? L <= GPU_EDS_SOLO_MAX_L
+#endif
+    : L <= GPU_EDS_MAX_L;
+  if constexpr (want)
     {
-      t[L].setup = ed_setup_kernel<L>;
-      t[L].psi = ed_psi_kernel<L>;
-      t[L].rec = ed_rec_kernel<L>;
-      t[L].vop = ed_vop_kernel<L>;
-      t[L].tree = ed_tree_kernel<L>;
-      t[L].prefix = ed_prefix_kernel<L>;
+      t[L].setup = ed_setup_kernel<L, SOLO>;
+      t[L].psi = ed_psi_kernel<L, SOLO>;
+      t[L].rec = ed_rec_kernel<L, SOLO>;
+      t[L].vop = ed_vop_kernel<L, SOLO>;
+      t[L].tree = ed_tree_kernel<L, SOLO>;
+      t[L].prefix = ed_prefix_kernel<L, SOLO>;
     }
 }
 
 static const ed_kset *
 ed_kset_for (uint32_t tpi, uint32_t L)
 {
-  static ed_kset t[9];
+  static ed_kset tn[25], ts[25];
   static bool init = false;
   if (!init)
     {
-      memset (t, 0, sizeof (t));
-      ed_put<1> (t);
-      ed_put<2> (t);
-      ed_put<3> (t);
-      ed_put<4> (t);
-      ed_put<5> (t);
-      ed_put<6> (t);
-      ed_put<8> (t);
+      memset (tn, 0, sizeof (tn));
+      memset (ts, 0, sizeof (ts));
+      ed_put<1, false> (tn);
+      ed_put<2, false> (tn);
+      ed_put<3, false> (tn);
+      ed_put<4, false> (tn);
+      ed_put<5, false> (tn);
+      ed_put<6, false> (tn);
+      ed_put<8, false> (tn);
+      ed_put<7, false> (tn);
+      ed_put<9, false> (tn);
+      ed_put<10, false> (tn);
+      ed_put<11, false> (tn);
+      ed_put<12, false> (tn);
+      ed_put<4, true> (ts);
+      ed_put<6, true> (ts);
+      ed_put<8, true> (ts);
+      ed_put<10, true> (ts);
+      ed_put<12, true> (ts);
+      ed_put<14, true> (ts);
+      ed_put<16, true> (ts);
+      ed_put<18, true> (ts);
+      ed_put<20, true> (ts);
+      ed_put<22, true> (ts);
+      ed_put<24, true> (ts);
       init = true;
     }
-  if (L < 1 || L > 8 || t[L].setup == NULL || tpi < 2 || tpi > 32
-      || (tpi & (tpi - 1)) != 0)
+  if (L < 1 || L > 24 || tpi > 32 || (tpi & (tpi - 1)) != 0)
     return NULL;
-  return &t[L];
+  const ed_kset *k = tpi == 1 ? &ts[L] : &tn[L];
+  return k->setup != NULL ? k : NULL;
 }
 
-/* the fewest limbs TPI L >= NEED, then the fewest limbs per thread */
+/* Solo if a solo kernel has at most 2 limbs more than NEED (stage 1 picks
+   solo at c200 on a T4: 1.4 times faster than 2 x 11); else the fewest
+   limbs TPI L >= NEED, then the fewest threads.  GMPECM_EDS_SHAPE=TPI:L
+   (development) forces one. */
 static bool
 ed_shape (uint32_t need, uint32_t *tpi, uint32_t *L)
 {
+  const char *ev = getenv ("GMPECM_EDS_SHAPE");
+  uint32_t ft, fl;
+  if (ev != NULL && sscanf (ev, "%u:%u", &ft, &fl) == 2
+      && ed_kset_for (ft, fl) != NULL && ft * fl >= need)
+    {
+      *tpi = ft;
+      *L = fl;
+      return true;
+    }
+  for (uint32_t l : ed_SL)
+    if (l >= need && l <= need + 2 && ed_kset_for (1, l) != NULL)
+      {
+        *tpi = 1;
+        *L = l;
+        return true;
+      }
   uint32_t best = 0;
-  for (uint32_t l : ed_Ls)
-    for (uint32_t t = 2; t <= 32; t *= 2)
+  for (uint32_t t = 2; t <= 32; t *= 2)
+    for (uint32_t l : ed_NL)
       if (l * t >= need && ed_kset_for (t, l) != NULL
-          && (best == 0 || l * t < best || (l * t == best && l < *L)))
+          && (best == 0 || l * t < best || (l * t == best && t < *tpi)))
         {
           best = l * t;
           *tpi = t;
@@ -592,12 +686,20 @@ ed_shape (uint32_t need, uint32_t *tpi, uint32_t *L)
 
 /* ---- host side --------------------------------------------------------- */
 
+/* shortest chain of a progression (4 of its terms come from coarse
+   progressions) */
+#define ED_LC_MIN 64
+
 struct gpu_eds {
   mpz_t N, R, R2, Rinv;
   uint32_t n, tpi, L, np0;
   uint64_t C;
   int verbose;
-  const ed_kset *k;
+  const ed_kset *k;              /* the shape TPI x L */
+  /* the kernels of each family, on the same numbers of n limbs: vector
+     ops (elementwise, inversion tree, setup), psi_single, recurrences
+     (progressions, prefix products) */
+  struct { const ed_kset *k; uint32_t tpi; } fv, fp, fr;
   uint32_t *d_N, *d_one, *d_cv;
   uint32_t *d_tree;
   size_t tree_cap;               /* numbers */
@@ -605,8 +707,58 @@ struct gpu_eds {
   size_t ks_cap;
   std::vector<int> dead;
   std::map<int64_t, uint32_t *> coef;   /* step -> A, B of every curve */
+  uint64_t target;               /* instances that fill the GPU */
+  uint64_t chains;               /* chains per progression (0: automatic) */
   cudaStream_t st;
 };
+
+/* GMPECM_EDS_PROF set: time each kind of work (synchronising), printed
+   by gpu_eds_destroy */
+#include <chrono>
+enum { EP_VOP, EP_PSI, EP_UP, EP_HOST, EP_DOWN, EP_REC, EP_PREFIX,
+       EP_SETUP, EP_ALLOC, EP_N };
+static const char *ep_name[EP_N] = { "elementwise", "psi_single",
+                                     "inverse up", "inverse host",
+                                     "inverse down", "recurrence", "prefix",
+                                     "setup", "alloc/free" };
+static struct {
+  int on = -1;
+  double ms[EP_N] = { 0 };
+  long calls[EP_N] = { 0 };
+  std::chrono::steady_clock::time_point t0;
+} edp;
+
+static void
+ed_pb (const gpu_eds *E)
+{
+  if (edp.on < 0)
+    edp.on = getenv ("GMPECM_EDS_PROF") != NULL;
+  if (edp.on)
+    {
+      CUDA_CHECK (cudaStreamSynchronize (E->st));
+      edp.t0 = std::chrono::steady_clock::now ();
+    }
+}
+
+static void
+ed_pe (const gpu_eds *E, int cat)
+{
+  if (edp.on)
+    {
+      CUDA_CHECK (cudaStreamSynchronize (E->st));
+      edp.ms[cat] += std::chrono::duration<double, std::milli> (
+          std::chrono::steady_clock::now () - edp.t0).count ();
+      edp.calls[cat]++;
+    }
+}
+
+static void
+ed_free (const gpu_eds *E, void *p)
+{
+  ed_pb (E);
+  CUDA_CHECK (cudaFree (p));
+  ed_pe (E, EP_ALLOC);
+}
 
 static ed_cst
 ed_c (const gpu_eds *E)
@@ -626,6 +778,7 @@ ed_o (uint32_t *p, uint64_t sc, uint64_t se)
   o.p = p;
   o.sc = sc;
   o.se = se;
+  o.lc = o.ch = 0;
   return o;
 }
 
@@ -633,14 +786,16 @@ static uint32_t *
 ed_alloc (const gpu_eds *E, size_t numbers)
 {
   uint32_t *p;
+  ed_pb (E);
   CUDA_CHECK (cudaMalloc (&p, (numbers ? numbers : 1) * E->n * 4));
+  ed_pe (E, EP_ALLOC);
   return p;
 }
 
 static uint32_t
-ed_blocks (const gpu_eds *E, uint64_t count)
+ed_blk (uint32_t tpi, uint64_t count)
 {
-  return (uint32_t) ((count * E->tpi + GPU_TPB - 1) / GPU_TPB);
+  return (uint32_t) ((count * tpi + GPU_TPB - 1) / GPU_TPB);
 }
 
 /* number I of BUF (device) */
@@ -702,9 +857,11 @@ ed_vop (gpu_eds *E, int mode, uint64_t len, ed_opd r, ed_opd a,
   uint64_t count = C * len;
   if (count == 0)
     return;
-  E->k->vop<<<ed_blocks (E, count), GPU_TPB, 0, E->st>>> (
-      E->tpi, mode, count, len, ed_c (E), r, a, b);
+  ed_pb (E);
+  E->fv.k->vop<<<ed_blk (E->fv.tpi, count), GPU_TPB, 0, E->st>>> (
+       E->fv.tpi, mode, count, len, ed_c (E), r, a, b);
   CUDA_CHECK (cudaGetLastError ());
+  ed_pe (E, EP_VOP);
 }
 
 /* OUT (c, j) = psi_{KS[j]} */
@@ -716,18 +873,20 @@ ed_psi (gpu_eds *E, const std::vector<int64_t> &ks, ed_opd out)
   if (ks.size () > E->ks_cap)
     {
       if (E->d_ks != NULL)
-        CUDA_CHECK (cudaFree (E->d_ks));
+        ed_free (E, E->d_ks);
       E->ks_cap = ks.size () * 2;
       CUDA_CHECK (cudaMalloc (&E->d_ks, E->ks_cap * sizeof (int64_t)));
     }
   CUDA_CHECK (cudaMemcpyAsync (E->d_ks, ks.data (),
                                ks.size () * sizeof (int64_t),
                                cudaMemcpyHostToDevice, E->st));
-  uint64_t w = 32 / E->tpi, Cp = (E->C + w - 1) / w * w;
+  uint64_t w = 32 / E->fp.tpi, Cp = (E->C + w - 1) / w * w;
   uint64_t count = Cp * ks.size ();
-  E->k->psi<<<ed_blocks (E, count), GPU_TPB, 0, E->st>>> (
-      E->tpi, E->C, Cp, ks.size (), E->d_ks, ed_c (E), E->d_cv, out);
+  ed_pb (E);
+  E->fp.k->psi<<<ed_blk (E->fp.tpi, count), GPU_TPB, 0, E->st>>> (
+       E->fp.tpi, E->C, Cp, ks.size (), E->d_ks, ed_c (E), E->d_cv, out);
   CUDA_CHECK (cudaGetLastError ());
+  ed_pe (E, EP_PSI);
 }
 
 /* Invert the C CNT numbers of BUF (contiguous, curve-major) in place.
@@ -748,7 +907,7 @@ ed_inv (gpu_eds *E, uint32_t *buf, uint64_t cnt)
   if (M > E->tree_cap)
     {
       if (E->d_tree != NULL)
-        CUDA_CHECK (cudaFree (E->d_tree));
+        ed_free (E, E->d_tree);
       E->tree_cap = M + 64;
       E->d_tree = ed_alloc (E, E->tree_cap);
     }
@@ -762,9 +921,11 @@ ed_inv (gpu_eds *E, uint32_t *buf, uint64_t cnt)
       while (cnts.back () > 1)
         {
           uint64_t c = (cnts.back () + 1) / 2;
-          E->k->tree<<<ed_blocks (E, c), GPU_TPB, 0, E->st>>> (
-              E->tpi, TR_UP, c, lev.back (), cnts.back (), NULL, p, ed_c (E));
+          ed_pb (E);
+          E->fv.k->tree<<<ed_blk (E->fv.tpi, c), GPU_TPB, 0, E->st>>> (
+               E->fv.tpi, TR_UP, c, lev.back (), cnts.back (), NULL, p, ed_c (E));
           CUDA_CHECK (cudaGetLastError ());
+          ed_pe (E, EP_UP);
           lev.push_back (p);
           cnts.push_back (c);
           p += c * n;
@@ -775,7 +936,10 @@ ed_inv (gpu_eds *E, uint32_t *buf, uint64_t cnt)
       CUDA_CHECK (cudaStreamSynchronize (E->st));
       gpu_from_limbs (v, h.data (), n);
       mpz_mod (v, v, E->N);
-      if (mpz_invert (t, v, E->N))
+      ed_pb (E);
+      int ok = mpz_invert (t, v, E->N);
+      ed_pe (E, EP_HOST);
+      if (ok)
         {
           /* inverse of v / R in Montgomery form: R^2 / v */
           mpz_mul (t, t, E->R2);
@@ -785,10 +949,12 @@ ed_inv (gpu_eds *E, uint32_t *buf, uint64_t cnt)
                                        cudaMemcpyHostToDevice, E->st));
           for (size_t l = lev.size () - 1; l > 0; l--)
             {
-              E->k->tree<<<ed_blocks (E, cnts[l]), GPU_TPB, 0, E->st>>> (
-                  E->tpi, TR_DOWN, cnts[l], lev[l], cnts[l - 1], lev[l - 1],
+              ed_pb (E);
+              E->fv.k->tree<<<ed_blk (E->fv.tpi, cnts[l]), GPU_TPB, 0, E->st>>> (
+                   E->fv.tpi, TR_DOWN, cnts[l], lev[l], cnts[l - 1], lev[l - 1],
                   NULL, ed_c (E));
               CUDA_CHECK (cudaGetLastError ());
+              ed_pe (E, EP_DOWN);
             }
           break;
         }
@@ -854,8 +1020,8 @@ ed_coef (gpu_eds *E, int64_t s)
   ed_vop (E, VO_MUL, 1, ed_o (ed_at (E, AB, 1), 2, 0),
           ed_o (ed_at (E, tmp, 2), 3, 0), ed_o (iv, 1, 0));
   CUDA_CHECK (cudaStreamSynchronize (E->st));
-  CUDA_CHECK (cudaFree (tmp));
-  CUDA_CHECK (cudaFree (iv));
+  ed_free (E, tmp);
+  ed_free (E, iv);
   E->coef[s] = AB;
   return AB;
 }
@@ -893,36 +1059,85 @@ ed_prog (gpu_eds *E, uint32_t *out, uint64_t osc, uint32_t *inv,
           ed_vop (E, VO_COPY, len, ed_o (inv, isc, 1), ed_o (T, len, 1),
                   ed_o (NULL, 0, 0));
           CUDA_CHECK (cudaStreamSynchronize (E->st));
-          CUDA_CHECK (cudaFree (T));
+          ed_free (E, T);
         }
       return 0;
     }
+  /* chains: enough instances to fill the GPU, at least ED_LC_MIN terms */
+  uint64_t Ch = (E->target + C - 1) / C, Lc;
+  if (E->chains > 0)
+    Ch = E->chains;
+  Lc = (len + Ch - 1) / Ch;
+  if (Lc < ED_LC_MIN)
+    Lc = ED_LC_MIN;
+  if (Lc > len)
+    Lc = len;
+  Ch = (len + Lc - 1) / Lc;
+  const uint64_t Llast = len - (Ch - 1) * Lc;
   uint32_t *AB = ed_coef (E, step);
-  ed_psi (E, { e, e + step, e + 2 * step, e + 3 * step }, ed_o (out, osc, 1));
-  uint32_t *den = ed_alloc (E, C * len);
-  ed_vop (E, VO_SET1, 4, ed_o (den, len, 1), ed_o (NULL, 0, 0),
-          ed_o (NULL, 0, 0));
-  E->k->rec<<<ed_blocks (E, C), GPU_TPB, 0, E->st>>> (
-      E->tpi, C, len, ed_c (E), ed_o (out, osc, 1), ed_o (den, len, 1), AB);
+  uint32_t *st = ed_alloc (E, C * Ch * 4);
+  if (Ch == 1)
+    ed_psi (E, { e, e + step, e + 2 * step, e + 3 * step }, ed_o (st, 4, 1));
+  else
+    {
+      /* term t of every chain from a coarse progression of step Lc step */
+      ed_vop (E, VO_SET1, Ch * 4, ed_o (st, Ch * 4, 1), ed_o (NULL, 0, 0),
+              ed_o (NULL, 0, 0));
+      uint32_t *cs = ed_alloc (E, C * Ch);
+      for (int t = 0; t < 4; t++)
+        {
+          uint64_t Ct = (uint64_t) t < Llast ? Ch : Ch - 1;
+          if (Ct == 0)
+            continue;
+          int r = ed_prog (E, cs, Ct, NULL, 0, e + t * step,
+                           (int64_t) Lc * step, Ct);
+          assert (r == 0);
+          (void) r;
+          ed_vop (E, VO_COPY, Ct, ed_o (ed_at (E, st, t), Ch * 4, 4),
+                  ed_o (cs, Ct, 1), ed_o (NULL, 0, 0));
+        }
+      CUDA_CHECK (cudaStreamSynchronize (E->st));
+      ed_free (E, cs);
+    }
+  /* interleaved chains (see ed_rec_kernel): P places per curve */
+  const uint64_t P = Ch * Lc;
+  uint32_t *num = ed_alloc (E, C * P), *den = ed_alloc (E, C * P);
+  ed_pb (E);
+  E->fr.k->rec<<<ed_blk (E->fr.tpi, C * Ch), GPU_TPB, 0, E->st>>> (
+       E->fr.tpi, C, Ch, Lc, len, ed_c (E), num, den, st, AB);
   CUDA_CHECK (cudaGetLastError ());
-  /* one inversion: denominators 4.., and the numerators if INV */
-  const uint64_t nd = len - 4, cnt = nd + (inv != NULL ? len : 0);
-  uint32_t *T = ed_alloc (E, C * cnt);
-  ed_vop (E, VO_COPY, nd, ed_o (T, cnt, 1), ed_o (ed_at (E, den, 4), len, 1),
-          ed_o (NULL, 0, 0));
-  if (inv != NULL)
-    ed_vop (E, VO_COPY, len, ed_o (ed_at (E, T, nd), cnt, 1),
-            ed_o (out, osc, 1), ed_o (NULL, 0, 0));
-  ed_inv (E, T, cnt);
-  /* s = num / den; 1/s = den / num */
-  ed_vop (E, VO_MUL, nd, ed_o (ed_at (E, out, 4), osc, 1),
-          ed_o (ed_at (E, out, 4), osc, 1), ed_o (T, cnt, 1));
-  if (inv != NULL)
-    ed_vop (E, VO_MUL, len, ed_o (inv, isc, 1), ed_o (ed_at (E, T, nd), cnt, 1),
-            ed_o (den, len, 1));
+  ed_pe (E, EP_REC);
+  ed_opd nu = ed_o (num, P, 1), de = ed_o (den, P, 1);
+  nu.lc = de.lc = Lc;
+  nu.ch = de.ch = Ch;
+  if (inv == NULL)
+    {
+      /* s = num / den */
+      ed_inv (E, den, P);
+      ed_vop (E, VO_MUL, len, ed_o (out, osc, 1), nu, de);
+    }
+  else
+    {
+      /* one inversion of the denominators and the numerators: s = num /
+         den, 1/s = den / num */
+      uint32_t *T = ed_alloc (E, C * 2 * P);
+      ed_vop (E, VO_COPY, P, ed_o (T, 2 * P, 1), ed_o (den, P, 1),
+              ed_o (NULL, 0, 0));
+      ed_vop (E, VO_COPY, P, ed_o (ed_at (E, T, P), 2 * P, 1),
+              ed_o (num, P, 1), ed_o (NULL, 0, 0));
+      ed_inv (E, T, 2 * P);
+      ed_opd di = ed_o (T, 2 * P, 1), ni = ed_o (ed_at (E, T, P), 2 * P, 1);
+      di.lc = ni.lc = Lc;
+      di.ch = ni.ch = Ch;
+      ed_vop (E, VO_MUL, len, ed_o (out, osc, 1), nu, di);
+      ed_vop (E, VO_MUL, len, ed_o (inv, isc, 1), ni, de);
+      CUDA_CHECK (cudaStreamSynchronize (E->st));
+      ed_free (E, T);
+    }
   CUDA_CHECK (cudaStreamSynchronize (E->st));
-  CUDA_CHECK (cudaFree (T));
-  CUDA_CHECK (cudaFree (den));
+  ed_free (E, num);
+  ed_free (E, den);
+  ed_free (E, st);
   return 0;
 }
 
@@ -939,24 +1154,50 @@ ed_IF (gpu_eds *E, uint32_t *IF, int64_t D, uint64_t nmax)
   int r = ed_prog (E, seq, nmax - 1, ed_at (E, IF, 1), nmax, D, D, nmax - 1);
   if (r == 0)
     {
-      E->k->prefix<<<ed_blocks (E, C), GPU_TPB, 0, E->st>>> (
-          E->tpi, C, nmax, ed_c (E), ed_o (IF, nmax, 1));
+      ed_pb (E);
+      E->fr.k->prefix<<<ed_blk (E->fr.tpi, C), GPU_TPB, 0, E->st>>> (
+           E->fr.tpi, C, nmax, ed_c (E), ed_o (IF, nmax, 1));
       CUDA_CHECK (cudaGetLastError ());
+      ed_pe (E, EP_PREFIX);
     }
   CUDA_CHECK (cudaStreamSynchronize (E->st));
-  CUDA_CHECK (cudaFree (seq));
+  ed_free (E, seq);
   return r;
 }
 
 /* ---- API --------------------------------------------------------------- */
 
+/* The kernels of one family for numbers of n = TPI L limbs: ENV=T
+   (development) forces T threads per number; else PREF threads per
+   number if those kernels exist (on a T4 at c200: psi_single fastest solo,
+   recurrence and vector ops with 2 threads), else the shape of E. */
+static void
+ed_family (const gpu_eds *E, const char *env, uint32_t pref,
+           const ed_kset **k, uint32_t *tpi)
+{
+  const char *ev = getenv (env);
+  uint32_t t = ev != NULL ? (uint32_t) atoi (ev) : pref;
+  if (t >= 1 && E->n % t == 0 && ed_kset_for (t, E->n / t) != NULL)
+    {
+      *k = ed_kset_for (t, E->n / t);
+      *tpi = t;
+    }
+  else
+    {
+      *k = E->k;
+      *tpi = E->tpi;
+    }
+}
+
 gpu_eds *
 gpu_eds_create (const mpz_t N, int C, int verbose, uint32_t tpi, uint32_t L)
 {
   uint32_t need = (uint32_t) ((mpz_sizeinbase (N, 2) + 4 + 31) / 32);
-  if (tpi == 0 || L == 0 || ed_kset_for (tpi, L) == NULL || tpi * L < need)
-    if (!ed_shape (need, &tpi, &L))
-      return NULL;
+  /* a shape given by the caller (tests) is used by every family */
+  const bool given = tpi != 0 && L != 0 && ed_kset_for (tpi, L) != NULL
+                     && tpi * L >= need;
+  if (!given && !ed_shape (need, &tpi, &L))
+    return NULL;
   gpu_eds *E = new gpu_eds;
   E->tpi = tpi;
   E->L = L;
@@ -964,11 +1205,28 @@ gpu_eds_create (const mpz_t N, int C, int verbose, uint32_t tpi, uint32_t L)
   E->C = (uint64_t) C;
   E->verbose = verbose;
   E->k = ed_kset_for (tpi, L);
+  ed_family (E, "GMPECM_EDS_SHAPE_VEC", given ? tpi : 2, &E->fv.k,
+             &E->fv.tpi);
+  ed_family (E, "GMPECM_EDS_SHAPE_PSI", given ? tpi : 1, &E->fp.k,
+             &E->fp.tpi);
+  ed_family (E, "GMPECM_EDS_SHAPE_REC", given ? tpi : 2, &E->fr.k,
+             &E->fr.tpi);
   E->d_tree = NULL;
   E->tree_cap = 0;
   E->d_ks = NULL;
   E->ks_cap = 0;
   E->dead.assign (C, 0);
+  {
+    int dev;
+    cudaDeviceProp pr;
+    CUDA_CHECK (cudaGetDevice (&dev));
+    CUDA_CHECK (cudaGetDeviceProperties (&pr, dev));
+    /* two full loads of threads */
+    E->target = 2 * (uint64_t) pr.multiProcessorCount
+                * pr.maxThreadsPerMultiProcessor / E->fr.tpi;
+    const char *ev = getenv ("GMPECM_EDS_CHAINS");    /* development */
+    E->chains = ev != NULL ? strtoull (ev, NULL, 10) : 0;
+  }
   CUDA_CHECK (cudaStreamCreate (&E->st));
   mpz_inits (E->N, E->R, E->R2, E->Rinv, NULL);
   mpz_set (E->N, N);
@@ -989,7 +1247,10 @@ gpu_eds_create (const mpz_t N, int C, int verbose, uint32_t tpi, uint32_t L)
                           cudaMemcpyHostToDevice));
   E->d_cv = ed_alloc (E, (size_t) C * EC_COUNT);
   if (verbose)
-    fprintf (stderr, "GPU EDS: %d curves, %u x %u limbs\n", C, tpi, L);
+    fprintf (stderr, "GPU EDS: %d curves, %u limbs: vector ops %u x %u, "
+             "psi_single %u x %u, recurrences %u x %u\n", C, E->n,
+             E->fv.tpi, E->n / E->fv.tpi, E->fp.tpi, E->n / E->fp.tpi,
+             E->fr.tpi, E->n / E->fr.tpi);
   return E;
 }
 
@@ -998,6 +1259,19 @@ gpu_eds_destroy (gpu_eds *E)
 {
   if (E == NULL)
     return;
+  if (edp.on > 0)
+    {
+      double tot = 0;
+      for (int i = 0; i < EP_N; i++)
+        tot += edp.ms[i];
+      for (int i = 0; i < EP_N; i++)
+        if (edp.calls[i] > 0)
+          fprintf (stderr, "GPU EDS profile: %-13s %9.2f ms %5.1f%% (%ld)\n",
+                   ep_name[i], edp.ms[i], 100 * edp.ms[i] / tot,
+                   edp.calls[i]);
+      memset (edp.ms, 0, sizeof (edp.ms));
+      memset (edp.calls, 0, sizeof (edp.calls));
+    }
   for (auto &kv : E->coef)
     CUDA_CHECK (cudaFree (kv.second));
   CUDA_CHECK (cudaFree (E->d_N));
@@ -1025,9 +1299,11 @@ gpu_eds_setup (gpu_eds *E, mpz_t *x, mpz_t *y, mpz_t *a)
   ed_upload (E, ed_at (E, E->d_cv, EC_X), x, C, EC_COUNT);
   ed_upload (E, ed_at (E, E->d_cv, EC_Y), y, C, EC_COUNT);
   ed_upload (E, ed_at (E, E->d_cv, EC_A), a, C, EC_COUNT);
-  E->k->setup<<<ed_blocks (E, C), GPU_TPB, 0, E->st>>> (
-      E->tpi, C, ed_c (E), E->d_cv);
+  ed_pb (E);
+  E->fv.k->setup<<<ed_blk (E->fv.tpi, C), GPU_TPB, 0, E->st>>> (
+       E->fv.tpi, C, ed_c (E), E->d_cv);
   CUDA_CHECK (cudaGetLastError ());
+  ed_pe (E, EP_SETUP);
   uint32_t *iv = ed_alloc (E, C);
   ed_vop (E, VO_COPY, 1, ed_o (iv, 1, 0),
           ed_o (ed_at (E, E->d_cv, EC_P2), EC_COUNT, 0), ed_o (NULL, 0, 0));
@@ -1035,9 +1311,9 @@ gpu_eds_setup (gpu_eds *E, mpz_t *x, mpz_t *y, mpz_t *a)
   ed_vop (E, VO_COPY, 1, ed_o (ed_at (E, E->d_cv, EC_IP2), EC_COUNT, 0),
           ed_o (iv, 1, 0), ed_o (NULL, 0, 0));
   CUDA_CHECK (cudaStreamSynchronize (E->st));
-  CUDA_CHECK (cudaFree (iv));
+  ed_free (E, iv);
   for (auto &kv : E->coef)
-    CUDA_CHECK (cudaFree (kv.second));
+    ed_free (E, kv.second);
   E->coef.clear ();
   int nd = 0;
   for (uint64_t c = 0; c < C; c++)
@@ -1067,7 +1343,7 @@ gpu_eds_psi (gpu_eds *E, const int64_t *k, int nk, mpz_t *out)
   uint32_t *o = ed_alloc (E, E->C * nk);
   ed_psi (E, std::vector<int64_t> (k, k + nk), ed_o (o, nk, 1));
   ed_download (E, out, o, nk, nk);
-  CUDA_CHECK (cudaFree (o));
+  ed_free (E, o);
 }
 
 int
@@ -1084,9 +1360,9 @@ gpu_eds_prog (gpu_eds *E, int64_t e, int64_t step, size_t L, mpz_t *out,
       if (inv != NULL)
         ed_download (E, inv, iv, L, L);
     }
-  CUDA_CHECK (cudaFree (o));
+  ed_free (E, o);
   if (iv != NULL)
-    CUDA_CHECK (cudaFree (iv));
+    ed_free (E, iv);
   return r;
 }
 
@@ -1097,6 +1373,6 @@ gpu_eds_IF (gpu_eds *E, int64_t D, size_t nmax, mpz_t *out)
   int r = ed_IF (E, IF, D, nmax);
   if (r == 0)
     ed_download (E, out, IF, nmax, nmax);
-  CUDA_CHECK (cudaFree (IF));
+  ed_free (E, IF);
   return r;
 }

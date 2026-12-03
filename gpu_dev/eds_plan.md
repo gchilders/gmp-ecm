@@ -373,6 +373,53 @@ product.
 - The bench at 4096 curves x 20000 terms ran out of memory. That is the test's
   size choice, not a bug.
 
+### E2 (2026-12-02, T4, jobs 522559-522574)
+
+- **Chains.** A progression is split into Ch chains per curve, enough
+  instances for two full loads of the GPU, each at least 64 terms. The 4
+  start terms of every chain come from 4 coarse progressions of step
+  Lc step (recursively), as eds2.c's chains mode does. Values stay exact.
+- **Interleaved storage.** Term t of chain h is stored at t Ch + h, so a
+  warp's instances load and store neighbouring numbers.
+  - Before this, the recurrence ran at about 19 ns/term whatever the thread
+    layout: it was memory-bound, with scattered accesses.
+  - Inversion and elementwise products work in that order. The last
+    product reads it back into natural order (ed_opd lc/ch).
+  - Unused places hold 1/1.
+- **Recurrence registers.** 10 numbers live instead of 15: s_{i-4}, A and B
+  are read from memory. 11 products per term.
+- **Kernels.**
+  - Solo kernels (one thread per curve, even L 4..24) and narrow L 7, 10, 11
+    were added.
+  - Each family has its own threads per curve over the same n-limb numbers:
+    vector ops 2, psi_single 1, recurrences 2 where those kernels exist.
+    GMPECM_EDS_SHAPE_{VEC,PSI,REC} override for development.
+  - At c200 the solo psi kernel spills heavily but is still the fastest.
+- **Other changes.**
+  - psi_single squares only psi_{k-2} .. psi_{k+3}: 6 squarings per bit,
+    not 8.
+  - GMPECM_EDS_PROF prints time per kind of work.
+- **Correctness.** eds_test: 22,403,233 values equal to eds2.c, 0 failures.
+  This covers chained progressions up to 20000 terms, a last chain shorter
+  than 4, forced chain counts, and solo and narrow shapes.
+- **Speed (T4, whole progressions with inversion, per term per curve):**
+
+  | bits | shape (vec / psi / rec) | ns/term | recurrence alone | psi_single rate |
+  |---|---|---|---|---|
+  | 300 | 2x5 / 1x10 / 2x5 | 6.4 | 3.2 ns | 7.5e9 mulmod/s |
+  | 665 | 2x11 / 1x22 / 2x11 | 28.1 (was 38-46) | 12.2 ns (was 19-20) | 8.4e8 |
+  | 1000 | 4x8 | 56.6 | 23 ns | 5.5e8 |
+  | 2000 | 8x8 | 209 | 90 ns | 1.3e8 |
+
+  - The bench's progressions are short (about 2800 terms at c200), so psi
+    starts and coefficients are about a third of the c200 figure. The final
+    shift's long, block-continued sequences will amortise them better.
+  - Stage 1 reaches about 1.7e9 mulmod/s at c200, so the recurrence at about
+    9e8 still has room.
+  - Above 24 limbs only the narrow L <= 12 shapes exist. Their rate falls
+    steeply (1000 and 2000 bits), which E5 should look at, e.g. solo or
+    2-thread kernels at L 16-32.
+
 ### Measurements and default criteria
 
 Measure factors per hour (curves/s x per-curve success probability at the

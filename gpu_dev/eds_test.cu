@@ -77,7 +77,8 @@ run (int bits, int C, uint32_t tpi, uint32_t L, int ydead)
       failures++;
       return;
     }
-  printf ("%5d bits, %3d curves, %2u x %u limbs:", bits, C, E->tpi, E->L);
+  printf ("%5d bits, %3d curves, %2u x %u limbs (v %u, p %u, r %u):", bits,
+          C, E->tpi, E->L, E->fv.tpi, E->fp.tpi, E->fr.tpi);
   fflush (stdout);
   long f0 = failures;
 
@@ -100,19 +101,23 @@ run (int bits, int C, uint32_t tpi, uint32_t L, int ydead)
   const int64_t ks[] = { 1, 2, 3, 4, 5, 6, -7, 8, 30030, -30031,
                          (1LL << 40) + 12345, -((1LL << 50) + 999) };
   const int nk = sizeof (ks) / sizeof (ks[0]);
-  const pcase pc[] = {
+  std::vector<pcase> pc = {
     { 30030, 30030, 5, 1 },          /* short: psi_singles */
     { 7, 30030, 100, 0 },
     { -1001 * 30030 + 15, 30030, 300, 1 },
     { 210, 210, 64, 1 },
     { 1, 2, 2000, 1 },
+    { 11, 30030, 4099, 0 },           /* last chain shorter than 4 */
   };
+  if (bits <= 2000)                  /* long: many chains per curve */
+    pc.push_back ({ 5 * 30030 + 1, 30030, 20000, 1 });
   const size_t nmaxs[] = { 1, 5, 480 };
-  size_t Lmax = 2000;
+  size_t Lmax = 0;
+  for (const pcase &q : pc)
+    Lmax = std::max (Lmax, q.L);
 
   mpz_t *cv = zvec ((size_t) C * 6), *ref = zvec (6);
   mpz_t *ps = zvec ((size_t) C * nk);
-  mpz_t *go = zvec ((size_t) C * Lmax), *gi = zvec ((size_t) C * Lmax);
   mpz_t *ro = zvec (Lmax), *ri = zvec (Lmax);
   gpu_eds_get_curve (E, cv);
   gpu_eds_psi (E, ks, nk, ps);
@@ -161,7 +166,7 @@ run (int bits, int C, uint32_t tpi, uint32_t L, int ydead)
           eds_ref_psi (ks[j], t);
           cmp ("psi", c, j, ps[c * nk + j], t);
         }
-      for (size_t qi = 0; qi < sizeof (pc) / sizeof (pc[0]); qi++)
+      for (size_t qi = 0; qi < pc.size (); qi++)
         {
           const pcase &q = pc[qi];
           int mode = (c + (int) qi) & 1;     /* chains or projective */
@@ -203,8 +208,6 @@ run (int bits, int C, uint32_t tpi, uint32_t L, int ydead)
   zfree (cv, (size_t) C * 6);
   zfree (ref, 6);
   zfree (ps, (size_t) C * nk);
-  zfree (go, (size_t) C * Lmax);
-  zfree (gi, (size_t) C * Lmax);
   zfree (ro, Lmax);
   zfree (ri, Lmax);
   zfree (x, C);
@@ -217,8 +220,12 @@ run (int bits, int C, uint32_t tpi, uint32_t L, int ydead)
 /* throughput of the pieces at BITS for C curves: psi_single and the
    progression recurrence (mulmods per second, all curves) */
 static void
-bench (int bits, int C)
+bench (int bits, int C, const char *shape = NULL)
 {
+  if (shape != NULL)
+    setenv ("GMPECM_EDS_SHAPE", shape, 1);
+  else
+    unsetenv ("GMPECM_EDS_SHAPE");
   mpz_t N;
   mpz_init (N);
   mpz_urandomb (N, rs, bits);
@@ -245,13 +252,16 @@ bench (int bits, int C)
   CUDA_CHECK (cudaStreamSynchronize (E->st));
   double s = std::chrono::duration<double> (
       std::chrono::steady_clock::now () - t0).count ();
-  /* 40 doublings of 8 squarings + 4 x 5 + 4 x 4 products */
-  double mm = (double) C * nk * 40 * (8 + 36);
+  /* 40 doublings of 6 squarings + 4 x 5 + 4 x 4 products */
+  double mm = (double) C * nk * 40 * (6 + 36);
   printf ("%5d bits, %d curves (%u x %u): psi_single %.2f ms per curve "
           "per call (%.3g mulmod/s)", bits, C, E->tpi, E->L,
           s * 1e3 / ((double) C * nk), mm / s);
   CUDA_CHECK (cudaFree (o));
-  const size_t L = 20000;
+  /* out, den and the inversion: about 3 GB */
+  size_t L = (size_t) (1e9 / ((double) C * E->n * 4));
+  if (L > 20000)
+    L = 20000;
   o = ed_alloc (E, (size_t) C * L);
   ed_prog (E, o, L, NULL, 0, 30030, 30030, L);
   CUDA_CHECK (cudaStreamSynchronize (E->st));
@@ -275,12 +285,25 @@ main (int argc, char **argv)
 {
   gmp_randinit_default (rs);
   gmp_randseed_ui (rs, 20261202);
+  if (argc > 3 && strcmp (argv[1], "one") == 0)
+    {
+      bench (atoi (argv[2]), atoi (argv[3]), argc > 4 ? argv[4] : NULL);
+      return 0;
+    }
   if (argc > 1 && strcmp (argv[1], "bench") == 0)
     {
       bench (665, 1024);
       bench (665, 4096);
-      bench (1000, 2048);
-      bench (2000, 1024);
+      bench (665, 10240);
+      bench (665, 4096, "2:12");
+      bench (665, 4096, "4:6");
+      bench (665, 4096, "8:3");
+      bench (300, 4096);
+      bench (300, 4096, "2:5");
+      bench (1000, 4096);
+      bench (1000, 4096, "8:4");
+      bench (2000, 2048);
+      bench (2000, 2048, "16:4");
       return 0;
     }
   const int sizes[] = { 120, 300, 665, 1000, 2000, 4000, 8000 };
@@ -291,6 +314,15 @@ main (int argc, char **argv)
   run (665, 40, 4, 6, 0);
   run (665, 32, 32, 1, -1);
   run (665, 5, 16, 2, -1);
+  /* forced chain counts (chains of at least 64 terms) */
+  setenv ("GMPECM_EDS_CHAINS", "1", 1);
+  run (665, 37, 0, 0, -1);
+  setenv ("GMPECM_EDS_CHAINS", "7", 1);
+  run (1000, 37, 0, 0, 5);
+  unsetenv ("GMPECM_EDS_CHAINS");
+  /* solo and narrow at the same sizes */
+  run (300, 37, 2, 5, -1);
+  run (665, 37, 1, 24, 7);
   printf ("%ld checks, %ld failures\n", checks, failures);
   return failures != 0;
 }
