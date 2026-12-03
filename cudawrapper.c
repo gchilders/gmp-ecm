@@ -7,6 +7,7 @@
 #include "gpu_stage1.h"
 #include "gpu_stage2.h"
 #include "gpu_s2poly.h"
+#include "gpu_eds.h"
 
 
 #define TWO32 4294967296 /* 2^32 */
@@ -193,6 +194,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   int gpu_config;             /* Kernel configuration from gpu_ecm_stage1_plan */
   int gpu_stage2;             /* Do stage 2 on the GPU too? */
   int gpu_poly;               /* ... with the polynomial continuation? */
+  int gpu_eds = 0;            /* ... by EDS-BGS (-eds)? */
+  char *cpu_todo = NULL;      /* curves whose stage 2 runs on the CPU */
   mpz_t B2_parm;              /* B2 as given, or the GPU stage 2 default */
   unsigned long k_parm = params->k;   /* k as given */
   /* the k of this call: set_stage_2_params writes its choice back, and
@@ -300,10 +303,13 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
      (much larger) default.  2: stage 2 on the CPU. */
   gpu_poly = (params->gpu == 3);
   gpu_stage2 = (params->gpu == 1 || gpu_poly);
-  /* -eds: stage 2 by EDS-BGS (eds2.c) on the CPU, one curve at a time
-     (there is no GPU EDS-BGS stage 2 yet) */
+  /* -eds: stage 2 by EDS-BGS (eds2.c), on the GPU (gpu_eds.cu) unless
+     -cpustage2; curves it cannot finish go to the CPU one */
   if (params->eds)
-    gpu_poly = gpu_stage2 = 0;
+    {
+      gpu_eds = (params->gpu != 2);
+      gpu_poly = gpu_stage2 = 0;
+    }
   mpz_init_set (B2_parm, params->B2);
   if (gpu_stage2 && !gpu_poly && !ECM_IS_DEFAULT_B2 (B2_parm)
       && mpz_sizeinbase (B2_parm, 2) > 62)
@@ -682,8 +688,106 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
 
   P.disc = 0; /* For stage2 this needs to be 0, in order not to use CM stuff */
 
+  cpu_todo = (char *) malloc (nb_curves);
+  ASSERT_ALWAYS (cpu_todo != NULL);
+  memset (cpu_todo, 1, nb_curves);
+  if (gpu_eds)
+    {
+      /* the Weierstrass forms on the CPU, then every curve's EDS product on
+         the GPU; dead curves (an inversion failed) are rerun on the CPU */
+      eds_plan_t pl[1];
+      mpz_t *xs, *ys, *as, *prods;
+      int *dead, r;
+      float gputime2 = 0;
+      xs = (mpz_t *) malloc (4 * nb_curves * sizeof (mpz_t));
+      dead = (int *) malloc (nb_curves * sizeof (int));
+      ASSERT_ALWAYS (xs != NULL && dead != NULL);
+      ys = xs + nb_curves;
+      as = ys + nb_curves;
+      prods = as + nb_curves;
+      for (i = 0; i < 4 * nb_curves; i++)
+        mpz_init (xs[i]);
+      r = eds_plan (pl, modulus, B2min, B2, params->eds, params->maxmem);
+      for (i = 0; r == 0 && i < nb_curves; i++)
+        {
+          mpres_set_z (P.x, factors[i], modulus);
+          mpres_set_ui (P.y, 1, modulus);
+          A_from_sigma (tmp_A, CURVE_SIGMA (i), modulus->orig_modulus);
+          mpres_set_z (P.A, tmp_A, modulus);
+          youpi = montgomery_to_weierstrass (factors[i], P.x, P.y, P.A,
+                                             modulus);
+          if (youpi != ECM_NO_FACTOR_FOUND)
+            {
+              /* a factor (or an error) already: the CPU loop redoes it */
+              mpz_set_ui (xs[i], 0);
+              mpz_set_ui (ys[i], 1);
+              mpz_set_ui (as[i], 0);
+              continue;
+            }
+          mpres_get_z (xs[i], P.x, modulus);
+          mpres_get_z (ys[i], P.y, modulus);
+          mpres_get_z (as[i], P.A, modulus);
+          cpu_todo[i] = 0;
+        }
+      youpi = ECM_NO_FACTOR_FOUND;
+      if (r == 0)
+        r = gpu_eds_stage2 (prods, dead, xs, ys, as, n, nb_curves, pl->D,
+                            pl->m0, pl->m1, pl->l, &gputime2,
+                            params->verbose > 1);
+      if (r != 0)
+        {
+          outputf (OUTPUT_NORMAL, "GPU: EDS-BGS stage 2 cannot run on the "
+                   "GPU here, using the CPU\n");
+          memset (cpu_todo, 1, nb_curves);
+        }
+      else
+        {
+          unsigned int ndead = 0;
+          for (i = 0; i < nb_curves; i++)
+            {
+              if (cpu_todo[i])
+                continue;
+              if (dead[i])
+                {
+                  cpu_todo[i] = 1;
+                  ndead++;
+                  continue;
+                }
+              if (params->verbose > 0)
+                set_verbose (params->verbose - 1);
+              outputf (OUTPUT_RESVERBOSE, "EDS product (D=%ld, m=%ld..%ld): "
+                       "%Zd\n", (long) pl->D, (long) pl->m0, (long) pl->m1,
+                       prods[i]);
+              set_verbose (params->verbose);
+              mpz_gcd (factors[i], prods[i], n);
+              if (mpz_cmp_ui (factors[i], 1) > 0)
+                {
+                  array_found[i] = ECM_FACTOR_FOUND_STEP2;
+                  outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 "
+                           "with curve %u (-sigma 3:%u)\n", factors[i], i,
+                           CURVE_SIGMA (i));
+                  if (factor_found == ECM_NO_FACTOR_FOUND)
+                    factor_found = ECM_FACTOR_FOUND_STEP2;
+                }
+            }
+          outputf (OUTPUT_NORMAL, "Computing %u Step 2 (EDS-BGS) on the GPU "
+                   "took %.0fms%s\n", nb_curves, gputime2,
+                   ndead > 0 ? ", some curves rerun on the CPU" : "");
+          outputf (OUTPUT_VERBOSE, "Throughput: %.3f Step 2 per second "
+                   "(on average %.2fms per Step 2)\n",
+                   1000.0 * nb_curves / gputime2, gputime2 / nb_curves);
+          tottime += (long) gputime2;
+        }
+      for (i = 0; i < 4 * nb_curves; i++)
+        mpz_clear (xs[i]);
+      free (xs);
+      free (dead);
+    }
+
   for (i = 0; i < nb_curves; i++)
     {
+      if (!cpu_todo[i])
+        continue;
       /* hack to reduce verbose Step 2 */
       if (params->verbose > 0)
         set_verbose (params->verbose-1);
@@ -748,14 +852,23 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
    */
   youpi = factor_found;
 
-  st2 = elltime (st2, cputime ());
-  outputf (OUTPUT_NORMAL, "Computing %u Step 2 on CPU took %ldms\n",
-                          nb_curves, st2);
-  outputf (OUTPUT_VERBOSE, "Throughput: %.3f Step 2 per second ",
-                           1000.0 * nb_curves /st2);
-  outputf (OUTPUT_VERBOSE, "(on average %0.2fms per Step 2)\n",
-                           ((double) st2)/((double) nb_curves));
-  tottime += st2;
+  {
+    unsigned int ncpu = 0;
+    for (i = 0; i < nb_curves; i++)
+      ncpu += cpu_todo[i];
+    st2 = elltime (st2, cputime ());
+    if (ncpu > 0)
+      {
+        outputf (OUTPUT_NORMAL, "Computing %u Step 2 on CPU took %ldms\n",
+                                ncpu, st2);
+        outputf (OUTPUT_VERBOSE, "Throughput: %.3f Step 2 per second ",
+                                 1000.0 * ncpu / st2);
+        outputf (OUTPUT_VERBOSE, "(on average %0.2fms per Step 2)\n",
+                                 ((double) st2) / ((double) ncpu));
+        if (!gpu_eds)
+          tottime += st2;
+      }
+  }
 
 end_gpu_ecm_factors:
 
@@ -799,6 +912,7 @@ end_gpu_ecm_rhotable:
 
 end_gpu_ecm:
   free (sigmas);
+  free (cpu_todo);
   mpz_clear (root_params.i0);
   mpres_clear (P.A, modulus);
   mpres_clear (P.y, modulus);

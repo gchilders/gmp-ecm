@@ -1,7 +1,7 @@
 /* gpu_eds.h: EDS-BGS stage 2 (eds2.c) on the GPU, for a batch of curves
-   on one N.  Work in progress (gpu_dev/eds_plan.md, Phase 3): it has the
-   curve setup, psi_single, progressions, the R_k table (E1-E2) and the
-   shift as an RNS middle product (E3).
+   on one N.  Work in progress (gpu_dev/eds_plan.md, Phase 3): curve
+   setup, psi_single, progressions, the R_k table (E1-E2), the shift as an
+   RNS middle product (E3) and the stage 2 from them (E4).
 
 Copyright 2026 Greg Childers
 
@@ -27,6 +27,25 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #include <stdint.h>
 #include <stddef.h>
 #include <gmp.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* EDS-BGS stage 2 (eds2.c) for CURVES curves of N: curve i is the point
+   (X[i], Y[i]) on y^2 = x^3 + A[i] x + b (canonical mod N).  PROD[i] <-
+   eds2.c's "EDS product" for D and giant steps M0 .. M1 (eds_plan), i.e.
+   prod_{home m} Theta_Z((2m+1)D/2) times the final-shift outputs; DEAD[i]
+   = 1 if an inversion failed for curve i (PROD[i] is then meaningless:
+   rerun it on the CPU).  L: the CPU plan's final-shift transform length
+   (the GPU may use another; the product does not depend on it).  Returns
+   0, or -1 if it cannot run (N too large, D unsuitable, no memory). */
+int gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
+                    const mpz_t N, uint32_t curves, int64_t D, int64_t m0,
+                    int64_t m1, unsigned long l, float *gputime, int verbose);
+
+#ifdef __cplusplus
+}
 
 struct gpu_eds;
 
@@ -65,5 +84,7 @@ int gpu_eds_IF (gpu_eds *E, int64_t D, size_t nmax, mpz_t *out);
    Returns 0, or -1 for eds2.c's errors. */
 int gpu_eds_shift (gpu_eds *E, int64_t D, const mpz_t *T, size_t n1,
                    int64_t v0, int64_t w0, size_t M, mpz_t *out);
+
+#endif /* __cplusplus */
 
 #endif /* _GPU_EDS_H */

@@ -470,6 +470,71 @@ product.
   block-continued final shift and curve sub-batching against cudaMemGetInfo
   will fix this.
 
+### E4 (2026-12-02, T4, jobs 522830 and 522840)
+
+- **`-gpu -eds`** now runs stage 2 on the GPU. `-gpu -eds -cpustage2` keeps
+  eds2.c on the CPU, one curve at a time.
+  - cudawrapper.c converts every curve to Weierstrass form on the host,
+    takes eds_plan's D and giant steps m0..m1, and calls
+    `gpu_eds_stage2` (gpu_eds.h, a C interface). It then takes
+    gcd(P, N) per curve.
+  - Curves where the conversion finds a factor, curves the GPU marks dead,
+    and everything when the GPU cannot run (N too large, no memory) go to
+    the CPU loop.
+  - At -v -v -v -v it prints the same "EDS product" lines as the CPU path.
+- **gpu_eds.cu additions:**
+  - ed_build_home and ed_get_home: build_home and get_home, with the
+    mirror Theta_S[-x] = (-1)^n Theta_S[x] as a reversed operand.
+  - ed_final: final_shift. u's transforms are made once (the new
+    ed_mp_prep) and shared by all blocks; each block's sequence window
+    keeps the last 2n - 1 terms of the previous one, as eds2.c does. The
+    outputs' product goes into ACC through a prefix product.
+  - ed_stage2: R_k table, build, home giant steps, final shift.
+  - gpu_eds_stage2: curve batches sized from cudaMemGetInfo.
+- **Transform length.** The GPU uses the plan's l, capped at 2^18
+  (GMPECM_EDS_L overrides it). It halves l while the batch would not hold
+  every curve, down to 2 phi. The product does not depend on l.
+- **Memory model, numbers per curve:**
+  - max(18 phi, 8 l + 12 phi), plus u's transforms (P l words);
+  - plus twice GMPECM_EDS_CONV_MB, because gpu_rns keeps its scratch
+    between calls.
+  - Verbose runs print estimate vs measured peak: 12.3 GB vs 11.8 GB at
+    c200, 12.2 vs 11.7 at D = 225330, 12.3 vs 11.9 at 2200 bits (T4,
+    14.8 GB free).
+  - The first version left out gpu_rns's transform scratch in the final
+    shift's middle products and ran out of memory.
+- **Correctness.** GPU products are equal to CPU `-eds` (-cpustage2) for
+  32 curves at:
+  - 300 bits, also with batches of 7 and forced short build blocks;
+  - 600 bits;
+  - c200 (D = 30030), also with l = 2^12, l = 2^18 with batches of 5, and
+    1-thread recurrence and vector kernels;
+  - 1000, 2200 and 4096 bits.
+
+  The step 2 factors are also the same. (2^40-87)(2^521-1) with sigma
+  3:1224, B1 4000, B2 2e5 finds 2^40-87 with curves 9, 27 and 28, as the
+  BSGS and polynomial stage 2s do. test.gpuecm has both checks (the planted
+  factor and the N300 products) and passes.
+- **First speed (T4, full batches):**
+
+  | N | B1, B2 | D, l | curves per batch | GPU per curve | CPU eds2.c per curve (CPU time) |
+  |---|---|---|---|---|---|
+  | c200 | 1e4, 1e9 | 30030, 2^14 | 517 | 6.2 ms | 1.73 s |
+  | c200 | 1e4, 1e11 | 225330, 2^17 | 63 | 86.8 ms | - |
+  | 2200 bits | 1e3, 1e9 | 30030, 2^14 | 159 | 35.6 ms | - |
+
+  - c200 profile: psi_single 24%, middle products 24%, recurrences 15%,
+    elementwise 13%, inversions 14%, alloc 5%.
+  - Most psi_singles are progression starts: every block's ed_prog starts
+    from scratch. Continuing the recurrence across blocks (the Design
+    section) would remove them.
+  - With the CPU's large D (225330), only 63 curves fit and the GPU is
+    under-filled. E5 should choose D for the GPU (smaller D, more giant
+    steps) and compare with the polynomial stage 2 at equal B2.
+- **Not done:** sizes above the narrow kernels' 8188 bits fall back to the
+  CPU. Development also needs to touch synced sources on turing before
+  make (clock skew made one build keep a stale object).
+
 ### Measurements and default criteria
 
 Measure factors per hour (curves/s x per-curve success probability at the
