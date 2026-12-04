@@ -95,11 +95,15 @@ with the CPU above 1920 bits, give the CPU run "-ntt".
 
 For B1 >= 1e6 (or B1 >= 1e5 when N has at most 1000 bits), step 2 on the
 GPU is EDS-BGS instead (see "9b. EDS-BGS stage 2" in README; gpu_eds.cu), if
-the GPU can hold it for these curves: N up to 8192 bits, B2 up to a little
-above the default for B1 = 1e8, and enough memory.  It has no Brent-Suyama
-extension and covers [B2min, B2] as given (default B2 as above).  On a T4 it
+the GPU can hold it for these curves: N up to about 12280 bits and enough
+memory.  At large B2 (above the default for B1 a little over 1e8) phi(D)
+can pass the longest transform the GPU's NTT primes allow; the final shift
+is then blocked into transforms of that length, with smaller D chosen if
+the GPU cannot hold at least 4 curves at a time.  It has
+no Brent-Suyama extension and covers [B2min, B2] as given (default B2 as
+above).  On a T4 it
 found factors 5% to 43% faster than the FFT continuation there, from 512 to
-8000 bits (gpu_dev/eds_plan.md, E6).  "-noeds" (or "-gpupoly") keeps the FFT
+12000 bits (gpu_dev/eds_plan.md, E6).  "-noeds" (or "-gpupoly") keeps the FFT
 continuation; "-eds" asks for EDS-BGS at any B1 (on the CPU, curve by curve,
 where the GPU cannot run it).
 

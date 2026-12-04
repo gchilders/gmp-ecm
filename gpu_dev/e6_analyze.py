@@ -15,11 +15,12 @@ for f in sorted(glob.glob('e6_*.out')):
       b,meth,B2,C,ms,wall=int(w[1]),w[2],int(w[3]),int(w[4]),w[5],int(w[6])
       S2[(b,meth,B2)]=(wall-BASE[(b,C)])/C, int(ms)/C
 DIG=[35,40,45,50,55,60,65,70,75,80]
-target={'1e5':[35,40],'1e6':[35,40,45],'1e7':[40,45,50],'1e8':[50,55,60]}
+target={'1e5':[35,40],'1e6':[35,40,45],'1e7':[40,45,50],'1e8':[50,55,60],
+        '2.6e8':[55,60,65],'8.5e8':[60,65,70]}
 for b in sorted(S1):
   B1s,t1s=S1[b]
   print(f"\n## {b} bits (stage 1 {t1s:.2f} ms/curve at B1 {B1s:g})")
-  for B1 in ['1e5','1e6','1e7','1e8']:
+  for B1 in target:
     if (b,B1,'1','poly') not in P: continue
     t1=t1s*float(B1)/B1s
     rows=[]

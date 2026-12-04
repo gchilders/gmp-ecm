@@ -52,11 +52,15 @@ struct gpu_rns;
 /* Context for N with transforms up to 2^LG_WANT (fewer if there are not
    enough primes: see gpu_rns_lg).  BELOW_2N: every input to a product
    (gpu_rns_conv and the like) is below 2N (fewer primes); else they can be
-   anything below 2^(32 NL). */
-gpu_rns *gpu_rns_create (const mpz_t N, int lg_want, int below_2n = 0);
+   anything below 2^(32 NL).  EXTRA: room for sums of up to 2^EXTRA
+   products (convolution values of up to 2^(K+EXTRA) terms; gpu_rns_muladd)
+   at the cost of more primes, or a smaller K. */
+gpu_rns *gpu_rns_create (const mpz_t N, int lg_want, int below_2n = 0,
+                         int extra = 0);
 void gpu_rns_destroy (gpu_rns *R);
 /* the K gpu_rns_create would pick (host only, no GPU needed) */
-int gpu_rns_lg_for (const mpz_t N, int lg_want, int below_2n = 0);
+int gpu_rns_lg_for (const mpz_t N, int lg_want, int below_2n = 0,
+                    int extra = 0);
 
 int gpu_rns_primes (const gpu_rns *R);   /* P */
 int gpu_rns_lg (const gpu_rns *R);       /* K: longest transform 2^K */
@@ -86,6 +90,12 @@ void gpu_rns_ntt (gpu_rns *R, uint32_t *res, size_t rowlen, int rows, int lg,
 void gpu_rns_mul (gpu_rns *R, uint32_t *r, const uint32_t *a,
                   const uint32_t *b, size_t rowlen, int rows, size_t len,
                   int bbc);
+
+/* R += A * B pointwise (Montgomery, as gpu_rns_mul with NMUL 1 to undo in
+   the inverse transform) on the first LEN entries of ROWS rows: sums of
+   products in the transform domain, within gpu_rns_create's EXTRA. */
+void gpu_rns_muladd (gpu_rns *R, uint32_t *r, const uint32_t *a,
+                     const uint32_t *b, size_t rowlen, int rows, size_t len);
 
 /* OUT (BATCH P rows of 2^LG words) <- the forward transforms of length
    2^LG of the BATCH polynomials of B (NB coefficients, polynomial j at

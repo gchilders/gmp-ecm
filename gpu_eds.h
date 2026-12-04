@@ -47,12 +47,21 @@ int gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
                     int64_t m1, unsigned long l, float *gputime, int verbose,
                     int (*stop_asap) (void));
 
+/* The longest final-shift transform gpu_eds_stage2 has for N (2^18, or
+   less for large N): eds_plan's LMAX, so that D's phi fits it.  No GPU
+   needed. */
+unsigned long gpu_eds_lmax (const mpz_t N);
+
+/* The final shift's transform length for N and PHI when the plan asks for
+   the longest: gpu_eds_lmax, or shorter if phi + 2 is longer (blocked, with
+   more NTT primes); 0 if it cannot run.  No GPU needed. */
+unsigned long gpu_eds_final_lmax (const mpz_t N, int64_t phi);
+
 /* 1 if gpu_eds_stage2 can run for N, D and L with CURVES curves on the
-   current GPU (D, the size of N, phi against the longest transform, and
-   memory for batches of at least min (CURVES, 32) curves), else 0.  The
-   device must be initialized. */
+   current GPU (D, the size of N, and memory for batches of at least
+   min (CURVES, CBMIN) curves), else 0.  The device must be initialized. */
 int gpu_eds_check (const mpz_t N, int64_t D, unsigned long l,
-                   uint32_t curves);
+                   uint32_t curves, uint32_t cbmin);
 
 #ifdef __cplusplus
 }

@@ -725,8 +725,10 @@ The rule (gpu_ecm, cudawrapper.c):
   stage 2 would otherwise run (`-gpu`, not `-gpubsgs` or `-cpustage2`), no
   polynomial-only option is given (`-k`, `-power`, `-dickson`, `-treefile`,
   a Fermat base; not `-no-ntt`, which main() also sets for large N and
-  which the GPU polynomial stage 2 ignores), N ≤ 8192 bits (measured to
-  8000; `-eds` runs to the kernels' ~12280), and B1 ≥ 1e6, or B1 ≥ 1e5 with N ≤ 1000 bits.
+  which the GPU polynomial stage 2 ignores), and B1 ≥ 1e6, or B1 ≥ 1e5
+  with N ≤ 1000 bits. (Until the 9K-12K measurements below, also N ≤ 8192
+  bits; now the kernels' limit, about 12280 bits, is part of the fit
+  check.)
   E6 measured nothing below B1 1e5, so small B1 keeps the polynomial
   stage 2.
 - **Fit check.** Once the GPU is set up and before stage 1,
@@ -748,13 +750,11 @@ The rule (gpu_ecm, cudawrapper.c):
     `factor.c` passes only eds > 0 to the CPU `ecm()`.
   - `-eds` keeps its meaning: EDS at any B1, with the CPU fallback.
 
-Still to do:
-- Run test.gpuecm, test.eds and E4's equality on a 4090, an A10 and a 1080
-  (sm89, sm86, sm61), with a speed check at their batch sizes.
+Still to do (done since: see "GPU families", "Size: 9K-12K bits" and
+"D cap" below):
 - Check the default at more full curve counts against E6's reduced counts
   (done for c155 at B1 1e6: 94.3 s vs 135.6 s with -noeds, stage 2 40.7 vs
-  81.8 s, job 522914).
-- Measure 8K-12K bits to extend the size cap.
+  81.8 s, job 522914; and on an A10 and a 1080 Ti, below).
 
 ### Memory (2026-12-03, T4, job 522933)
 
@@ -821,6 +821,185 @@ Every peak stayed within 1% of the estimate and at most 83% of the free
 memory. Larger batches make stage 2 7-11% faster. test.gpuecm and test.eds
 pass. The GPU products equal the CPU's at 300, 661, 2200 and 8000 bits,
 with the pool on and off.
+
+### Size: 9K-12K bits (2026-12-03, T4, jobs 522948-522951)
+
+E6's method and grid (B1 1e5 and 1e6; B2 0.3, 1, 3 and 10 × the default).
+Ratio of EDS to polynomial time per factor, at the default B2 / each at its
+best B2 (the range over the digit targets):
+
+| N (bits) | B1 1e5 | B1 1e6 |
+|---|---|---|
+| 9000 | 0.97 / 0.99-1.00 | 0.85-0.87 / 0.77-0.78 |
+| 10000 | 0.84-0.85 / 0.85-0.86 | 0.82-0.84 / 0.75-0.78 |
+| 11000 | 0.95 / 0.84-0.87 | 0.77-0.78 / 0.69-0.73 |
+| 12000 | 0.95 / 0.89 | 0.89-0.91 / 0.80-0.82 |
+
+The rule holds to 12000 bits: EDS is 9-23% faster at B1 1e6, and at B1 1e5
+(polynomial above 1000 bits) the two are close. The explicit 8192-bit cap
+is gone; above the kernels' limit gpu_eds_check fails and the polynomial
+stage 2 runs (job 522964: EDS for 2^12001-1, polynomial for 2^12601-1, at
+B1 1e6). EDS's best B2 is again 3-10 × the default.
+
+### D cap (2026-12-03, T4, jobs 522953-522956)
+
+At the default B2, eds_plan's D passes the GPU's longest transform (phi + 2
+> 2^18, the RNS primes' limit) a little above B1 1e8, and the fit check then
+sent the whole stage 2 to the polynomial one. A longer transform would
+double the memory per curve. Instead eds_plan takes LMAX
+(gpu_eds_lmax: 2^gpu_rns_lg_for, less for large N) and, for the GPU, only
+considers D with phi + 2 ≤ LMAX and l ≤ LMAX (the CPU passes 0: no cap).
+Curves rerun on the CPU take the CPU's own plan, which covers the same
+[B2min, B2]. GMPECM_EDS_LMAX lowers the cap for tests.
+
+Checks (job 522953): test.gpuecm and test.eds pass; the GPU products equal
+the CPU's at -edsD of the capped plan for c200 (lmax 2^12 at B2 1e9, 2^14
+at 1e10) and 2200 bits (2^11 at 1e8).
+
+Plans at the default B2 (3.18e12 at B1 2.6e8, 1.59e13 at 8.5e8; GMP-ECM's
+p60 and p65 B1), all l = 2^18:
+
+| N (bits) | B1 2.6e8 | B1 8.5e8 |
+|---|---|---|
+| 512, 661 | D 690690, phi 126720 | D 746130, phi 138240 |
+| 1000, 2200 | D 746130, phi 138240 | D 870870, phi 161280 |
+
+E6's method, B2 0.3, 1 and 3 × the default. Ratio of EDS to polynomial
+time per factor (p55-p65 at 2.6e8, p60-p70 at 8.5e8), default B2 / best B2:
+
+| N (bits) | B1 2.6e8 | B1 8.5e8 |
+|---|---|---|
+| 512 | 0.65-0.66 / 0.77 | 0.89-0.90 / 0.90-0.91 |
+| 661 | 0.64 / 0.74-0.75 | 0.86-0.87 / 0.89-0.90 |
+| 1000 | 0.78-0.79 / 0.82 | 0.94-0.96 / 0.94-0.96 |
+| 2200 | 0.84-0.85 / 0.82 | 0.88-0.89 / 0.90 |
+
+Capped, EDS stays the faster stage 2 at both B1, so the rule needs no upper
+B1. The gain narrows at 8.5e8 (EDS stage 2 per curve 1.9-3.1 × faster than
+the polynomial one, against 3-5.6 × at 1e8), and EDS's best B2 drops to
+0.3-1 × the default: the cap costs there. eds_plan's (CPU) cost model puts
+the capped stage 2 at 1.08 × the uncapped one at B2 7.8e11, 1.45-1.59 × at
+3.18e12 and 2.6-3.1 × at 1.59e13, where the uncapped plan wants D 2649570
+to 3504270 and l 2^21. Getting that back without longer transforms (a
+final shift blocked into 2^18 pieces) is the open option if B1 ≥ 5e8
+matters (done next: "Blocked final shift", "GPU cost model").
+
+### Blocked final shift (2026-12-04, T4, jobs 522973-523030)
+
+The final shift of a plan whose phi(D) + 2 passes the longest transform
+LMAX (2^18 here) runs blocked (gpu_eds.cu, ed_bmp): the home window's phi
+terms (from -phi/2 + 1) are cut into NBK = ceil(phi / H) blocks of H = LMAX/2,
+transformed once (ed_bmp_prep), and each H giant-step outputs take one
+transform of the kernel's window of 2H, NBK pointwise products summed in
+the transform domain, and one inverse. gpu_rns's EXTRA primes cover the
+sum (NBK H ≤ 2^(K + EXTRA): ed_blk_extra). The same blocking is used when
+an unblocked block would have fewer than LMAX/4 giant steps (phi just under
+LMAX: ed_blocked), and for the build's middle products whose n1 is just
+under their transform (ed_mp_blk; without it D 2649570's build took 871
+ms per curve at 512 bits instead of 222). Checks: test.gpuecm and test.eds
+pass; the GPU's "EDS product" equals the CPU's at 2^12 (GMPECM_EDS_MP_LG),
+for c200 at D 39270, and for c155 at D 1291290 (6e11, 1.2e12) and 2649570
+(7.4e11). One bug found on the way: ed_mp took the blocked path only for n1
+≥ lb, which missed D 1291290 (phi < LMAX, blocked by the LMAX/4 rule).
+
+Stage 2 per curve, c155 (512 bits), D fixed:
+
+| D | phi | B2 7.4e11 | B2 3.18e12 | B2 1.59e13 |
+|---|---|---|---|---|
+| 746130 (capped auto) | 138240 | | 366 ms (690690) | 1657 ms |
+| 1411410 | 264960 | 159 ms | 330 ms | 1177 ms |
+| 2649570 | 518400 | 222 ms | 306 ms | 785 ms |
+| 3504270 | 691200 | 279 ms | 409 ms | 853 ms |
+
+### GPU cost model (2026-12-04, T4, jobs 523031-523106)
+
+eds_plan's CPU model does not know the blocked shift, so eds2.c has a
+second model for the GPU (eds_gpu_step, eds_gpu_build), per curve:
+GF + GB phi^(1+GBL) for the build and home window, and per giant step GA +
+GT l log2(l)/18 / (l - phi + 1) unblocked, or GA + GK GT l log2(l)/18 /
+(l/2) blocked with GK = GK0 + GK1 NBK, NBK = ceil(phi / (l/2)); GA, GB,
+GF, GK, GT ~ (bits/512)^e; K = m1 + 1 - max(m0, phi/2 + 1) giant steps.
+Fitted (log least squares) to 7 D × 2 B2 from 512 to 4096 bits (cal_job)
+and the 130 E6 EDS runs again, four times over with different plans
+(512-12000 bits, B2 1.2e7-4.8e13), batches of at least 4 curves: 576 runs,
+7% rms (unblocked and blocked alike; 3% for the 15 blocked runs above 4096
+bits). The first fit counted NBK from phi/2 + 1 terms, not the phi the GPU
+blocks; with the right count GK1 halves (0.35 to 0.18) and the rms is the
+same. Batches of 1-2 curves cost up to 2× the model, hence
+GPU_EDS_BLK_CBMIN = 4 for blocked plans. eds_plan_gpu_cost prices a plan
+from the CPU model the same way, and gpu_eds_final_lmax gives the length a
+blocked plan runs with (shorter if gpu_rns's EXTRA primes leave less).
+
+Choosing D by the GPU model alone (all D, l ≤ LMAX) was 39% faster than
+E6 at B2 ≥ 3e12 up to 4096 bits, but no better below (geometric mean 0.96,
+max 1.27, where the same D as E6 already gives about 0.95: this build is
+faster), and 4% slower from 8000 to 12000 bits (max 1.35): its unblocked
+choices of l and small D are worse than the CPU model's. So gpu_eds_plan
+(cudawrapper.c) keeps the CPU model's plan with phi + 2 ≤ LMAX and l ≤ LMAX
+(GMPECM_EDS_LMAX lowers LMAX for tests), and takes the GPU model's plan
+only when that one is blocked at LMAX and the GPU model rates it cheaper
+than the capped D by at least 3% (GPU_EDS_BLK_GAIN; the model's rms is
+7%). It searches the blocked plans on their own (eds_plan's PHIMIN: phi >
+3 LMAX/4 + 1); before that, the GPU model's overall best could be an
+unblocked plan, which sent the planner back to the capped plan whatever
+the blocked ones cost. Without the margin, 512 bits at B2 9.5e11 took
+blocked D 1067430 (modelled 0.5% cheaper, measured 14% slower than capped
+D 690690); with it, 2200 bits at 3.18e12 keeps capped D 746130 (blocked D
+1138830 was modelled 2.5% and measured 7% cheaper). If the GPU cannot hold
+4 of its curves, the next with smaller phi(D). An explicit -edsD takes the
+GPU model's l.
+
+The 130 E6 runs (stage 2 time against E6's, same N, B2 and curves):
+
+| | B2 < 3e12 (≤ 4096 bits, 70 runs) | B2 ≥ 3e12 (≤ 2200 bits, 20) | 8000-12000 bits (40) |
+|---|---|---|---|
+| GPU model alone | 0.96 (max 1.27) | 0.61 (max 0.90) | 1.04 (max 1.35) |
+| capped CPU model + blocked GPU plans, first fit | 0.945 (max 1.02) | 0.61 (max 0.90) | 0.99 (max 1.02) |
+| the same, refit, PHIMIN, 3% margin (jobs 523126-523128) | 0.943 (max 1.01) | 0.60 (max 0.98) | 0.99 (max 1.01) |
+
+(geometric means; E6's own D in this build: about 0.95.) The default B2
+for B1 2.6e8 and 8.5e8 (3.18e12, 1.59e13), automatic plans and stage 2
+time against E6's:
+
+| N (bits) | B2 3.18e12 | B2 1.59e13 |
+|---|---|---|
+| 512 | D 1799490: 0.77 | D 3245970: 0.50 |
+| 661 | D 1291290: 0.86 | D 3079230: 0.52 |
+| 1000 | D 1231230: 0.81 | D 2574390: 0.46 |
+| 2200 | D 746130 (capped): 0.98 | D 1887270: 0.56 |
+
+(last rerun; blocked at 2^18 except the capped one); at 4.77e13 0.35-0.49. E6's plans at these B2 had
+phi + 2 ≤ 2^18, so this is also the gain over capping D (at 512 bits,
+capped D 690690 and 746130 took 366 and 1657 ms per curve). At 4096 bits
+a T4 holds too few curves of the blocked plans (2 of D 1291290, 1 of
+1411410), so the capped plan should stay there (not rerun).
+
+### GPU families (2026-12-03, NRP)
+
+Built on a CPU pod for sm61, sm86 and sm89 (CUDA 12.8); per card:
+gpu_arith_test, test.gpuecm, test.eds, the GPU-against-CPU products (300,
+661, 2200 and 8000 bits, the pool, two capped plans), a speed check at the
+card's own curve count (c155, B1 1e6, default against -noeds) and c200 at
+B2 1e11.
+
+- **GTX 1080 Ti (sm61).** The first build failed every case with a
+  transform of 2^14: k_ntt_rad asked for 64 KB of shared memory, and below
+  sm70 a block has 48 KB (cudaFuncSetAttribute: invalid argument). A plain
+  -gpu run at B1 1e6 then aborted at stage 2. gpu_rns_create now caps the
+  in-block length 2^base by the device's opt-in limit (2^13 there,
+  unchanged at 2^14 on the T4 and newer), and to_z's thread-per-coefficient
+  path uses the same limit instead of 99 KB. With that, everything passes.
+  Speed per curve: stage 1 25.0 ms, stage 2 11.1 ms (EDS) against 24.7 ms
+  (polynomial): 36.2 against 49.5 ms (-27%). c200 at 1e11: 69 curves per
+  batch, 8644 MB used of 8996 estimated, 217 s for 1024 curves (T4 62 s;
+  Pascal has no 32-bit integer multiply instruction).
+- **A10 (sm86).** Everything passes. c155: 87.0 s against 123.5 s with
+  -noeds (18432 curves; stage 2 38.1 against 73.8 s). c200 at 1e11: 148
+  curves per batch, 18280 MB used of 18709 estimated, 32.6 s for 1024 curves.
+- **RTX 4090 (sm89).** Everything passes. c155: 56.3 s against 62.2 s with
+  -noeds (32768 curves; stage 2 31.0 against 37.0 s). c200 at 1e11: 158
+  curves per batch, 19578 MB used of 19938 estimated, 14.9 s for 1024
+  curves.
 
 ## Order of work
 

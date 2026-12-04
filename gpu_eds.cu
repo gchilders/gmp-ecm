@@ -798,6 +798,7 @@ struct gpu_eds {
   uint64_t nIF;
   uint32_t *d_raw1;              /* the number 1 (Montgomery: 1/R) */
   gpu_rns *rns;                  /* middle products */
+  int rns_extra;                 /* its EXTRA (blocked middle products) */
   double conv_bytes;             /* memory for one batch of them */
   uint64_t chains;               /* chains per progression (0: automatic) */
   bool coarse;                   /* chain starts by one coarse recurrence */
@@ -1431,7 +1432,7 @@ static gpu_rns *
 ed_rns (gpu_eds *E)
 {
   if (E->rns == NULL)
-    E->rns = gpu_rns_create (E->N, ED_RNS_LG, 1);
+    E->rns = gpu_rns_create (E->N, ED_RNS_LG, 1, E->rns_extra);
   return E->rns;
 }
 
@@ -1483,8 +1484,159 @@ ed_mp_lg (gpu_eds *E, uint64_t L)
   return lg;
 }
 
+/* Blocked middle products, for N1 + 1 > 2^LG (u longer than the longest
+   transform): u in NBK blocks of H = 2^(LG-1) terms after PAD zeros (u'
+   = 0^PAD u), y_i = sum_b sum_{t<H} u'_{bH+t} ker_{i + (NBK-1-b)H + H-1-t},
+   so that output block q (H outputs) is sum_b U_b F_{q+NBK-1-b}, F_w the
+   transform of ker's window [wH, wH + 2H - 1): one new window transform
+   and one inverse per H outputs, the NBK products summed in the transform
+   domain (gpu_rns's EXTRA covers NBK H terms).  KER needs N1 + M - 1 +
+   PAD numbers (the last PAD meet zeros of u': any value below 2N). */
+struct ed_blk_t
+{
+  int lg;
+  uint64_t h, nbk, pad;
+};
+
+static ed_blk_t
+ed_blocks (uint64_t n1, int lg)
+{
+  ed_blk_t b;
+  b.lg = lg;
+  b.h = (uint64_t) 1 << (lg - 1);
+  b.nbk = (n1 + b.h - 1) / b.h;
+  b.pad = b.nbk * b.h - n1;
+  return b;
+}
+
+/* UP ([NBK][C][P][2^LG] words) <- the transforms of u's blocks (u: curve
+   stride USC, N1 numbers) */
+static void
+ed_bmp_prep (gpu_eds *E, uint32_t *up, uint32_t *u, uint64_t usc,
+             uint64_t n1, int lg)
+{
+  gpu_rns *R = ed_rns (E);
+  const ed_blk_t bk = ed_blocks (n1, lg);
+  const uint64_t C = E->C, lb = (uint64_t) 1 << lg, np = bk.nbk * bk.h;
+  const uint32_t NL = (uint32_t) gpu_rns_limbs (R), nw = E->n;
+  const uint64_t P = (uint64_t) gpu_rns_primes (R);
+  uint64_t B = (uint64_t) (E->conv_bytes / (4.0 * ((double) P * lb
+                                                    + (double) NL * np)));
+  B = std::max ((uint64_t) 1, std::min (B, C));
+  uint32_t *Up = ed_walloc (E, B * np * NL);
+  for (uint64_t g0 = 0; g0 < C; g0 += B)
+    {
+      const uint64_t Bg = C - g0 < B ? C - g0 : B, t = Bg * n1 * NL;
+      ed_pb (E);
+      CUDA_CHECK (cudaMemsetAsync (Up, 0, Bg * np * NL * 4, E->st));
+      ed_pack_kernel<<<(t + 255) / 256, 256, 0, E->st>>> (
+          Up + bk.pad * NL, NL, np, ed_at (E, u, g0 * usc), nw, usc, n1, Bg);
+      CUDA_CHECK (cudaGetLastError ());
+      CUDA_CHECK (cudaStreamSynchronize (E->st));
+      for (uint64_t b = 0; b < bk.nbk; b++)
+        gpu_rns_prep (R, up + (b * C + g0) * P * lb, Up + b * bk.h * NL, np,
+                      bk.h, lg, (int) Bg);
+      CUDA_CHECK (cudaDeviceSynchronize ());
+      ed_pe (E, EP_CONV);
+    }
+  ed_free (E, Up);
+}
+
+/* Y (curve stride YSC) [i], i < M, from u's block transforms UP
+   (ed_bmp_prep, 2^LG) and KER (curve stride KSC, N1 + M - 1 + PAD) */
+static void
+ed_bmp (gpu_eds *E, uint32_t *y, uint64_t ysc, uint32_t *ker, uint64_t ksc,
+        uint64_t n1, uint64_t M, const uint32_t *up, int lg)
+{
+  gpu_rns *R = ed_rns (E);
+  const ed_blk_t bk = ed_blocks (n1, lg);
+  const uint64_t C = E->C, lb = (uint64_t) 1 << lg, h = bk.h, nbk = bk.nbk;
+  const uint64_t Lk = n1 + M - 1 + bk.pad, nq = (M + h - 1) / h;
+  const uint32_t NL = (uint32_t) gpu_rns_limbs (R), nw = E->n;
+  const uint64_t P = (uint64_t) gpu_rns_primes (R);
+  /* per curve: the window ring and the sum, packed ker and outputs */
+  const double per = 4.0 * ((double) (nbk + 1) * P * lb
+                            + (double) NL * (Lk + M));
+  uint64_t B = (uint64_t) (E->conv_bytes / per);
+  B = std::max ((uint64_t) 1, std::min (B, C));
+  uint32_t *Kp = ed_walloc (E, B * Lk * NL), *Yp = ed_walloc (E, B * M * NL);
+  uint32_t *F = ed_walloc (E, B * nbk * P * lb), *Y = ed_walloc (E, B * P * lb);
+  for (uint64_t g0 = 0; g0 < C; g0 += B)
+    {
+      const uint64_t Bg = C - g0 < B ? C - g0 : B;
+      const int rows = (int) (Bg * P);
+      uint64_t t = Bg * Lk * NL;
+      ed_pb (E);
+      ed_pack_kernel<<<(t + 255) / 256, 256, 0, E->st>>> (
+          Kp, NL, Lk, ed_at (E, ker, g0 * ksc), nw, ksc, Lk, Bg);
+      CUDA_CHECK (cudaGetLastError ());
+      CUDA_CHECK (cudaStreamSynchronize (E->st));
+      for (uint64_t w = 0; w < nq + nbk - 1; w++)
+        {
+          const uint64_t nk = std::min (2 * h - 1, Lk - w * h);
+          gpu_rns_prep (R, F + (w % nbk) * B * P * lb, Kp + w * h * NL, Lk,
+                        nk, lg, (int) Bg);
+          if (w + 1 < nbk)
+            continue;
+          const uint64_t q = w + 1 - nbk, Mq = std::min (h, M - q * h);
+          for (uint64_t b = 0; b < nbk; b++)
+            {
+              const uint32_t *Ub = up + (b * C + g0) * P * lb;
+              const uint32_t *Fw = F + ((q + nbk - 1 - b) % nbk) * B * P * lb;
+              if (b == 0)
+                gpu_rns_mul (R, Y, Ub, Fw, lb, rows, lb, 0);
+              else
+                gpu_rns_muladd (R, Y, Ub, Fw, lb, rows, lb);
+            }
+          gpu_rns_ntt (R, Y, lb, rows, lg, 1, 1);
+          gpu_rns_to_z (R, Yp + q * h * NL, M, Y + (h - 1), lb, Mq,
+                        (int) Bg);
+        }
+      ed_watch ();
+      CUDA_CHECK (cudaDeviceSynchronize ());
+      t = Bg * M * nw;
+      ed_pack_kernel<<<(t + 255) / 256, 256, 0, E->st>>> (
+          ed_at (E, y, g0 * ysc), nw, ysc, Yp, NL, M, M, Bg);
+      CUDA_CHECK (cudaGetLastError ());
+      ed_pe (E, EP_CONV);
+    }
+  for (uint32_t *x : { Kp, Yp, F, Y })
+    ed_free (E, x);
+}
+
+/* the final shift of a home window of N terms with transforms of length L:
+   blocked (ed_bmp: L / 2 giant steps per transform) when unblocked would
+   give fewer than L / 4 (or cannot run) */
+static bool
+ed_blocked (uint64_t n, uint64_t l)
+{
+  return l < n + 1 || 4 * (l - n + 1) < l;
+}
+
+/* whether ed_mp (without PREP0) blocks a middle product of N1 + M - 1 = L
+   terms with transforms of length LB: when it must (N1 + 1 > LB), or when
+   L does not fit one transform and ed_blocked (the build's shifts with
+   N1 just under LB: blocks of LB - N1 + 1 outputs would be short) */
+static bool
+ed_mp_blk (uint64_t n1, uint64_t L, uint64_t lb)
+{
+  return lb < n1 + 1 || (L > lb && ed_blocked (n1, lb));
+}
+
+/* the numbers ed_mp's KER needs past N1 + M - 1 (blocked: PAD), 0 if not
+   blocked */
+static uint64_t
+ed_mp_pad (gpu_eds *E, uint64_t n1, uint64_t M)
+{
+  const int lg = ed_mp_lg (E, n1 + M - 1);
+  if (!ed_mp_blk (n1, n1 + M - 1, (uint64_t) 1 << lg))
+    return 0;
+  return ed_blocks (n1, lg).pad;
+}
+
 /* PREP0 not NULL: U's transforms of length 2^LG0 from ed_mp_prep (U
-   unused) */
+   unused), or (blocked, ed_blocked (N1, 2^LG0)) from ed_bmp_prep.  Without
+   PREP0, blocked by ed_mp_blk: KER then needs ed_mp_pad more numbers. */
 static int
 ed_mp (gpu_eds *E, uint32_t *y, uint64_t ysc, uint32_t *u, uint64_t usc,
        uint64_t n1, uint32_t *ker, uint64_t ksc, uint64_t M,
@@ -1496,8 +1648,21 @@ ed_mp (gpu_eds *E, uint32_t *y, uint64_t ysc, uint32_t *u, uint64_t usc,
   const uint64_t P = (uint64_t) gpu_rns_primes (R);
   const int lg = prep0 != NULL ? lg0 : ed_mp_lg (E, L);
   const uint64_t lb = (uint64_t) 1 << lg;
-  if (lb < n1 + 1)
-    return -1;
+  if (prep0 != NULL ? ed_blocked (n1, lb) : ed_mp_blk (n1, L, lb))
+    {
+      if (lg < 2)
+        return -1;
+      uint32_t *up = (uint32_t *) prep0;
+      if (prep0 == NULL)
+        {
+          up = ed_walloc (E, ed_blocks (n1, lg).nbk * C * P * lb);
+          ed_bmp_prep (E, up, u, usc, n1, lg);
+        }
+      ed_bmp (E, y, ysc, ker, ksc, n1, M, up, lg);
+      if (prep0 == NULL)
+        ed_free (E, up);
+      return 0;
+    }
   const uint64_t Mb = lb - n1 + 1;
   /* per curve: gpu_rns's transform scratch (kept between calls), u's
      transforms unless given, packed u, kernel and outputs */
@@ -1632,10 +1797,13 @@ ed_shift (gpu_eds *E, uint32_t *out, uint64_t osc, uint32_t *T,
             ed_o (tb, 1, 0));
     ed_vop (E, VO_MUL, n1, ed_o (u, n1, 1), ed_o (u, n1, 1),
             ed_o (T, tsc, 1));
-    /* ker = b / a */
-    ker = ed_alloc (E, C * L);
-    ed_vop (E, VO_MUL, L, ed_o (ker, L, 1), bo, ed_o (sinv, Ls, 1));
-    r = ed_mp (E, out, osc, u, n1, n1, ker, L, M);
+    /* ker = b / a (blocked: then zeros) */
+    const uint64_t kp_ = ed_mp_pad (E, n1, M), Lk = L + kp_;
+    ker = ed_alloc (E, C * Lk);
+    if (kp_ > 0)
+      CUDA_CHECK (cudaMemsetAsync (ker, 0, C * Lk * E->n * 4, E->st));
+    ed_vop (E, VO_MUL, L, ed_o (ker, Lk, 1), bo, ed_o (sinv, Ls, 1));
+    r = ed_mp (E, out, osc, u, n1, n1, ker, Lk, M);
     if (r != 0)
       goto done;
     /* out_i *= prod_{j < n1} a(i - j): prefix products of a(0..n1-1),
@@ -1877,6 +2045,15 @@ ed_acc_prod (gpu_eds *E, uint32_t *acc, uint32_t *v, uint64_t vsc,
           ed_o (ed_at (E, v, len - 1), vsc, 0));
 }
 
+/* blocked final shift: giant steps per block, in units of the padded
+   home window (GMPECM_EDS_BMUL, development) */
+static uint64_t
+ed_bmul (void)
+{
+  const char *ev = getenv ("GMPECM_EDS_BMUL");
+  return ev != NULL && atoi (ev) > 0 ? (uint64_t) atoi (ev) : 1;
+}
+
 /* ACC *= prod_{m in [ms, me)} y_m (final_shift): the final shift of the
    home window in blocks of Mb = l - n + 1 giant steps that share u's
    transform; each block's sequence window keeps the last 2n - 1 terms of
@@ -1890,17 +2067,24 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
   const ed_opd none = ed_o (NULL, 0, 0);
   if (me <= ms)
     return 0;
-  if (ms < H.k0 + (int64_t) n || l < n + 1 || n > E->nIF)
+  if (ms < H.k0 + (int64_t) n || n > E->nIF)
     return -1;
   int lg = 0;
   while (((uint64_t) 1 << lg) < l)
     lg++;
-  if (((uint64_t) 1 << lg) != l || lg > gpu_rns_lg (ed_rns (E)))
+  if (((uint64_t) 1 << lg) != l || lg > gpu_rns_lg (ed_rns (E)) || lg < 2)
     return -1;
-  uint64_t Mmax = l - n + 1;
+  /* blocked (ed_bmp) when n + 1 > l, or when l - n + 1 giant steps per
+     transform would be under l / 4 (ed_blocked): blocks of about n giant
+     steps, and PAD more terms of the sequence */
+  const bool blk = ed_blocked (n, l);
+  const ed_blk_t bk = ed_blocks (n, lg);
+  const uint64_t pad = blk ? bk.pad : 0;
+  uint64_t Mmax = blk ? bk.nbk * bk.h * ed_bmul () : l - n + 1;
   if ((uint64_t) (me - ms) < Mmax)
     Mmax = (uint64_t) (me - ms);
-  const uint64_t W = Mmax + 2 * n - 1, keep = 2 * n - 1;
+  const uint64_t W = Mmax + 2 * n - 1 + pad, keep = 2 * n - 1 + pad;
+  const uint64_t Lk = Mmax + n - 1 + pad;
   const uint64_t P = (uint64_t) gpu_rns_primes (ed_rns (E));
   /* u_k = T_k / R_k / R (the convolution's extra R) */
   uint32_t *u = ed_alloc (E, C * n), *prep;
@@ -1914,8 +2098,11 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
     ed_vop (E, VO_MUL, n, ed_o (u, n, 1), ed_o (u, n, 1),
             ed_o (H.T, n, 1));
   }
-  prep = ed_walloc (E, C * P * l);
-  ed_mp_prep (E, prep, u, n, n, lg);
+  prep = ed_walloc (E, (blk ? bk.nbk : 1) * C * P * l);
+  if (blk)
+    ed_bmp_prep (E, prep, u, n, n, lg);
+  else
+    ed_mp_prep (E, prep, u, n, n, lg);
   ed_free (E, u);
   /* TMP, KER and Y live only where needed, so that they are not held
      during the progression (with its inversion: the peak) */
@@ -1930,7 +2117,7 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
           break;
         }
       const uint64_t Mb = std::min (Mmax, (uint64_t) (me - s0));
-      const uint64_t L = n + Mb - 1;
+      const uint64_t L = n + Mb - 1 + pad;
       /* A[p] = psi_{jD}, j = jbase + p */
       const int64_t jbase = s0 - H.k0 - (int64_t) n + 1;
       if (have > 0)
@@ -1947,9 +2134,9 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
           ed_free (E, tmp);
           have = keep;
         }
-      if (have < Mb + 2 * n - 1)
+      if (have < Mb + 2 * n - 1 + pad)
         {
-          const uint64_t need = Mb + 2 * n - 1 - have;
+          const uint64_t need = Mb + 2 * n - 1 + pad - have;
           r = ed_prog (E, ed_at (E, A, have), W, ed_at (E, IA, have), W,
                        (jbase + (int64_t) have) * D, D, need);
           have += need;
@@ -1957,11 +2144,11 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
       if (r != 0)
         break;
       /* ker_i = A[i + n] / A[i] */
-      uint32_t *ker = ed_alloc (E, C * (Mmax + n - 1));
+      uint32_t *ker = ed_alloc (E, C * Lk);
       uint32_t *y = ed_alloc (E, C * Mmax);
-      ed_vop (E, VO_MUL, L, ed_o (ker, Mmax + n - 1, 1),
+      ed_vop (E, VO_MUL, L, ed_o (ker, Lk, 1),
               ed_o (ed_at (E, A, n), W, 1), ed_o (IA, W, 1));
-      r = ed_mp (E, y, Mmax, NULL, 0, n, ker, Mmax + n - 1, Mb, prep, lg);
+      r = ed_mp (E, y, Mmax, NULL, 0, n, ker, Lk, Mb, prep, lg);
       if (r == 0)
         ed_acc_prod (E, acc, y, Mmax, Mb);
       ed_free (E, ker);
@@ -2090,6 +2277,7 @@ gpu_eds_create (const mpz_t N, int C, int verbose, uint32_t tpi, uint32_t L)
   E->d_IF = NULL;
   E->nIF = 0;
   E->rns = NULL;
+  E->rns_extra = 0;
   {
     const char *ev = getenv ("GMPECM_EDS_CONV_MB");   /* development */
     E->conv_bytes = (ev != NULL ? atof (ev) : ED_CONV_MB) * 1048576.0;
@@ -2332,7 +2520,43 @@ struct ed_fit_t
   uint64_t lg, Cb;
   size_t fr;
   double conv, perc;
+  int extra;                     /* gpu_rns's EXTRA (blocked final shift) */
 };
+
+/* The longest transform for N: 2^ED_RNS_LG or less (gpu_rns_lg_for with
+   EXTRA), or GMPECM_EDS_MP_LG (development: blocked middle products at
+   small sizes) */
+static uint64_t
+ed_lcap (const mpz_t N, int extra)
+{
+  uint64_t l = (uint64_t) 1 << gpu_rns_lg_for (N, ED_RNS_LG, 1, extra);
+  const char *ev = getenv ("GMPECM_EDS_MP_LG");
+  if (ev != NULL && atoi (ev) >= 2 && ((uint64_t) 1 << atoi (ev)) < l)
+    l = (uint64_t) 1 << atoi (ev);
+  return l;
+}
+
+/* For phi + 2 > the longest transform: the EXTRA for gpu_rns (NBK blocks
+   of H terms summed: NBK H <= 2^(K + EXTRA)) and the transform length
+   *LB it leaves; -1 if none */
+static int
+ed_blk_extra (const mpz_t N, int64_t phi, uint64_t *lb)
+{
+  for (int e = 0; e < 16; e++)
+    {
+      const int K = gpu_rns_lg_for (N, ED_RNS_LG, 1, e);
+      const uint64_t l = ed_lcap (N, e);
+      if (l < 4)
+        return -1;
+      const ed_blk_t bk = ed_blocks ((uint64_t) phi, __builtin_ctzll (l));
+      if (bk.nbk * bk.h <= ((uint64_t) 1 << (K + e)))
+        {
+          *lb = l;
+          return e;
+        }
+    }
+  return -1;
+}
 
 static bool
 ed_fit (ed_fit_t *F, const mpz_t N, int64_t D, unsigned long l,
@@ -2356,11 +2580,19 @@ ed_fit (ed_fit_t *F, const mpz_t N, int64_t D, unsigned long l,
     return false;
   /* the transform length of the final shift: L (the CPU plan's, or
      GMPECM_EDS_L), a power of 2 > phi, at most 2^ED_RNS_LG (less if N has
-     too few primes for it, as gpu_rns_create picks them) */
+     too few primes for it, as gpu_rns_create picks them); if phi + 2 is
+     longer, the longest, blocked (ed_bmp) */
   uint64_t lmin = ed_pow2_ge ((uint64_t) phi + 2);
-  const uint64_t lmax = (uint64_t) 1 << gpu_rns_lg_for (N, ED_RNS_LG, 1);
-  if (lmin > lmax)
-    return false;
+  uint64_t lmax = ed_lcap (N, 0);
+  int extra = 0;
+  const bool blk = lmin > lmax;
+  if (blk)
+    {
+      extra = ed_blk_extra (N, phi, &lmax);
+      if (extra < 0)
+        return false;
+      lmin = lmax;
+    }
   uint64_t lg_ = ed_pow2_ge (l > 0 ? l : 4 * lmin);
   {
     const char *ev = getenv ("GMPECM_EDS_L");        /* development */
@@ -2380,23 +2612,37 @@ ed_fit (ed_fit_t *F, const mpz_t N, int64_t D, unsigned long l,
      between them. */
   const double nb = 4.0 * tpi * L;
   const double NLw = (double) ((mpz_sizeinbase (N, 2) + 4 + 31) / 32);
-  const double Pe = (64.0 * NLw + 64.0) / 30.0 + 2.0;
+  const double Pe = (64.0 * NLw + 64.0 + extra) / 30.0 + 2.0;
   size_t fr, tot;
   CUDA_CHECK (cudaMemGetInfo (&fr, &tot));
   const char *ev = getenv ("GMPECM_EDS_CONV_MB");
   const double conv = (ev != NULL ? atof (ev) : ED_CONV_MB) * 1048576.0;
   uint64_t Cb = 0;
   double perc = 0;
+  double mp1 = 0;
   for (;;)
     {
       const double lf = (double) lg_;
-      const double mp1 = 4.0 * (2.0 * Pe + 3.0 * NLw) * lf;
+      /* blocked: NBK u transforms kept, the window ring, blocks of about
+         phi giant steps (window W = Mmax + 2 phi + pad) */
+      double nbk = 1, W = lf + phi;
+      mp1 = 4.0 * (2.0 * Pe + 3.0 * NLw) * lf;
+      const bool bl = ed_blocked ((uint64_t) phi, lg_);
+      if (bl)
+        {
+          const ed_blk_t bk = ed_blocks ((uint64_t) phi, __builtin_ctzll (lg_));
+          const double Mm = (double) (bk.nbk * bk.h * ed_bmul ());
+          nbk = (double) bk.nbk;
+          W = Mm + 2.0 * phi + (double) bk.pad;
+          mp1 = 4.0 * ((nbk + 1.0) * Pe * lf
+                       + NLw * (2.0 * Mm + phi + (double) bk.pad));
+        }
       const double avail = 0.85 * (double) fr - 2.0 * std::max (conv, mp1)
                            - 256.0 * 1048576.0;
-      perc = nb * std::max (18.0 * phi, 6.0 * (lf + phi) + 2.0 * phi)
-             + 4.0 * Pe * lf + nb * EC_COUNT;
+      perc = nb * std::max (18.0 * phi, 6.0 * W + 2.0 * phi)
+             + 4.0 * Pe * lf * nbk + nb * EC_COUNT;
       Cb = avail > perc ? (uint64_t) (avail / perc) : 0;
-      if (Cb >= curves || lg_ <= std::max (lmin, ed_pow2_ge (2 * phi)))
+      if (bl || Cb >= curves || lg_ <= std::max (lmin, ed_pow2_ge (2 * phi)))
         break;
       lg_ >>= 1;
     }
@@ -2409,20 +2655,47 @@ ed_fit (ed_fit_t *F, const mpz_t N, int64_t D, unsigned long l,
   F->lg = lg_;
   F->Cb = Cb;
   F->fr = fr;
-  F->conv = std::max (conv, 4.0 * (2.0 * Pe + 3.0 * NLw) * (double) lg_);
+  F->conv = std::max (conv, mp1);
   F->perc = perc;
+  F->extra = extra;
   return true;
 }
 
+/* the longest final-shift transform for N (no GPU needed): eds_plan's
+   LMAX for the GPU */
+extern "C" unsigned long
+gpu_eds_lmax (const mpz_t N)
+{
+  unsigned long l = 1UL << gpu_rns_lg_for (N, ED_RNS_LG, 1);
+  const char *env = getenv ("GMPECM_EDS_LMAX");  /* for tests: lower it */
+  if (env != NULL && strtoul (env, NULL, 0) > 0 && strtoul (env, NULL, 0) < l)
+    l = strtoul (env, NULL, 0);
+  return l;
+}
+
+/* The final shift's transform length for N and PHI when the plan's l is
+   the longest (blocked if phi + 2 is longer, where gpu_rns's EXTRA can
+   leave a shorter one: ed_fit); 0 if none */
+extern "C" unsigned long
+gpu_eds_final_lmax (const mpz_t N, int64_t phi)
+{
+  uint64_t lmax = ed_lcap (N, 0);
+  if (ed_pow2_ge ((uint64_t) phi + 2) > lmax
+      && ed_blk_extra (N, phi, &lmax) < 0)
+    return 0;
+  return (unsigned long) lmax;
+}
+
 /* Whether gpu_eds_stage2 can run for N, D and l (eds_plan's) with CURVES
-   curves on this GPU, in batches of at least min (CURVES, 32): the check
-   gpu_ecm makes before choosing EDS-BGS as its default stage 2 */
+   curves on this GPU, in batches of at least min (CURVES, CBMIN) */
 extern "C" int
-gpu_eds_check (const mpz_t N, int64_t D, unsigned long l, uint32_t curves)
+gpu_eds_check (const mpz_t N, int64_t D, unsigned long l, uint32_t curves,
+               uint32_t cbmin)
 {
   ed_fit_t F;
   return ed_fit (&F, N, D, l, curves)
-         && F.Cb >= std::min ((uint64_t) curves, (uint64_t) 32);
+         && F.Cb >= std::min ((uint64_t) curves, (uint64_t) cbmin)
+         && F.Cb > 0;
 }
 
 extern "C" int
@@ -2443,9 +2716,11 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
   Cb = std::min (Cb, (uint64_t) curves);
   if (verbose)
     fprintf (stderr, "GPU EDS stage 2: D = %ld, phi = %ld, giant steps "
-             "%ld..%ld, transform length 2^%d, %lu curves per batch\n",
+             "%ld..%ld, transform length 2^%d%s, %lu curves per batch\n",
              (long) D, (long) phi, (long) m0, (long) m1,
-             (int) __builtin_ctzll (lg_), (unsigned long) Cb);
+             (int) __builtin_ctzll (lg_),
+             ed_blocked ((uint64_t) phi, lg_) ? " (blocked)" : "",
+             (unsigned long) Cb);
   int ret = 0;
   gpu_rns *rns = NULL;           /* shared by the batches (same N) */
   ed_memwatch = verbose != 0;
@@ -2470,11 +2745,12 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
           break;
         }
       E->rns = rns;
+      E->rns_extra = F.extra;
       E->stop = stop_asap;
       uint64_t lb = lg_;
       if (lb > ((uint64_t) 1 << gpu_rns_lg (ed_rns (E))))
         lb = (uint64_t) 1 << gpu_rns_lg (ed_rns (E));
-      if (lb < (uint64_t) phi + 2)
+      if (lb < 4)
         ret = -1;
       else
         {

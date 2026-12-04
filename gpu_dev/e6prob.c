@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "ecm-impl.h"
+#include "gpu_eds.h"
 
 int
 main (int argc, char *argv[])
@@ -62,9 +63,12 @@ main (int argc, char *argv[])
   gmp_printf ("S %d dF %lu k %lu B2 %Zd", S, dF, k, B2);
   if (eds)
     {
-      /* the plan gpu_ecm hands to the GPU (phi > 2^18 - 2 cannot run) */
+      /* the GPU's capped plan (gpu_ecm takes it unless one blocked at
+         the longest transform is cheaper: cudawrapper.c, gpu_eds_plan) */
       eds_plan_t pl[1];
-      if (eds_plan (pl, modulus, B2min, B2, 1, 0.) == 0)
+      unsigned long lmax = gpu_eds_lmax (N);
+      if (lmax >= 8
+          && eds_plan (pl, modulus, B2min, B2, 1, 0., lmax, 0, lmax - 2, 0) == 0)
         printf (" D %ld phi %ld l %lu", (long) pl->D, (long) pl->phi,
                 pl->l);
     }

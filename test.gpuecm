@@ -187,12 +187,22 @@ rm -f test.gpuecm.p1 test.gpuecm.p2
 
 # -eds: the EDS-BGS stage 2 on the GPU (gpu_eds.cu) finds 2^40-87 with the
 # same curves 9, 27 and 28, and computes the same "EDS product" for every
-# curve as eds2.c on the CPU (-cpustage2)
+# curve as eds2.c on the CPU (-cpustage2): below the GPU's longest
+# transform both take the CPU's cost model, so the same D
+# (cudawrapper.c, gpu_eds_plan)
 echo "(2^40-87)*(2^521-1)" | $ECM -eds -sigma 3:1224 4000 200000 > test.gpuecm.out
 checkcode $? 14
 checkfactorcount test.gpuecm.out 0 3 1
 rm -f test.gpuecm.out
-echo $N300 | $ECM -eds -sigma 3:1000 -v -v -v -v 20000 | grep "EDS product" > test.gpuecm.p1
+echo $N300 | $ECM -eds -sigma 3:1000 -v -v -v -v 20000 > test.gpuecm.out 2>&1
+grep "EDS product" test.gpuecm.out > test.gpuecm.p1
+if ! grep -q "^GPU EDS stage 2: D = " test.gpuecm.out
+then
+  echo "############### ERROR ###############"
+  echo "GPU EDS-BGS stage 2 did not run on the GPU"
+  exit 1
+fi
+rm -f test.gpuecm.out
 echo $N300 | $ECM -eds -cpustage2 -sigma 3:1000 -v -v -v -v 20000 | grep "EDS product" > test.gpuecm.p2
 if [ $(grep -c . test.gpuecm.p1) != 32 ] || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
 then

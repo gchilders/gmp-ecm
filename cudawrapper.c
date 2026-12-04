@@ -165,6 +165,68 @@ A_from_sigma (mpz_t A, unsigned int sigma, mpz_t n)
   mpz_clear (tmp);
 }
 
+/* the least batch for a blocked EDS-BGS final shift (phi(D) near or above
+   the GPU's longest transform: large D, few curves per batch) */
+#define GPU_EDS_BLK_CBMIN 4
+/* a blocked plan must cost less than this times the capped one */
+#define GPU_EDS_BLK_GAIN 0.97
+
+/* The GPU's EDS-BGS plan for DOPT (1: automatic) with CURVES curves.
+   Automatic: eds_plan's (CPU) cost model with phi(D) + 2 and l up to the
+   GPU's longest transform LMAX, unless the GPU's cost model finds a plan
+   blocked at LMAX (a final shift in blocks of LMAX / 2 giant steps: phi(D)
+   + 2 > LMAX, or fewer than LMAX / 4 unblocked; gpu_eds.cu) at least 3%
+   cheaper than that one (GPU_EDS_BLK_GAIN: the model's rms is 7%) and the
+   GPU holds min (CURVES, GPU_EDS_BLK_CBMIN) of its curves at a time (else
+   the next cheaper with smaller phi(D)); the capped plan needs batches
+   of min (CURVES, CBMIN).  Both are costed by the GPU's
+   model, each at the transform length it runs with.  The GPU's model was
+   fitted on T4s from 512 to 12000 bits; its unblocked choices were no
+   faster than the CPU model's (gpu_dev/eds_plan.md, "GPU cost model").
+   An explicit D takes the GPU's model for l and is not checked.  Returns 0
+   with *PL, 1 if there is none (eds_plan's errors, or nothing fits the
+   GPU). */
+static int
+gpu_eds_plan (eds_plan_t *pl, mpmod_t modulus, mpz_t n, mpz_t B2min,
+              mpz_t B2, long Dopt, double maxmem, unsigned int curves,
+              unsigned int cbmin)
+{
+  unsigned long lmax = gpu_eds_lmax (n), phimin, phimax = 0, lf;
+  eds_plan_t cap[1], b[1];
+  double ccap;
+  int r;
+  if (Dopt > 1)
+    return eds_plan (pl, modulus, B2min, B2, Dopt, maxmem, lmax, 0, 0, 1) != 0;
+  if (lmax < 8 || eds_plan (cap, modulus, B2min, B2, 1, maxmem, lmax, 0,
+                            lmax - 2, 0) != 0)
+    return 1;
+  ccap = eds_plan_gpu_cost (cap, modulus);
+  /* blocked at lmax: phi + 2 > lmax, or 4 (lmax - phi + 1) < lmax */
+  phimin = lmax - lmax / 4 + 2;
+  for (;;)
+    {
+      r = eds_plan (b, modulus, B2min, B2, 1, maxmem, lmax, phimin, phimax, 1);
+      if (r == 1)
+        return 1;
+      if (r != 0 || b->l != lmax || b->cost >= GPU_EDS_BLK_GAIN * ccap)
+        break;
+      /* the length it runs with (shorter if gpu_rns needs more primes) */
+      lf = gpu_eds_final_lmax (n, b->phi);
+      if (lf >= 8 && lf < lmax
+          && eds_plan (b, modulus, B2min, B2, b->D, maxmem, lf, 0, 0, 1) != 0)
+        return 1;
+      if (lf >= 8 && b->cost < GPU_EDS_BLK_GAIN * ccap
+          && gpu_eds_check (n, b->D, b->l, curves, GPU_EDS_BLK_CBMIN))
+        {
+          *pl = *b;
+          return 0;
+        }
+      phimax = (unsigned long) b->phi - 1;
+    }
+  *pl = *cap;
+  return gpu_eds_check (n, pl->D, pl->l, curves, cbmin) ? 0 : 1;
+}
+
 
 int
 gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, double B1)
@@ -318,7 +380,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   /* With -gpu and no -eds or -noeds (params->eds 0), EDS-BGS is the
      default stage 2 where gpu_dev/eds_plan.md (E6) found it faster than
      the polynomial one: B1 >= 1e6, or B1 >= 1e5 for N up to 1000 bits;
-     N up to 8192 bits (E6 measured up to 8000; -eds goes further).
+     measured from 512 to 12000 bits; the kernels' size limit (about 12280
+     bits) is part of the fit check.
      It needs the GPU to hold it (checked once the GPU is set up); else,
      and with the polynomial stage 2's own options, that one stays
      (use_ntt is no such option: main() clears it for large N, and the GPU
@@ -326,7 +389,6 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   eds_auto = gpu_poly && params->eds == 0 && Fermat == 0
              && params->S == ECM_DEFAULT_S && k_parm == ECM_DEFAULT_K
              && params->TreeFilename == NULL
-             && mpz_sizeinbase (n, 2) <= 8192
              && (B1 >= 1e6 || (B1 >= 1e5 && mpz_sizeinbase (n, 2) <= 1000));
   mpz_init_set (B2_parm, params->B2);
   if (gpu_stage2 && !gpu_poly && !ECM_IS_DEFAULT_B2 (B2_parm)
@@ -424,8 +486,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
     {
       eds_plan_t pl[1];
       if (mpz_sizeinbase (B2eds, 2) <= 61
-          && eds_plan (pl, modulus, B2min, B2eds, 1, params->maxmem) == 0
-          && gpu_eds_check (n, pl->D, pl->l, nb_curves))
+          && gpu_eds_plan (pl, modulus, n, B2min, B2eds, 1, params->maxmem,
+                           nb_curves, 32) == 0)
         {
           eds = 1;
           gpu_eds = 1;
@@ -750,7 +812,10 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       for (i = 0; i < 4 * nb_curves; i++)
         mpz_init (xs[i]);
       mpz_init (cf);
-      r = eds_plan (pl, modulus, B2min, B2, eds, params->maxmem);
+      /* the GPU's plan (curves rerun on the CPU take its own plan, which
+         covers the same [B2min, B2]) */
+      r = gpu_eds_plan (pl, modulus, n, B2min, B2, eds, params->maxmem,
+                        nb_curves, 1);
       for (i = 0; r == 0 && i < nb_curves; i++)
         {
           mpres_set_z (P.x, factors[i], modulus);

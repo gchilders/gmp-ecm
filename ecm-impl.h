@@ -642,7 +642,10 @@ typedef struct
   double t_mul, cost, mem; /* modelled mulmod time, total time, bytes */
 } eds_plan_t;
 #define eds_plan __ECM(eds_plan)
-int eds_plan (eds_plan_t *, mpmod_t, mpz_t, mpz_t, long, double);
+int eds_plan (eds_plan_t *, mpmod_t, mpz_t, mpz_t, long, double,
+              unsigned long, unsigned long, unsigned long, int);
+#define eds_plan_gpu_cost __ECM(eds_plan_gpu_cost)
+double eds_plan_gpu_cost (const eds_plan_t *, mpmod_t);
 
 #define cputime __ECM(cputime)
 long         cputime    (void);

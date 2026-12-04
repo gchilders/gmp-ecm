@@ -131,6 +131,20 @@ edsr.py, are not part of this repository).
 #define EDS_CO 3.0       /* CRT out of RNS, per coefficient */
 #define EDS_CN 0.52e-9   /* NTT, seconds per prime, point and level */
 #define EDS_TIE 0.03     /* plans within 3% of the cheapest: least memory */
+/* the GPU's (see eds_gpu_step), seconds per curve on a T4 at 512 bits, and
+   the exponents of bits / 512 */
+#define EDS_GA 20.9e-9   /* per giant step */
+#define EDS_GAE 1.98
+#define EDS_GT 31.6e-9   /* per transform point, per block */
+#define EDS_GTE 0.11
+#define EDS_GK0 0.88     /* blocked: work per block of l / 2 giant steps, */
+#define EDS_GK1 0.18     /* GK0 + GK1 per l / 2 terms of the home window */
+#define EDS_GKE 0.47
+#define EDS_GB 0.335e-6  /* build and home window, per phi at phi = 1e5, */
+#define EDS_GBE 1.69
+#define EDS_GBL 0.081    /* ... times (phi / 1e5)^GBL */
+#define EDS_GF 0.139e-3  /* per curve, whatever the plan */
+#define EDS_GFE 1.91
 
 #define EDS_OK     0
 #define EDS_FOUND  1
@@ -1892,6 +1906,10 @@ typedef struct
   double bits;         /* bits of N */
   double resbytes;     /* bytes per residue */
   double maxbytes;     /* memory limit (0: none) */
+  double lmax;         /* longest final NTT (0: none; the GPU's otherwise) */
+  double phimin;       /* smallest phi(D) (0: none) */
+  double phimax;       /* largest phi(D) (0: none) */
+  int gpu;             /* the GPU's cost model (eds_gpu_step) */
 } eds_model_t;
 
 static double
@@ -1913,17 +1931,66 @@ eds_final_cost (eds_model_t *mo, int64_t phi, int64_t K, spv_size_t l)
          + (2.0 * nb + 1.0) * sp * (double) l * log2 ((double) l) * EDS_CN;
 }
 
+/* The GPU's model (gpu_eds.cu), per curve: GF, the build and
+   home window ~ GB phi^(1 + GBL), and per giant step of the final shift
+   GA + the transforms of length l (with the kernel's and sequence's numbers per
+   block: ~ GT l log2(l) / 18 per block).  Unblocked, a block has l - phi + 1
+   giant steps; blocked (phi + 2 > l, or blocks under l / 4: gpu_eds.cu's
+   ed_blocked), l / 2 at GK times the work, GK = (GK0 + GK1 nbk) (bits /
+   512)^GKE with nbk = ceil (phi / (l / 2)) products per block (the home
+   window's phi terms in blocks of l / 2: gpu_eds.cu, ed_blocks).
+   GA, GB, GF, GT ~ bits^e; all fitted on a T4 from 512 to 12000 bits and
+   B2 1.2e7 to 4.8e13, batches of at least 4 curves: 7% rms
+   (gpu_dev/eds_plan.md, "GPU cost model"). */
+static int
+eds_gpu_blocked (int64_t phi, double l)
+{
+  return (double) phi + 2.0 > l || 4.0 * (l - (double) phi + 1.0) < l;
+}
+
+static double
+eds_gpu_step (eds_model_t *mo, int64_t phi, double l)
+{
+  double r = mo->bits / 512.0;
+  double ga = EDS_GA * pow (r, EDS_GAE), gt = EDS_GT * pow (r, EDS_GTE);
+  double blk = gt * l * log2 (l) / 18.0;
+  if (eds_gpu_blocked (phi, l))
+    {
+      double nbk = ceil ((double) phi / (l / 2.0));
+      return ga + (EDS_GK0 + EDS_GK1 * nbk) * pow (r, EDS_GKE) * blk
+                  / (l / 2.0);
+    }
+  return ga + blk / (l - (double) phi + 1.0);
+}
+
+static double
+eds_gpu_build (eds_model_t *mo, int64_t phi)
+{
+  double r = mo->bits / 512.0;
+  return EDS_GB * pow (r, EDS_GBE) * (double) phi
+         * pow ((double) phi / 1e5, EDS_GBL) + EDS_GF * pow (r, EDS_GFE);
+}
+
 /* peak memory in bytes: build (about 10 phi residues and two NTT vectors of
    the largest build length) or final (A, IA, ker, y windows, home window,
-   R table, two NTT vectors of length l) */
+   R table, two NTT vectors of length l; the GPU's blocked final shift:
+   blocks of nbk l / 2 giant steps, and the nbk transforms of the home
+   window's blocks and of the kernel's windows) */
 static double
 eds_mem (eds_model_t *mo, int64_t phi, spv_size_t l, spv_size_t lb)
 {
-  double Mmax = (double) (l - phi + 1);
-  double fin = mo->resbytes * (4.0 * Mmax + 8.0 * phi)
-               + 2.0 * (double) l * sp_num_est (mo->bits, l) * 8.0;
-  double bld = mo->resbytes * 10.0 * phi
-               + 2.0 * (double) lb * sp_num_est (mo->bits, lb) * 8.0;
+  double Mmax = (double) l - (double) phi + 1.0, nv = 2.0;
+  double fin, bld;
+  if (mo->gpu && eds_gpu_blocked (phi, (double) l))
+    {
+      double nbk = ceil ((double) phi / ((double) l / 2.0));
+      Mmax = nbk * (double) l / 2.0;
+      nv = 2.0 * nbk + 1.0;
+    }
+  fin = mo->resbytes * (4.0 * Mmax + 8.0 * phi)
+        + nv * (double) l * sp_num_est (mo->bits, l) * 8.0;
+  bld = mo->resbytes * 10.0 * phi
+        + 2.0 * (double) lb * sp_num_est (mo->bits, lb) * 8.0;
   return MAX (fin, bld);
 }
 
@@ -1935,8 +2002,28 @@ eds_choose_l (eds_model_t *mo, int64_t phi, int64_t K, spv_size_t lb,
               double *cost)
 {
   spv_size_t l0 = next_pow2 ((size_t) (phi + 2)), l, lmax = l0, best = 0;
+  spv_size_t ltop = (spv_size_t) 1 << 28;
   double bc = 0;
-  for (l = l0; l <= ((spv_size_t) 1 << 28); l <<= 1)
+  if (mo->lmax > 0 && (double) ltop > mo->lmax)
+    ltop = (spv_size_t) mo->lmax;
+  if (mo->gpu)
+    {
+      /* the GPU: l0 .. lmax, or lmax blocked if phi + 2 > lmax */
+      if (l0 > ltop)
+        l0 = ltop;
+      for (l = l0; l <= ltop; l <<= 1)
+        {
+          double c = (double) K * eds_gpu_step (mo, phi, (double) l);
+          if (best == 0 || c < bc * (1.0 - EDS_TIE))
+            {
+              best = l;
+              bc = c;
+            }
+        }
+      *cost = bc;
+      return best;
+    }
+  for (l = l0; l <= ltop; l <<= 1)
     {
       double c = eds_final_cost (mo, phi, K, l);
       if (l != l0 && mo->maxbytes > 0 && eds_mem (mo, phi, l, lb) > mo->maxbytes)
@@ -2000,6 +2087,8 @@ eds_total_cost (eds_model_t *mo, int64_t D, mpz_t B2min, mpz_t B2,
     K = 0;
   l = eds_choose_l (mo, phi, K > 0 ? K : 1, lb, &cf);
   *lout = l;
+  if (mo->gpu)
+    return eds_gpu_build (mo, phi) + cf;
   if (mo->maxbytes > 0 && eds_mem (mo, phi, l, lb) > mo->maxbytes)
     return 1e300;
   return EDS_CB * (double) phi * mo->t_mul + cf;
@@ -2022,7 +2111,7 @@ eds_best_D (eds_model_t *mo, mpz_t B2min, mpz_t B2, int64_t *Dbest,
   spv_size_t l;
   int64_t a0, a1;
   int i;
-  if (D > 2)
+  if (D > 2 && (mo->phimin <= 0 || (double) phi >= mo->phimin))
     {
       double c = eds_total_cost (mo, D, B2min, B2, &l, &a0, &a1);
       if (climit <= 0.)
@@ -2044,8 +2133,11 @@ eds_best_D (eds_model_t *mo, mpz_t B2min, mpz_t B2, int64_t *Dbest,
             }
         }
     }
+  /* phi(D) <= 2^28, and phimax (the GPU's memory: see eds_plan) */
   for (i = idx; i < EDS_NODDP; i++)
-    if (phi * (eds_oddp[i] - 1) <= ((int64_t) 1 << 28))
+    if (phi * (eds_oddp[i] - 1) <= ((int64_t) 1 << 28)
+        && (mo->phimax <= 0
+            || (double) (phi * (eds_oddp[i] - 1)) <= mo->phimax))
       eds_best_D (mo, B2min, B2, Dbest, cbest, climit, mbest, i + 1,
                   D * eds_oddp[i], phi * (eds_oddp[i] - 1));
 }
@@ -2088,11 +2180,17 @@ eds_check_params (long Dopt, mpz_t B2)
 }
 
 /* The plan eds_stage2 uses for these parameters (see eds_plan_t);
-   exported so that the GPU port covers the same giant steps.  Returns 0,
-   or 1 for a bad D or B2 (after an error message). */
+   exported so that the GPU port covers the same giant steps.  LMAX > 0
+   caps the final transform length l (the GPU's longest: gpu_eds_lmax),
+   automatic D has PHIMIN <= phi(D) <= PHIMAX (when > 0).  GPU: the GPU's
+   cost model (gpu_eds.cu), where phi(D) + 2 > l makes a blocked final
+   shift; otherwise the CPU's, with l >= phi(D) + 2.  Returns 0, 1 for a
+   bad D or B2 (after an error message), or 2 if no D has PHIMIN <= phi(D)
+   <= PHIMAX. */
 int
 eds_plan (eds_plan_t *pl, mpmod_t modulus, mpz_t B2min, mpz_t B2, long Dopt,
-          double maxmem)
+          double maxmem, unsigned long lmax, unsigned long phimin,
+          unsigned long phimax, int gpu)
 {
   int64_t D = 0, m0 = 0, m1 = 0;
   spv_size_t l = 0;
@@ -2110,6 +2208,10 @@ eds_plan (eds_plan_t *pl, mpmod_t modulus, mpz_t B2min, mpz_t B2, long Dopt,
   mo->resbytes = (double) ((mpz_size (modulus->orig_modulus) + 1)
                            * sizeof (mp_limb_t) + 32);
   mo->maxbytes = maxmem;
+  mo->lmax = (double) lmax;
+  mo->phimin = (double) phimin;
+  mo->phimax = (double) phimax;
+  mo->gpu = gpu;
   if (Dopt > 1)
     {
       summand_t sm[EDS_MAXSUM];
@@ -2127,6 +2229,8 @@ eds_plan (eds_plan_t *pl, mpmod_t modulus, mpz_t B2min, mpz_t B2, long Dopt,
     {
       double mb = 0.;
       eds_best_D (mo, B2min, B2, &D, &bestc, 0., &mb, 0, 2, 1);
+      if (D == 0)
+        return 2;
       /* within EDS_TIE of the cheapest plan, the one with least memory */
       climit = bestc * (1.0 + EDS_TIE);
       D = 0;
@@ -2145,10 +2249,26 @@ eds_plan (eds_plan_t *pl, mpmod_t modulus, mpz_t B2min, mpz_t B2, long Dopt,
   pl->mem = eds_mem (mo, pl->phi, l, (spv_size_t) pl->lb);
   if ((env = getenv ("ECM_EDS_LOGL")) != NULL)
     l = (spv_size_t) 1 << atoi (env);
-  if (l < (spv_size_t) pl->phi + 2)
+  if (l < (spv_size_t) pl->phi + 2 && !gpu)
     l = next_pow2 ((size_t) pl->phi + 2);
   pl->l = l;
   return 0;
+}
+
+/* The GPU's cost model (eds_gpu_step, eds_gpu_build) for the plan PL as it
+   is (its D and l), seconds per curve */
+double
+eds_plan_gpu_cost (const eds_plan_t *pl, mpmod_t modulus)
+{
+  eds_model_t mo[1];
+  int64_t K = pl->m1 + 1 - MAX (pl->m0, pl->kn);
+  memset (mo, 0, sizeof (mo));
+  mo->bits = (double) mpz_sizeinbase (modulus->orig_modulus, 2);
+  mo->gpu = 1;
+  if (K < 0)
+    K = 0;
+  return eds_gpu_build (mo, pl->phi)
+         + (double) K * eds_gpu_step (mo, pl->phi, (double) pl->l);
 }
 
 /* EDS-BGS stage 2.  P holds the Weierstrass point (x, y) and a = P->A on
@@ -2171,7 +2291,7 @@ eds_stage2 (mpz_t f, curve *P, mpmod_t modulus, mpz_t B2min, mpz_t B2,
 
   st0 = cputime ();
   wt0 = realtime ();
-  if (eds_plan (pl, modulus, B2min, B2, Dopt, maxmem) != 0)
+  if (eds_plan (pl, modulus, B2min, B2, Dopt, maxmem, 0, 0, 0, 0) != 0)
     return ECM_ERROR;
   D = pl->D;
   l = (spv_size_t) pl->l;

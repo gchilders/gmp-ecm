@@ -5,16 +5,19 @@
 #SBATCH -c 16
 #SBATCH --mem=32G
 #SBATCH -t 03:00:00
-# E6 measurements for the sizes given (bits: 512 661 1000 2200 4096 8000).
+# E6 measurements for the sizes given (bits: 512 661 1000 2200 4096 8000,
+# and 9000 10000 11000 12000 from e6big.txt).
 # Lines: S1 (stage 1 per curve), PROB (expected curves), BASE (wall ms of
 # a run without stage 2), S2 (bits meth B2 curves stage2-ms wall-ms status).
+# Overrides: E6_B1L (B1 list), E6_ML (B2 multipliers of the default),
+# E6_TO (timeout of a stage-2 run, s), E6_SRC (build dir under $W).
 CPUS=$(scontrol show job -d $SLURM_JOB_ID | grep -o "CPU_IDs=[0-9,-]*" | head -1 | cut -d= -f2)
 TS="taskset -c ${CPUS:-0-47}"
 module load cuda/12.9.1 gnu12/12.3.0 ucx/1.18.1-cuda hwloc/2.7.2 openmpi5/5.0.8-ucx-hwloc-cuda
 export LD_LIBRARY_PATH=/home/gchilders/apps/lib:$LD_LIBRARY_PATH
 export LIBRARY_PATH=/home/gchilders/apps/lib:$LIBRARY_PATH
 export CPATH=/home/gchilders/apps/include:$CPATH
-W=~/data/edsgpu; cd $W/src3
+W=~/data/edsgpu; cd $W/${E6_SRC:-src3}
 P=./e6prob_$SLURM_JOB_ID
 $TS gcc -O2 -I. -c -o $P.o gpu_dev/e6prob.c && $TS ./libtool --mode=link gcc -fopenmp -o $P $P.o libecm.la -lgmp -lm > $W/e6_link_$SLURM_JOB_ID.log 2>&1 || { echo LINK FAILED; cat $W/e6_link_$SLURM_JOB_ID.log; exit 1; }
 nvidia-smi --query-gpu=name,clocks.max.sm --format=csv,noheader
@@ -23,6 +26,7 @@ num () {
     512) awk '$1=="c155" {print $2}' $W/cmp/nums_cmp.txt ;;
     661) sed -n 2p $W/nums.txt ;;
     8000) cat $W/n8000.txt ;;
+    9000|10000|11000|12000) awk -v b=$1 '$1==b {print $2}' $W/e6big.txt ;;
     *) awk -v b=$1 '$1==b {print $2}' $W/e4_nums.txt ;;
   esac
 }
@@ -38,10 +42,12 @@ for bits in "$@"; do
     2200|4096) B1L="1e5 1e6 1e7" ;;
     *) B1L="1e5 1e6" ;;
   esac
+  B1L=${E6_B1L:-$B1L}
   B2S=""; CS=""
   for B1 in $B1L; do
     d=$($P $N $B1 -1 poly | awk 'NR==1 {print $8}')
     if [ $B1 = 1e8 ]; then ML="0.3 1 3"; else ML="0.3 1 3 10"; fi
+    ML=${E6_ML:-$ML}
     for m in $ML; do
       B2=$(awk -v d=$d -v m=$m 'BEGIN {printf "%.0f", d*m}')
       B2S="$B2S $B2"
@@ -67,7 +73,7 @@ for bits in "$@"; do
       fi
       out=$W/e6_s2_${bits}_${meth}_$B2.out
       t0=$(date +%s%N)
-      echo "$N" | timeout 1500 $TS ./ecm -gpu $o -gpucurves $C -sigma 3:1000 1000 $B2 > $out 2>&1
+      echo "$N" | timeout ${E6_TO:-1500} $TS ./ecm -gpu $o -gpucurves $C -sigma 3:1000 1000 $B2 > $out 2>&1
       rc=$?
       wall=$(( ($(date +%s%N) - t0) / 1000000 ))
       ms=$(grep -o "Step 2 took [0-9]*ms of CPU time / [0-9]*ms of GPU time\|Step 2 (EDS-BGS) on the GPU took [0-9]*ms" $out | grep -o "[0-9]*ms" | tail -1 | tr -d ms)
