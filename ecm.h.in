@@ -178,7 +178,10 @@ int pm1 (mpz_t, mpz_t, mpz_t, mpz_t, double *, double, mpz_t,
 #define ECM_PARAM_BATCH_SQUARE 1
 #define ECM_PARAM_BATCH_2 2
 #define ECM_PARAM_BATCH_32BITS_D 3
-/* we keep 4 as spare */
+/* twisted Edwards curves -x^2+y^2 = 1+dx^2y^2 with torsion Z/6 (Bernstein,
+   Birkner, Lange, "Starfish on strike", Thm 5.4; see edwards.c): the GPU
+   runs their stage 1 in Edwards form, the CPU in Montgomery form */
+#define ECM_PARAM_EDWARDS_Z6 4
 #define ECM_PARAM_WEIERSTRASS     5
 #define ECM_PARAM_HESSIAN         6
 #define ECM_PARAM_TWISTED_HESSIAN 7

@@ -4,7 +4,8 @@
    nvcc -O2 -arch=sm_86 -I.. -o polyalg_test polyalg_test.cu -lgmp
    ./polyalg_test
 
-   For moduli of several sizes and n = 2^l roots: F = prod (x + f_i) and
+   For moduli of several sizes and n = 2^l roots (then again with the
+   longest transforms twisted, GMPECM_RNS_TWIST): F = prod (x + f_i) and
    its product tree, I = 1/rev(F) mod x^n, A mod F for a random A of degree
    2n-2, the transposed evaluation of a polynomial at the -f_i (against
    Horner), and the whole stage 2 chain: H = prod_j G_j mod F over k blocks
@@ -264,9 +265,10 @@ test (int bits, int l, int kblocks, int cache)
     }
   check ("tpeval vs Horner", bits, n, bad_h, n);
   check ("chain vs prod (g - f)", bits, n, bad_v, n);
-  printf ("%5d bits, n = %5zu, %d blocks (%d primes, K = %d, %d levels "
-          "kept): %s\n", bits, n, kblocks, gpu_rns_primes (R), gpu_rns_lg (R),
-          gpu_polyalg_kept (A), failures ? "failures so far" : "ok");
+  printf ("%5d bits, n = %5zu, %d blocks (%d primes, K = %d (primes' %d), "
+          "%d levels kept): %s\n", bits, n, kblocks, gpu_rns_primes (R),
+          gpu_rns_lg (R), gpu_rns_native_lg (R), gpu_polyalg_kept (A),
+          failures ? "failures so far" : "ok");
   fflush (stdout);
 
   for (auto &p : tree)
@@ -278,6 +280,59 @@ test (int bits, int l, int kblocks, int cache)
   mpz_clears (N, t, u, x, NULL);
 }
 
+/* gpu_poly_prodvals on random values below 2N (B polynomials of 2^L) */
+static void
+test_prodvals (int bits, int l, int B)
+{
+  mpz_t N, N2, t, u;
+  mpz_inits (N, N2, t, u, NULL);
+  mpz_urandomb (N, rs, bits);
+  mpz_setbit (N, bits - 1);
+  mpz_setbit (N, 0);
+  mpz_mul_2exp (N2, N, 1);
+  gpu_rns *R = gpu_rns_create (N, l + 1, 1);
+  NL = gpu_rns_limbs (R);
+  const size_t n = (size_t) 1 << l;
+  gpu_polyalg *A = gpu_polyalg_create (R, n, B);
+  zvec v (n * B);
+  for (size_t i = 0; i < n * B; i++)
+    {
+      if (i % 17 == 5)
+        mpz_sub_ui (v[i], N2, 1);
+      else
+        mpz_urandomm (v[i], rs, N2);
+    }
+  std::vector<uint32_t> h (n * B * NL, 0);
+  for (size_t i = 0; i < n * B; i++)
+    mpz_export (&h[i * NL], NULL, -1, 4, 0, 0, v[i]);
+  uint32_t *dv, *dout;
+  CUDA_CHECK (cudaMalloc (&dv, h.size () * 4));
+  CUDA_CHECK (cudaMalloc (&dout, B * NL * 4));
+  CUDA_CHECK (cudaMemcpy (dv, h.data (), h.size () * 4, cudaMemcpyHostToDevice));
+  gpu_poly_prodvals (A, dout, dv);
+  zvec o;
+  from_dev (o, dout, B, N);
+  int bad = 0;
+  for (int b = 0; b < B; b++)
+    {
+      mpz_set_ui (t, 1);
+      for (size_t i = 0; i < n; i++)
+        {
+          mpz_mul (t, t, v[b * n + i]);
+          mpz_mod (t, t, N);
+        }
+      bad += mpz_cmp (t, o[b]) != 0;
+    }
+  check ("prodvals", bits, n, bad, B);
+  printf ("%5d bits, n = %5zu, B = %d: prodvals %s\n", bits, n, B,
+          bad ? "FAIL" : "ok");
+  cudaFree (dv);
+  cudaFree (dout);
+  gpu_polyalg_destroy (A);
+  gpu_rns_destroy (R);
+  mpz_clears (N, N2, t, u, NULL);
+}
+
 int
 main ()
 {
@@ -287,6 +342,23 @@ main ()
     for (int l : { 0, 1, 2, 4, 8, 10 })
       for (int cache : { 0, 1, 2 })
         test (bits, l, l == 0 ? 2 : 3, cache);
+  for (int bits : { 100, 665, 997, 1250, 1400 })
+    for (int l : { 0, 1, 3, 10, 11, 14 })
+      test_prodvals (bits, l, 3);
+  /* twisted transforms (gpu_rns.cu), forced: primes of order 2^max (l + 1
+     - t, 8), the longer lengths twisted (the tree cache skips them) */
+  for (int t : { 1, 2, 4 })
+    {
+      char e[8];
+      snprintf (e, sizeof e, "%d", t);
+      setenv ("GMPECM_RNS_TWIST", e, 1);
+      printf ("GMPECM_RNS_TWIST=%d\n", t);
+      for (int bits : { 256, 1024 })
+        for (int l : { 8, 10 })
+          for (int cache : { 0, 1 })
+            test (bits, l, 3, cache);
+    }
+  unsetenv ("GMPECM_RNS_TWIST");
   printf ("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures != 0;
 }

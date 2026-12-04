@@ -88,10 +88,17 @@ It will compute both step 1 and step 2 on the GPU.
 
 Step 2 on the GPU is GMP-ECM's own FFT continuation (the same polynomials and
 the same numbers as its step 2 on the CPU: the same "Product of G(f_i)" at
--v -v -v, the same factors), with its default B2 and Brent-Suyama polynomial,
-for inputs up to 98300 bits.  It always uses the parameters of GMP-ECM's NTT
+-v -v -v, the same factors, for the same B2, dF, k and Brent-Suyama
+polynomial), with the GPU's own default B2 and Brent-Suyama polynomial (see
+below), for inputs up to 98300 bits.  It always uses the parameters of GMP-ECM's NTT
 step 2 (dF a power of 2), lowered if needed to fit the GPU memory; to compare
-with the CPU above 1920 bits, give the CPU run "-ntt".
+with the CPU above 1920 bits, give the CPU run "-ntt" (and the GPU's B2 and
+"-k", as "ecm -gpu -v" printed them).  The largest dF is set
+by the GPU memory alone up to dF = 2^22 at 1020 bits (2^23 below about 820
+bits): longer products than the NTT primes below 2^30 allow are done with
+twisted transforms at the same cost per coefficient (gpu_rns.cu; with -v the
+"GPU stage 2: polynomial continuation" line says so, and a lowered dF says
+whether the memory or this limit lowered it).
 
 Above 98300 bits, or without enough GPU memory, step 2 is a baby-step
 giant-step prime continuation on the GPU instead; "-gpubsgs" asks for it at
@@ -102,12 +109,198 @@ two thirds as many curves (with its larger B2) for about the same time per
 curve: on an A10 it finds a factor 1.6 to 2.3 times as fast, from 300 to
 65536 bits.
 
+Progress of step 2 on the GPU: with -v the FFT continuation prints, from
+5 seconds on and then once per 5% of progress, lines in the format of step 1's
+
+  GPU stage 2: curves 88/160 (55.0%), ETA 13 + 16 = 28 seconds (~177 ms/curves)
+  GPU stage 2: curves 0/1, block 17/40 of the next 1 (42.9%), ETA 7 + 5 = 12 seconds (~11905 ms/curves)
+
+the first after a group of curves (it handles a few curves at a time, as
+many as the GPU memory holds), the second inside a group, after a block of
+the k blocks of dF (long when dF is large and one or two curves run at a
+time).  The percentage counts k + 2 units per curve (F, the k blocks, the
+evaluation); the ETA is wall time.  A step 2 shorter than about 5 seconds
+prints none.  The baby-step giant-step step 2 adds the same ETA to its
+"giant step" lines.  A factor found by the FFT continuation is printed
+("GPU: factor ... found in Step 2 with curve ...") as soon as its group
+of curves finds it, not after the whole step 2; the remaining curves
+still run, and the final lines, exit code and -save file are as before.
+With -one (and -c, or -resume), the runs after the one that found a factor
+for that number are skipped (a running GPU step 2 is not cut short).
+Step 1 runs all curves of the batch together, so its factors are printed
+when step 1 ends.
+
 To do step 2 on the CPU instead (one curve at a time, with the FFT
 continuation and the usual default B2), add "-cpustage2":
 
   $ echo "(2^835+1)/33" | ./ecm -gpu -cpustage2 1e4
 
-The only parametrization compatible with GPU code is "-param 3".
+The GPU code takes "-param 4" (the default with -gpu) and the batch
+parametrizations "-param 2", "-param 3" and "-param 1", with sigmas below
+2^32:
+
+  $ echo "(2^835+1)/33" | ./ecm -gpu 1e6                  (-param 4)
+  $ echo "(2^835+1)/33" | ./ecm -gpu -sigma 4:1000 1e6
+  $ echo "(2^835+1)/33" | ./ecm -gpu -param 2 1e6         (the default before)
+  $ echo "(2^835+1)/33" | ./ecm -gpu -param 3 1e6         (the original default)
+
+"-param 4" uses twisted Edwards curves -x^2 + y^2 = 1 + d x^2 y^2 with a
+rational torsion point of order 6 (Bernstein, Birkner and Lange, "Starfish
+on strike", Theorem 5.4: curve k comes from k times a point of a rank-1
+auxiliary curve; edwards.c has the formulas).  Step 1 runs on the GPU in
+Edwards form with a signed-window (width-12 NAF) scalar multiplication,
+0.83-0.88 times the -param 2 ladder's time per bit at 60-300 digits, and
+the curves are about 1.04 times as likely per curve to find a factor as
+-param 2's (their group orders carry more powers of 2).  Measured on an
+RTX 3070 (60-300 digits, B1 = 3e6..260e6, gpu_dev/PERF_LOG.md entries F-H,
+F-V and G) -param 4 finds about 15% more factors per hour than -param 2,
+more in every one of the 35 cells measured, so it is the default.  The
+probability model behind that figure ("ecm -v" tables for -param 4) uses
+a smoothness correction measured in gpu_dev/curves/REPORT.md (1.268), not
+one of GMP-ECM's derived constants.  The Edwards addition formulas used
+are not complete: an exceptional case mod a prime p (probability about
+1/p per step) silently loses p for that curve.
+
+Sigmas of -param 4 are k >= 2 below 2^32.  The CPU runs the same curves
+without -gpu ("ecm -param 4 -sigma 4:k", as the Montgomery curve the
+Edwards curve is birational to, with GMP-ECM's usual stage 1 and 2), and
+the GPU's residues are exactly the CPU's.  Step 2 (polynomial, -gpubsgs or
+-cpustage2) and the GPU's Brent-Suyama rule are those of the other
+parametrizations: the curves are handed to it in Montgomery form.  Save
+files record PARAM=4 and the Montgomery x; -resume takes them on the CPU
+or as GPU batches (a resumed step 1 from B1done < B1 continues on the
+-param 2 ladder's kernels, with the same results and -param 2's speed).
+
+Special-form inputs.  When N divides 2^n-1 or 2^n+1 (n >= 32), the
+-param 4 step 1 (the default or an explicit -param 4) can run modulo
+2^n-1 or 2^n+1 instead of N, with a Montgomery reduction that needs no
+multiplies (2.1-2.2 times the speed of the generic kernel at the same
+limb count from 12 limbs; 1.4-1.7 times the curves per hour end to end
+for a full-size input; gpu_dev/PERF_LOG.md entry H).  The form is detected as
+GMP-ECM's CPU code detects it (isbase2, here for any 2^n-/+1 with at most
+twice the bits of N), and the GPU times both kernels for the input and
+uses the special one only when it is faster: in practice when N has
+at least about 0.65-0.7 of the bits of 2^n-/+1 (e.g. a cofactor of 2^n-1 with
+known factors removed).  "-v" prints which arithmetic step 1 uses:
+
+  GPU: stage 1 modulo 2^1019+1 (special-form arithmetic, 2.29x the generic kernel's speed)
+  GPU: stage 1 with generic arithmetic (N divides 2^996+1, but its special-form kernel is 1.02x slower)
+
+"-nobase2" turns it off (generic arithmetic), "-base2 n" forces it for
+2^n+1 (n > 0) or 2^|n|-1 (n < 0) without timing.  The results are exactly
+those of the generic arithmetic (same curves, same residues mod N; step 2,
+save files and -resume are unchanged).  Limits: 2^n-/+1 of at most 1020 /
+1019 bits (one thread per curve, 32 limbs); larger forms, other bases
+(b^n-/+1, b > 2) and the other parametrizations run the generic code.
+-DGPU_NO_EDW_SP in NVCCFLAGS leaves these kernels out (they add about 12%
+to the kernel compile time).
+
+Where the default cannot run -param 4 it takes -param 2, with the message
+"GPU: using -param 2 (...)": inputs above gpu_edw_max_bits () (24572 bits
+in a full build; 16380 with GPU_KSETS=dev), a build with -DGPU_NO_EDW in
+NVCCFLAGS (which leaves the Edwards kernels out; they add about 39% to
+the kernel compile time), GMPECM_GPU_KERNEL set (it forces a shape of the Montgomery
+ladder kernels, which -param 4 does not use) or GMPECM_EDW_KERNEL forcing
+an Edwards shape that does not exist.  Where -param 2 cannot run either,
+the default is -param 3, with "GPU: using -param 3 (...; ...)": -param 1
+and 2 also run up to 24572 bits only (no wide or NTT step 1 kernels for
+them), so above 24572 bits the default is -param 3; also with
+GMPECM_GPU_KERNEL forcing a shape without -param 2 kernels, or a build
+with neither kernel family.  The choice is made for each input number.
+An explicit "-param 4" or "-param 2" that cannot run is an error.
+
+-param 2 (Montgomery curves with a torsion point of order 6) has a
+full-size curve constant, one more full product per step 1 ladder step
+than -param 3 (whose 32-bit constant takes a single row): step 1 is 11-14%
+slower, but by GMP-ECM's own model ("ecm -v", expected number of curves)
+each curve is about 1.2 times as likely to find a factor: about 13% more
+factors per hour than -param 3.  -param 1 (d a square) costs two rows per
+step (step 1 about 2% slower) and is about 1.04 times as likely (+3%
+factors per hour).  See gpu_dev/PERF_LOG.md (entries D and E).
+"-param 3" or "-sigma 3:S" and "-param 2" or "-sigma 2:S" give exactly the
+curves and results of the earlier defaults.  The residues are exactly
+those of the CPU's "ecm -param 2 -sigma 2:S" (or 1:S, 3:S, 4:S), and the
+"Using B1=..." line prints the parametrization (sigma=4:...).  Save files
+record it (PARAM=4), and -resume puts lines of the same parametrization
+into one GPU batch.  Adding -DGPU_NO_PARAM12 to NVCCFLAGS in the Makefile
+leaves the -param 1/2 kernels out (about a fifth of the kernel-set compile
+time).
+
+The Brent-Suyama polynomial of the GPU's FFT step 2 (when neither -power
+nor -dickson is given) is the GPU's own choice, by the length B2 - B2min of
+step 2: x^1 below 1e7, x^2 below 1e8, Dickson(3) below 5e11, Dickson(6)
+above.  GMP-ECM's CPU choice (which -cpustage2, -gpubsgs and CPU runs keep)
+is the same below 1e9, then Dickson(6) below 1e10, Dickson(12) below 3e11
+and Dickson(30) above.  On the GPU the roots of the polynomials (S curve
+additions each) are a larger part of step 2 than on the CPU, so a lower
+degree gives more factors per hour: at -param 2, 60-300 digits, B1 = 3e6 ..
+260e6, about 7% more than with the CPU's choice (gpu_dev/PERF_LOG.md,
+entry E).  The "Using B1=..." line prints the polynomial used.  To get the
+earlier GPU default (the CPU's choice), give it explicitly, e.g. at the
+default B2: -dickson 6 for B1 = 3e6 (B2 - B1 below 1e10), -dickson 12 for
+11e6 and 43e6 (below 3e11), -dickson 30 for 110e6 and above; with
+"-param 3" as well that gives exactly the results of the original default.
+
+The default B2 of the GPU's FFT step 2 (when neither B2 nor "-k" is given)
+is the GPU's own.  Step 2 can only end at the end of k blocks of a dF
+level (dF a power of 2, each level covering about 4 times the B2 of the
+one below); GMP-ECM's default takes the smallest dF that needs at most 6
+blocks, which often means 4 to 6 blocks of a level, where 2 or 3 blocks
+of the next level or of the same one give more factors per hour on the
+GPU.  The GPU's rule takes the end of 2 or 3 blocks of the level nearest
+to
+
+  T = 3.0e10 * (B1/1e7)^1.5 * (bits of N / 665)^0.5
+
+with dF no larger than what fits the GPU memory at the time (more blocks
+of the largest such dF beyond that).  It was fitted to the measured cost
+of every (dF, k) on an RTX 3070 (gpu_dev/PERF_LOG.md, entry I) and
+measured against GMP-ECM's default: at the usual B1 = 3e6..260e6, 1.3%
+more factors per hour for 155-300 digits (2-4% at 43e6, 110e6 and 260e6
+on 200-300 digits; the same B2 at 3e6 and 11e6) and 3.6% for 60-100
+digits (where it takes a smaller B2).  The "Using B1=..., B2=..." line
+prints it, "-v" the dF and k.  An explicit B2 (or B2min-B2max), "-k",
+"-cpustage2", "-gpubsgs", "-treefile", "-maxmem" and Fermat numbers keep
+GMP-ECM's default; so does GMPECM_GPU_B2=cpu in the environment:
+
+  $ GMPECM_GPU_B2=cpu ./ecm -gpu 110e6 < c300     (B2 7.8e11, dF 2^17, k 4)
+  $ ./ecm -gpu 110e6 < c300                       (B2 1.6e12, dF 2^18, k 2)
+
+Choice of B1 (ECM has no default B1).  On this GPU path stage 1 is cheap
+relative to the probability it buys, and stage 2 at the large dF the GPU
+affords is cheap per unit of B2, so a factor of a given size is found
+fastest with a B1 about 1.5 to 2.6 times the usual one; with the default
+B2 rule above there is no need to give B2:
+
+  target factor   usual B1      recommended          measured gain,
+  digits          (GMP-ECM)     ecm -gpu B1          155-300 digits
+  40              3e6           7.8e6                +4.1%
+  45              11e6          2.4e7                +3.5%
+  50              43e6          6e7                  +3.6%
+  55              110e6         1.7e8                +3.1%
+  60              260e6         4.4e8                +4.5%
+  65              850e6         850e6 (keep)         -
+
+(gain in factors per hour of "ecm -gpu B1" at the recommended B1 over
+the usual B1 with GMP-ECM's default B2, -param 4, measured in the same
+session on 155/200/250/300-digit inputs, +3.6% weighted; +2.4..+8.2%,
++5.2% weighted, at 60-100 digits.)  The probability side of these
+figures is GMP-ECM's own model (rho.c, with the -param 4 smoothness
+constant 1.268 measured here); the time side was measured on one RTX 3070
+with 8 GB, so another GPU may want other values.  The 60-digit point
+uses dF = 2^19; at 65 digits (850e6) the rule takes 2 blocks of dF =
+2^20 on 155-270-digit inputs, which fit 8 GB with the twisted transforms
+(gpu_dev/PERF_LOG.md, entry J), and more blocks of 2^19 at 300 digits
+(2^20 needs about 8 GB per curve there); a larger B1 for 65 digits was
+not studied, so the usual B1 is kept there (2^20 k 2 measured +3.6-4.6%
+over the 2^19 k 7-8 that the rule took before dF 2^20 fitted, entry
+K).  The t4 study behind the table
+(gpu_dev/PERF_LOG.md, entry I) suggested B2 = 2.34e10, 9.6e10, 5.8e11,
+2.38e12, 9.5e12 for these B1; the default rule gives the same dF, and 2
+blocks instead of 3 at 50 digits on inputs below about 230 digits and at
+55-60 digits on 155-digit inputs (within 0.3% of each other by the
+model), 3 instead of 2 at 45 digits above about 230 digits (+0.2-0.4%
+measured).
 
 You can save the end of step 1 with "-save" and resume it later, on the GPU
 too:
@@ -115,7 +308,7 @@ too:
   $ ./ecm -gpu -resume saved.txt 1e4 1e6
 
 With "-gpu", consecutive lines for the same number that are ECM with
-"-param 3" and the same B1done are resumed together as one GPU batch (their
+the same "-param" (1, 2, 3 or 4) and the same B1done are resumed together as one GPU batch (their
 sigmas need not be consecutive; "-gpucurves n" caps the batch size).  If B1 is
 larger than the saved B1done, step 1 is continued on the GPU from B1done to
 B1 (giving exactly the residue a run from scratch to B1 would), then step 2
@@ -136,9 +329,8 @@ Moreover, you can use GMP-ECM option "-v" (verbose) to see the properties of the
 GPU on which the code is run.
 
 The option "-gpucurves n" forces GMP-ECM to compute n curves in parallel on the
-GPU. By default, the number of curves is choose to fill completly the GPU. The
-number of curves must be a multiple of the number of curves by multiprocessors
-(which depend on the GPU) or else it would be rounded to the next multiple.
+GPU. By default, the number of curves is chosen to fill the GPU. A given
+number of curves is rounded up to a multiple of 32.
 
 Inputs of any size up to 262140 bits run without recompiling.  Up to 98300
 bits, numbers are held as n 32-bit limbs spread over TPI threads per curve

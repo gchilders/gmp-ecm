@@ -58,6 +58,9 @@ size_t gpu_roots_max_bits (void);
    schoolbook and NTT backends' for N), and the fixed scratch of the NTT
    backend in bytes (0 if it cannot be used) */
 size_t gpu_roots_words (const mpz_t N);
+/* the same, at most the largest kernel shape that gpu_roots_create may
+   choose (tighter) */
+size_t gpu_roots_shape_words (const mpz_t N);
 size_t gpu_roots_scratch_bytes (const mpz_t N);
 
 /* For N, the kernel shape (TPI, L; 0, 0 to choose one), GMP-ECM's root
@@ -98,5 +101,11 @@ void gpu_roots_tree (void *ctx, uint32_t *out, const uint32_t *in,
    the children's coefficients in TREE, into OUT (see gpu_poly_tpeval). */
 void gpu_roots_mp (void *ctx, uint32_t *out, const uint32_t *tv,
                    const uint32_t *tree, size_t count, size_t half);
+
+/* The largest degree (tree: node degree D, evaluation: HALF) whose levels
+   are faster in Z/N with G's kernels than through RNS (measured on an RTX
+   3070 at 100-300 digits, dF 2^14 .. 2^16): 64 or 32 with the lazy solo
+   kernels, else 16. */
+size_t gpu_roots_zn_max (const gpu_roots *G);
 
 #endif /* _GPU_ROOTS_H */

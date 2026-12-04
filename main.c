@@ -97,7 +97,9 @@ usage (void)
     printf ("\nOptions:\n");
     printf ("  -x0 x        use x as initial point\n"); 
     printf ("  -y0 y        use y as initial point (Weierstrass form)\n"); 
-    printf ("  -param i     which parametrization should be used [ecm]\n");
+    printf ("  -param i     which parametrization should be used [ecm]\n"
+            "               (4: twisted Edwards curves with torsion Z/6, see\n"
+            "               README.gpu)\n");
     printf ("  -sigma s     use s as parameter to compute curve's coefficients"
           "\n               can use -sigma i:s to specify -param i at the same"
                                                               " time [ecm]\n");
@@ -144,7 +146,11 @@ usage (void)
 #endif
 #ifdef WITH_GPU
     printf ("  -gpu         Use the GPU for stage 1 and stage 2 (stage 2: the FFT\n"
-            "               continuation, GMP-ECM's default B2).\n");
+            "               continuation, the GPU's own default B2 and\n"
+            "               -dickson/-power; GMPECM_GPU_B2=cpu in the environment\n"
+            "               gives GMP-ECM's default B2).  Default -param 4 (Edwards\n"
+            "               curves); -param 2 where it cannot run, -param 3 above\n"
+            "               24572 bits (README.gpu).\n");
     printf ("  -gpubsgs     With -gpu, a baby-step giant-step stage 2 on the GPU\n"
             "               (default B2 = %d*B1).\n", GPU_STAGE2_DEFAULT_B2_FACTOR);
     printf ("  -cpustage2   With -gpu, do stage 2 on the CPU (FFT continuation).\n");
@@ -409,8 +415,8 @@ read_bound (mpz_t Bmin, mpz_t Bmax, char *arg, signed int default_bound)
 
 #ifdef WITH_GPU
 /* With -gpu, residues are resumed in batches: one GPU run per group of
-   consecutive save-file lines for the same number, all ECM with -param 3
-   and the same B1done.  On entry X and SIGMA are the first line's residue
+   consecutive save-file lines for the same number, all ECM with the same
+   -param PARAM (1, 2, 3 or 4) and the same B1done.  On entry X and SIGMA are the first line's residue
    and sigma; RAWN is that line's number as saved and N what remains to be
    factored.  Following lines are read while they match (at most MAXC in all,
    0 = no limit); the first one that does not is pushed back by seeking, so
@@ -420,7 +426,7 @@ read_bound (mpz_t Bmin, mpz_t Bmax, char *arg, signed int default_bound)
 static unsigned int
 gpu_resume_batch (FILE *fd, mpz_t x, mpz_t y, const mpz_t N,
                   const mpz_t rawN, const mpz_t sigma, double b1done,
-                  unsigned int maxc)
+                  int param, unsigned int maxc)
 {
   const size_t bits = mpz_sizeinbase (N, 2);
   unsigned int k = 1;
@@ -455,7 +461,7 @@ gpu_resume_batch (FILE *fd, mpz_t x, mpz_t y, const mpz_t N,
           fseek (fd, pos, SEEK_SET);   /* also clears end-of-file */
           break;
         }
-      if (method2 != ECM_ECM || param2 != ECM_PARAM_BATCH_32BITS_D ||
+      if (method2 != ECM_ECM || param2 != param ||
           b1_2 != b1done || mpz_cmp (n2.n, rawN) != 0 ||
           mpz_cmp_ui (s2, 2) < 0 || mpz_sizeinbase (s2, 2) > 32)
         {
@@ -1332,17 +1338,21 @@ main (int argc, char *argv[])
             {
               params->gpu = gpu_mode;
               if (method == ECM_ECM
-                  && params->param == ECM_PARAM_BATCH_32BITS_D
+                  && (params->param == ECM_PARAM_BATCH_32BITS_D
+                      || params->param == ECM_PARAM_BATCH_SQUARE
+                      || params->param == ECM_PARAM_BATCH_2
+                      || params->param == ECM_PARAM_EDWARDS_Z6)
                   && params->sigma_is_A == 0 && mpz_cmp_ui (sigma, 2) >= 0
                   && mpz_sizeinbase (sigma, 2) <= 32)
                 params->gpu_number_of_curves =
                   gpu_resume_batch (resumefile, x, y, n.n, resume_lastN,
-                                    sigma, params->B1done, gpucurves);
+                                    sigma, params->B1done, params->param,
+                                    gpucurves);
               else
                 {
                   if (verbose >= OUTPUT_NORMAL)
-                    printf ("Not an ECM -param %d residue: resuming it on "
-                            "the CPU\n", ECM_PARAM_BATCH_32BITS_D);
+                    printf ("Not an ECM -param 1, 2, 3 or 4 residue: resuming "
+                            "it on the CPU\n");
                   params->gpu = 0;
                 }
             }
@@ -1393,6 +1403,12 @@ main (int argc, char *argv[])
           /* the GPU code replaces a curve count of 0 by what fills the GPU
              for this number, which depends on its size: ask again */
           params->gpu_number_of_curves = gpucurves;
+#ifdef WITH_GPU
+          /* and the parametrization: the GPU code writes back the one it
+             chose for the default, which depends on the size of n */
+          if (use_gpu)
+            params->param = param;
+#endif
 
             /* "blank" lines, or lines that could not be parsed correctly 
                will leave a 1 in this value */
@@ -1504,6 +1520,7 @@ main (int argc, char *argv[])
         }
       else if (param != ECM_PARAM_DEFAULT && !IS_BATCH_MODE (param) 
                && param != ECM_PARAM_SUYAMA && param != ECM_PARAM_WEIERSTRASS
+               && param != ECM_PARAM_EDWARDS_Z6
                && param != ECM_PARAM_HESSIAN
 	       && param != ECM_PARAM_TWISTED_HESSIAN)
         {

@@ -80,11 +80,155 @@ checkcode $? 14
 echo "2^349-1" | $ECM -sigma 3:279 587 0
 checkcode $? 6
 
-# test default param
-echo "2^349-1" | $ECM 587 0
+# test default param: -param 4 on the GPU, without a "GPU: using" message
+# (a random sigma: some of the 32 curves may find 2^349-1's 41-bit factor,
+# exit code 6)
+echo "2^349-1" | $ECM 587 0 > test.gpuecm.out
+rc=$?
+if [ $rc != 0 ] && [ $rc != 6 ] || ! grep -q "sigma=4:" test.gpuecm.out \
+   || grep -q "GPU: using" test.gpuecm.out
+then
+  echo "############### ERROR ###############"
+  echo "Expected -param 4 curves by default"
+  exit 1
+fi
+rm -f test.gpuecm.out
 
-# test param=1
-echo "2^349-1" | $ECM -param 1 587 0
+# a forced Montgomery ladder shape (GMPECM_GPU_KERNEL), or an Edwards shape
+# that does not exist (GMPECM_EDW_KERNEL): the default is -param 2, with a
+# message
+for env in GMPECM_GPU_KERNEL=1:12 GMPECM_EDW_KERNEL=1:3
+do
+  echo "2^349-1" | env $env $ECM 587 0 > test.gpuecm.out
+  rc=$?
+  if [ $rc != 0 ] && [ $rc != 6 ] || ! grep -q "sigma=2:" test.gpuecm.out \
+     || ! grep -q "GPU: using -param 2 (" test.gpuecm.out
+  then
+    echo "############### ERROR ###############"
+    echo "Expected the default to fall back to -param 2 with $env"
+    exit 1
+  fi
+done
+rm -f test.gpuecm.out
+
+# test param=1, param=2 and param=3 given explicitly, and that param=0 is
+# refused
+for p in 2 3
+do
+  echo "2^349-1" | $ECM -param $p 587 0 > test.gpuecm.out
+  rc=$?
+  if [ $rc != 0 ] && [ $rc != 6 ] || ! grep -q "sigma=$p:" test.gpuecm.out \
+     || grep -q "GPU: using" test.gpuecm.out
+  then
+    echo "############### ERROR ###############"
+    echo "Expected -param $p curves with -param $p"
+    exit 1
+  fi
+done
+rm -f test.gpuecm.out
+echo "2^349-1" | $ECM -sigma 1:1000 587 0
+checkcode $? 0
+echo "2^349-1" | $ECM -sigma 2:1000 587 0
+checkcode $? 0
+echo "2^349-1" | $ECM -param 0 587 0
+checkcode $? 1
+
+# -param 4 (twisted Edwards curves with torsion Z/6, the default): stage 1 on the
+# GPU in Edwards form; its residues (Montgomery x) equal the CPU's, which
+# runs -param 4 as Montgomery curves
+# (a random sigma: some of its 32 curves may find 2^349-1's factor)
+echo "2^349-1" | $ECM -param 4 587 0 > test.gpuecm.out
+rc=$?
+if [ $rc != 0 ] && [ $rc != 6 ] || ! grep -q "sigma=4:" test.gpuecm.out
+then
+  echo "############### ERROR ###############"
+  echo "Expected -param 4 curves with -param 4"
+  exit 1
+fi
+rm -f test.gpuecm.out test.gpu10.save test.gpu11.save
+echo "(2^127-1)*(2^521-1)" | $ECM -sigma 4:5000 -save test.gpu10.save 1e4 0
+checkcode $? 0
+for s in 5000 5001 5031
+do
+  /bin/rm -f test.gpu11.save
+  echo "(2^127-1)*(2^521-1)" | $ECMnoGPU -sigma 4:$s -save test.gpu11.save 1e4 0 > /dev/null
+  checkcode $? 0
+  x=$(sed -n -e "s/.*SIGMA=$s;.*X=\(0x[0-9a-f]*\).*/\1/p" test.gpu11.save)
+  if [ -z "$x" ] || ! grep -q "SIGMA=$s;.*X=$x" test.gpu10.save
+  then
+    echo "############### ERROR ###############"
+    echo "-param 4 GPU residue for sigma $s differs from the CPU's"
+    exit 1
+  fi
+done
+# a -param 4 save resumed on the GPU (stage 1 continued from 1000 to 1e4)
+# gives the residues of a run from scratch
+echo "(2^127-1)*(2^521-1)" | $ECM -sigma 4:5000 -save test.gpu12.save 1e3 0
+checkcode $? 0
+$ECM -resume test.gpu12.save -save test.gpu13.save 1e4 0
+checkcode $? 0
+grep -o 'X=0x[0-9a-f]*' test.gpu10.save > test.gpu10.x
+grep -o 'X=0x[0-9a-f]*' test.gpu13.save > test.gpu13.x
+if [ $(grep -c 'PARAM=4;' test.gpu13.save) != 32 ] || ! cmp -s test.gpu10.x test.gpu13.x
+then
+  echo "############### ERROR ###############"
+  echo "Resumed -param 4 GPU residues differ from a run from scratch"
+  exit 1
+fi
+/bin/rm -f test.gpu10.save test.gpu11.save test.gpu12.save test.gpu13.save \
+           test.gpu10.x test.gpu13.x
+# special-form inputs (N divides 2^n-1 or 2^n+1): the -param 4 stage 1 runs
+# modulo 2^n-1 / 2^n+1 where that is faster (always at these sizes, or
+# forced with -base2); -nobase2 runs the generic arithmetic; the residues
+# are the same, and the CPU's
+for n in "(2^1019+1)/3" "(2^512+1)/2424833" "(2^542-1)/74398521534177"
+do
+  /bin/rm -f test.gpu14.save test.gpu15.save test.gpu16.save
+  echo "$n" | $ECM -v -sigma 4:1000 -save test.gpu14.save 1e4 0 > test.gpuecm.out
+  checkcode $? 0
+  if ! grep -q "GPU: Edwards stage 1, [0-9]*-bit arithmetic modulo 2^" test.gpuecm.out
+  then
+    echo "############### ERROR ###############"
+    echo "Expected the special-form arithmetic for $n"
+    exit 1
+  fi
+  echo "$n" | $ECM -v -nobase2 -sigma 4:1000 -save test.gpu15.save 1e4 0 > test.gpuecm.out
+  checkcode $? 0
+  grep -o 'SIGMA=[0-9]*;.*X=0x[0-9a-f]*' test.gpu14.save | sed 's/;.*X=/ X=/' > test.gpu14.x
+  grep -o 'SIGMA=[0-9]*;.*X=0x[0-9a-f]*' test.gpu15.save | sed 's/;.*X=/ X=/' > test.gpu15.x
+  if grep -q "arithmetic modulo 2^" test.gpuecm.out \
+     || [ $(wc -l < test.gpu14.x) != 32 ] || ! cmp -s test.gpu14.x test.gpu15.x
+  then
+    echo "############### ERROR ###############"
+    echo "-nobase2 (generic arithmetic) differs from the special form for $n"
+    exit 1
+  fi
+  echo "$n" | $ECMnoGPU -sigma 4:1031 -save test.gpu16.save 1e4 0 > /dev/null
+  checkcode $? 0
+  x=$(sed -n -e "s/.*SIGMA=1031;.*X=\(0x[0-9a-f]*\).*/\1/p" test.gpu16.save)
+  if [ -z "$x" ] || ! grep -q "SIGMA=1031;.*X=$x" test.gpu14.save
+  then
+    echo "############### ERROR ###############"
+    echo "Special-form GPU residue differs from the CPU's for $n"
+    exit 1
+  fi
+done
+# -base2 forces it
+/bin/rm -f test.gpu15.save
+echo "(2^542-1)/74398521534177" | $ECM -v -base2 -542 -sigma 4:1000 -save test.gpu15.save 1e4 0 > test.gpuecm.out
+checkcode $? 0
+grep -o 'SIGMA=[0-9]*;.*X=0x[0-9a-f]*' test.gpu15.save | sed 's/;.*X=/ X=/' > test.gpu15.x
+if ! grep -q "GPU: stage 1 modulo 2^542-1 (special-form arithmetic, forced by -base2)" test.gpuecm.out \
+   || ! cmp -s test.gpu14.x test.gpu15.x
+then
+  echo "############### ERROR ###############"
+  echo "Expected the forced special-form arithmetic with -base2 -542"
+  exit 1
+fi
+/bin/rm -f test.gpu14.save test.gpu15.save test.gpu16.save test.gpuecm.out \
+           test.gpu14.x test.gpu15.x
+# an explicit -param 4 that cannot take an input is an error, not a fallback
+echo "2^24611-1" | $ECM -param 4 4 0
 checkcode $? 1
 
 # test -redc (should give a warning)
@@ -108,6 +252,32 @@ checkcode $? 0
 # kernels); 17 divides it
 echo "2^24572+1" | $ECM -sigma 3:92 4 0
 checkcode $? 6
+
+# the default -param 4 and -param 2 have kernels up to 24572 bits only:
+# above, the default is -param 3 (with a message), an explicit -param 4 or
+# -param 2 is an error.  At 24571 bits the default is still -param 4.
+echo "2^24572+1" | $ECM 4 0 > test.gpuecm.out
+if [ $? = 1 ] || ! grep -q "using -param 3" test.gpuecm.out \
+   || ! grep -q "sigma=3:" test.gpuecm.out
+then
+  echo "############### ERROR ###############"
+  echo "Expected the default to fall back to -param 3 above 24572 bits"
+  exit 1
+fi
+rm -f test.gpuecm.out
+echo "2^24572+1" | $ECM -param 2 4 0
+checkcode $? 1
+echo "2^24572+1" | $ECM -param 4 4 0
+checkcode $? 1
+echo "2^24571-1" | $ECM 4 0 > test.gpuecm.out
+if [ $? = 1 ] || ! grep -q "sigma=4:" test.gpuecm.out \
+   || grep -q "GPU: using" test.gpuecm.out
+then
+  echo "############### ERROR ###############"
+  echo "Expected the default -param 4 at 24571 bits"
+  exit 1
+fi
+rm -f test.gpuecm.out
 
 # 2^262140+1 has 262141 bits: too large (exit code 1)
 echo "2^262140+1" | $ECM -sigma 3:92 4 0
@@ -173,17 +343,69 @@ checkfactorcount test.gpuecm.out 0 3 1
 rm -f test.gpuecm.out
 
 # and computes GMP-ECM's numbers: the same "Product of G(f_i)" for every
-# curve as the CPU's stage 2 (a 300-bit semiprime p q)
+# curve as the CPU's stage 2 (a 300-bit semiprime p q), with the GPU's
+# default Brent-Suyama polynomial and B2 (given to the CPU run as they were
+# printed: the S, B2 and -k k), and with the CPU's S and default B2 (the
+# GPU run given that S and GMPECM_GPU_B2=cpu, which keeps GMP-ECM's default
+# B2), for -param 2, 3 and 4.  The GPU's default B2 (its own rule,
+# gpu_dev/PERF_LOG.md entry I) is checked against the expected value.
 N300=1173661076830816293051206570571444274752685904788085517064150791038394170421547544691602351
-echo $N300 | $ECM -gpupoly -sigma 3:1000 -v -v -v 20000 | grep "Product of G" > test.gpuecm.p1
-echo $N300 | $ECM -cpustage2 -sigma 3:1000 -v -v -v -v 20000 | grep "Product of G" > test.gpuecm.p2
-if [ $(grep -c . test.gpuecm.p1) != 32 ] || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
+sflag () {
+  sed -n -e 's/.*Using B1=.*polynomial x^\([0-9]*\).*/-power \1/p' \
+         -e 's/.*Using B1=.*polynomial Dickson(\([0-9]*\)).*/-dickson \1/p' $1
+}
+b2of () {
+  sed -n -e 's/.*Using B1=[0-9-]*, B2=\([0-9]*\),.*/\1/p' $1 | head -n 1
+}
+kof () {
+  sed -n -e 's/.*dF=[0-9]*, k=\([0-9]*\),.*/\1/p' $1 | head -n 1
+}
+for B1 in 20000 1500000
+do
+  case $B1 in
+    20000) B2exp=1882662 ;;
+    1500000) B2exp=1426643410 ;;
+  esac
+  for param in 2 3 4
+  do
+    echo $N300 | $ECM -gpupoly -sigma $param:1000 -v -v -v $B1 > test.gpuecm.o1
+    S=$(sflag test.gpuecm.o1)
+    B2=$(b2of test.gpuecm.o1)
+    K=$(kof test.gpuecm.o1)
+    echo $N300 | $ECM -cpustage2 -sigma $param:1000 $S -k $K -v -v -v -v $B1 $B2 > test.gpuecm.o2
+    S2=$(sflag test.gpuecm.o2)
+    echo $N300 | $ECM -cpustage2 -sigma $param:1000 -v -v -v -v $B1 > test.gpuecm.o3
+    S3=$(sflag test.gpuecm.o3)
+    echo $N300 | GMPECM_GPU_B2=cpu $ECM -gpupoly -sigma $param:1000 $S3 -v -v -v $B1 > test.gpuecm.o4
+    for p in 1 2 3 4
+    do
+      grep "Product of G" test.gpuecm.o$p > test.gpuecm.p$p
+    done
+    if [ -z "$S" ] || [ "$S" != "$S2" ] || [ -z "$S3" ] \
+       || [ "$B2" != "$B2exp" ] || [ "$(b2of test.gpuecm.o2)" != "$B2" ] \
+       || [ "$(b2of test.gpuecm.o4)" != "$(b2of test.gpuecm.o3)" ] \
+       || [ $(grep -c . test.gpuecm.p1) != 32 ] \
+       || ! cmp -s test.gpuecm.p1 test.gpuecm.p2 \
+       || [ $(grep -c . test.gpuecm.p3) != 32 ] \
+       || ! cmp -s test.gpuecm.p3 test.gpuecm.p4
+    then
+      echo "############### ERROR ###############"
+      echo "GPU polynomial stage 2 values differ from the CPU's (B1=$B1, -param $param, GPU's S '$S' B2 '$B2' (expected $B2exp) k '$K', CPU's S '$S3')"
+      exit 1
+    fi
+  done
+done
+# with -k given the GPU keeps GMP-ECM's default B2 (here the end of 2
+# blocks of dF=512), as with GMPECM_GPU_B2=cpu (3804582, checked above)
+echo $N300 | $ECM -k 2 -v 20000 > test.gpuecm.o1
+if [ "$(b2of test.gpuecm.o1)" != 5026572 ] || [ "$(kof test.gpuecm.o1)" != 2 ]
 then
   echo "############### ERROR ###############"
-  echo "GPU polynomial stage 2 values differ from the CPU's"
+  echo "-k 2 did not keep GMP-ECM's default B2 (B2 '$(b2of test.gpuecm.o1)')"
   exit 1
 fi
-rm -f test.gpuecm.p1 test.gpuecm.p2
+rm -f test.gpuecm.o1 test.gpuecm.o2 test.gpuecm.o3 test.gpuecm.o4 \
+      test.gpuecm.p1 test.gpuecm.p2 test.gpuecm.p3 test.gpuecm.p4
 
 # test -v option
 $ECM -v 1e3 < ${GMPECM_DATADIR}/c155
@@ -276,6 +498,37 @@ do
 done
 /bin/rm -f test.gpu1.save test.gpu2.save test.gpu3.save test.gpu4.save \
            test.gpu5.save test.gpu1.x test.gpu3.x
+
+# The same with the default parametrization (-param 4, a random first
+# sigma): PARAM=4 save lines, resumed on the GPU as one batch, give the
+# residues of a run from scratch with -sigma 4:S; so do the first three
+# lines resumed on the CPU
+echo "(2^521-1)*(2^607-1)" | $ECM -save test.gpu7.save 1e3 0
+checkcode $? 0
+S=$(sed -n -e 's/.*SIGMA=\([0-9]*\);.*/\1/p' test.gpu7.save | head -n 1)
+$ECM -resume test.gpu7.save -save test.gpu8.save 1e4 0
+checkcode $? 0
+echo "(2^521-1)*(2^607-1)" | $ECM -sigma 4:$S -save test.gpu9.save 1e4 0
+checkcode $? 0
+head -n 3 test.gpu7.save > test.gpu14.save
+$ECMnoGPU -resume test.gpu14.save -save test.gpu15.save 1e4 0 > /dev/null
+checkcode $? 0
+grep -o 'X=0x[0-9a-f]*' test.gpu8.save > test.gpu8.x
+grep -o 'X=0x[0-9a-f]*' test.gpu9.save > test.gpu9.x
+grep -o 'X=0x[0-9a-f]*' test.gpu15.save > test.gpu15.x
+head -n 3 test.gpu9.x > test.gpu9.x3
+if [ -z "$S" ] || [ $(grep -c 'PARAM=4;' test.gpu7.save) != 32 ] \
+   || [ $(grep -c 'PARAM=4;' test.gpu8.save) != 32 ] \
+   || [ $(grep -c . test.gpu8.x) != 32 ] || ! cmp -s test.gpu8.x test.gpu9.x \
+   || [ $(grep -c 'PARAM=4;' test.gpu15.save) != 3 ] \
+   || ! cmp -s test.gpu15.x test.gpu9.x3
+then
+  echo "############### ERROR ###############"
+  echo "Default (-param 4) save and GPU / CPU resume differ from a run from scratch"
+  exit 1
+fi
+/bin/rm -f test.gpu7.save test.gpu8.save test.gpu9.save test.gpu8.x test.gpu9.x \
+           test.gpu14.save test.gpu15.save test.gpu15.x test.gpu9.x3
 
 # Resumed into GPU stage 2 (after continuing stage 1 from 1000 to 4000):
 # the same three curves as a run from scratch find 2^40-87

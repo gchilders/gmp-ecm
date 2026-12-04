@@ -34,7 +34,8 @@ extern "C" {
 #define GPU_STAGE2_DEFAULT_B2_FACTOR 100
 
 /* Stage 2 for CURVES curves (sigma, sigma+1, ..., or sigmas[i] when SIGMAS
-   is not NULL, as for a resumed batch) whose stage 1 residues
+   is not NULL, as for a resumed batch; for -param 1 and 2 (PARAM), A24S[i]
+   is curve i's a24 = (A+2)/4, else NULL) whose stage 1 residues
    x = X/Z are in xs[].  For each curve where a factor is found, xs[i] is
    replaced by it and array_found[i] set.  CONFIG is from
    gpu_ecm_stage1_plan. */
@@ -45,8 +46,8 @@ int gpu_ecm_stage2_supported (int config);
 int gpu_ecm_stage2 (mpz_t *xs, int *array_found, const mpz_t N,
                     const mpz_t B2min, const mpz_t B2,
                     uint32_t curves, uint32_t sigma,
-                    const uint32_t *sigmas, int config,
-                    float *gputime, int verbose);
+                    const uint32_t *sigmas, const mpz_t *a24s, int param,
+                    int config, float *gputime, int verbose);
 
 #ifdef __cplusplus
 }
