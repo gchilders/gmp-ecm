@@ -55,6 +55,8 @@ struct gpu_rns;
    anything below 2^(32 NL). */
 gpu_rns *gpu_rns_create (const mpz_t N, int lg_want, int below_2n = 0);
 void gpu_rns_destroy (gpu_rns *R);
+/* the K gpu_rns_create would pick (host only, no GPU needed) */
+int gpu_rns_lg_for (const mpz_t N, int lg_want, int below_2n = 0);
 
 int gpu_rns_primes (const gpu_rns *R);   /* P */
 int gpu_rns_lg (const gpu_rns *R);       /* K: longest transform 2^K */

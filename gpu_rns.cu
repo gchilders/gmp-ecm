@@ -1435,6 +1435,58 @@ to_limbs (uint32_t *w, int n, const mpz_t a)
   mpz_export (w, &cnt, -1, sizeof (uint32_t), 0, 0, a);
 }
 
+/* The primes for N (NL limbs) and transforms up to 2^LG_WANT: the largest
+   K <= LG_WANT with enough of them, M = prod p > 2^(K+1) Bn^2 with the
+   inputs below Bn: a convolution value is then below 2^K Bn^2 < M / 2, what
+   the CRT's alpha needs (see the top).  P and PM (their product) are set;
+   returns K. */
+static int
+rns_primes (const mpz_t N, int nl, int lg_want, int below_2n,
+            std::vector<uint32_t> &p, mpz_t Pm)
+{
+  mpz_t T, Bn;
+  mpz_inits (T, Bn, NULL);
+  if (below_2n)
+    mpz_mul_2exp (Bn, N, 1);
+  else
+    mpz_setbit (Bn, 32 * (size_t) nl);
+  int K;
+  for (K = lg_want; K >= 1; K--)
+    {
+      p.clear ();
+      mpz_set_ui (Pm, 1);
+      mpz_mul (T, Bn, Bn);
+      mpz_mul_2exp (T, T, K + 1);
+      bool enough = false;
+      for (uint32_t c = (RNS_PLIM - 2) >> K; c >= 1 && !enough; c--)
+        {
+          const uint32_t q = (c << K) | 1;
+          if (q >= RNS_PLIM || !is_prime32 (q))
+            continue;
+          p.push_back (q);
+          mpz_mul_ui (Pm, Pm, q);
+          enough = mpz_cmp (Pm, T) > 0;
+        }
+      if (enough)
+        break;
+    }
+  mpz_clears (T, Bn, NULL);
+  return K;
+}
+
+/* the K gpu_rns_create (N, LG_WANT, BELOW_2N) would pick, without a GPU */
+int
+gpu_rns_lg_for (const mpz_t N, int lg_want, int below_2n)
+{
+  std::vector<uint32_t> p;
+  mpz_t Pm;
+  mpz_init (Pm);
+  int K = rns_primes (N, (int) ((mpz_sizeinbase (N, 2) + 4 + 31) / 32),
+                      lg_want, below_2n, p, Pm);
+  mpz_clear (Pm);
+  return K;
+}
+
 gpu_rns *
 gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
 {
@@ -1444,35 +1496,10 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   R->d_tmp = NULL;
   R->tmp_words = 0;
 
-  /* the primes: the largest K <= lg_want with enough of them, M = prod p
-     > 2^(K+1) Bn^2 with the inputs below Bn: a convolution value is then
-     below 2^K Bn^2 < M / 2, what the CRT's alpha needs (see the top) */
-  mpz_t Pm, T, Bn;
-  mpz_inits (Pm, T, Bn, NULL);
-  if (below_2n)
-    mpz_mul_2exp (Bn, N, 1);
-  else
-    mpz_setbit (Bn, 32 * (size_t) R->nl);
-  int K;
-  for (K = lg_want; K >= 1; K--)
-    {
-      R->p.clear ();
-      mpz_set_ui (Pm, 1);
-      mpz_mul (T, Bn, Bn);
-      mpz_mul_2exp (T, T, K + 1);
-      bool enough = false;
-      for (uint32_t c = (RNS_PLIM - 2) >> K; c >= 1 && !enough; c--)
-        {
-          const uint32_t p = (c << K) | 1;
-          if (p >= RNS_PLIM || !is_prime32 (p))
-            continue;
-          R->p.push_back (p);
-          mpz_mul_ui (Pm, Pm, p);
-          enough = mpz_cmp (Pm, T) > 0;
-        }
-      if (enough)
-        break;
-    }
+  /* the primes (see rns_primes) */
+  mpz_t Pm;
+  mpz_init (Pm);
+  int K = rns_primes (N, R->nl, lg_want, below_2n, R->p, Pm);
   assert (K >= 1);
   R->K = K;
   R->P = (int) R->p.size ();
@@ -1598,7 +1625,7 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
       inv *= 2 - n0 * inv;
     R->ninv = 0 - inv;
   }
-  mpz_clears (Mi, t, R64, Pm, T, Bn, NULL);
+  mpz_clears (Mi, t, R64, Pm, NULL);
 
   R->d_p = upload (R, R->p);
   R->d_pinv = upload (R, pinv);

@@ -93,6 +93,16 @@ for inputs up to 98300 bits.  It always uses the parameters of GMP-ECM's NTT
 step 2 (dF a power of 2), lowered if needed to fit the GPU memory; to compare
 with the CPU above 1920 bits, give the CPU run "-ntt".
 
+For B1 >= 1e6 (or B1 >= 1e5 when N has at most 1000 bits), step 2 on the
+GPU is EDS-BGS instead (see "9b. EDS-BGS stage 2" in README; gpu_eds.cu), if
+the GPU can hold it for these curves: N up to 8192 bits, B2 up to a little
+above the default for B1 = 1e8, and enough memory.  It has no Brent-Suyama
+extension and covers [B2min, B2] as given (default B2 as above).  On a T4 it
+found factors 5% to 43% faster than the FFT continuation there, from 512 to
+8000 bits (gpu_dev/eds_plan.md, E6).  "-noeds" (or "-gpupoly") keeps the FFT
+continuation; "-eds" asks for EDS-BGS at any B1 (on the CPU, curve by curve,
+where the GPU cannot run it).
+
 Above 98300 bits, or without enough GPU memory, step 2 is a baby-step
 giant-step prime continuation on the GPU instead; "-gpubsgs" asks for it at
 any size.  It covers exactly the primes in [B2min, B2], at a cost linear in

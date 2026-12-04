@@ -766,12 +766,15 @@ by "shifts" that each cost one NTT convolution, so that stage 2 costs
 O(phi(D)) multiplications plus a few convolutions instead of product trees.
 There is no Brent-Suyama extension (it is a degree-1 stage 2, like
 "-power 1"); the -v success probabilities are printed for that degree.
-The default stage 2 is unchanged when -eds is not given.  With -gpu, -eds
-runs stage 1 on the GPU and EDS-BGS stage 2 on the CPU, one curve of the
-batch at a time (there is no GPU EDS-BGS stage 2 yet).
+The default stage 2 on the CPU is unchanged when -eds is not given.  With
+-gpu, -eds runs EDS-BGS stage 2 on the GPU too (gpu_eds.cu; on the CPU, one
+curve at a time, where the GPU cannot run it), and it is the default GPU
+stage 2 for B1 >= 1e6, or B1 >= 1e5 when N has at most 1000 bits; -noeds
+keeps the polynomial one (see README.gpu).
 
   -eds        EDS-BGS stage 2, D and NTT lengths chosen by a cost model
   -edsD d     same with D = d (d = 2 * odd squarefree number, e.g. 510510)
+  -noeds      with -gpu, never EDS-BGS (the polynomial GPU stage 2)
   -maxmem m   is respected by the automatic choice of D
 
 Every unit of [B2min, B2] is covered (both ends included: the giant-step

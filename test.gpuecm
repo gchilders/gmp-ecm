@@ -237,6 +237,38 @@ then
 fi
 rm -f test.gpuecm.out
 
+# the default with -gpu (B1 >= 1e5 for N up to 1000 bits): the EDS-BGS
+# stage 2, with the same products as -eds; -noeds and a GPU that cannot
+# hold it (here: no memory left for a batch) keep the polynomial one
+echo $N300 | $ECM -sigma 3:1000 -v -v -v -v 1e5 2e6 > test.gpuecm.out
+grep "EDS product" test.gpuecm.out > test.gpuecm.p1
+echo $N300 | $ECM -eds -sigma 3:1000 -v -v -v -v 1e5 2e6 | grep "EDS product" > test.gpuecm.p2
+if ! grep -q "GPU: EDS-BGS stage 2 (-noeds" test.gpuecm.out \
+   || [ $(grep -c . test.gpuecm.p1) != 32 ] || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
+then
+  echo "############### ERROR ###############"
+  echo "expected the EDS-BGS stage 2 by default, as with -eds"
+  exit 1
+fi
+rm -f test.gpuecm.out test.gpuecm.p1 test.gpuecm.p2
+for opt in -noeds -gpupoly GMPECM_EDS_CONV_MB=1000000
+do
+  case $opt in
+    -*) echo $N300 | $ECM $opt -sigma 3:1000 -v 1e5 2e6 > test.gpuecm.out ;;
+    *) echo $N300 | env $opt $ECM -sigma 3:1000 -v 1e5 2e6 > test.gpuecm.out ;;
+  esac
+  checkcode $? 0
+  if grep -q "EDS-BGS" test.gpuecm.out \
+     && ! grep -q "EDS-BGS does not fit this GPU" test.gpuecm.out \
+     || ! grep -q "Computing 32 Step 2 took" test.gpuecm.out
+  then
+    echo "############### ERROR ###############"
+    echo "expected the polynomial stage 2 with $opt"
+    exit 1
+  fi
+done
+rm -f test.gpuecm.out
+
 # test -v option
 $ECM -v 1e3 < ${GMPECM_DATADIR}/c155
 checkcode $? 0

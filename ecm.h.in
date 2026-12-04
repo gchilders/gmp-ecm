@@ -126,8 +126,10 @@ typedef struct
                           0 = no command, use default thresholds */
   /* added after gw_cl_flag so that the older fields keep their offsets
      (the struct still grows: libecm's version-info is 2:0:0) */
-  long eds;            /* ECM stage 2 by EDS-BGS (eds2.c): 0 = no (default),
-                          1 = yes with automatic D, > 1: yes with this D */
+  long eds;            /* ECM stage 2 by EDS-BGS (eds2.c): 0 = the default
+                          (no; with the GPU, yes where it is faster and fits),
+                          1 = yes with automatic D, > 1: yes with this D,
+                          -1 = never */
 } __ecm_param_struct;
 typedef __ecm_param_struct ecm_params[1];
 typedef __ecm_param_struct *ecm_params_ptr;

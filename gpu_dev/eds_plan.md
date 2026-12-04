@@ -331,7 +331,7 @@ product.
 | E3 | Shift as an RNS middle product | shift() outputs equal; covers lengths past one NTT prime limit (twisted transforms if we take them) |
 | E4 | Build + final shift end to end, `-gpu -eds` in cudawrapper.c, memory fitting | final products equal to CPU `-eds` for all curves at 300, 600, 1000, 2200, 4096, 16K bits; same factors; test.gpuecm cases (planted p in stage 2) |
 | E5 | Performance: batching, streams, block length l, D choice | measured below |
-| E6 | Default decision | criteria below |
+| E6 | Default decision | criteria below; done 2026-12-03 (default for B1 >= 1e6, or 1e5 up to 1000 bits) |
 
 ### E0 (2026-12-02)
 
@@ -634,6 +634,193 @@ Make `-eds` the `-gpu` default for a size range only if, there:
 
 Elsewhere the polynomial stage 2 stays the default (and BSGS above 98,300
 bits). `-noeds` (or `-gpupoly`) keeps the old path selectable.
+
+### E6 (2026-12-03, T4, jobs 522894-522897)
+
+Method:
+- **Hardware.** Turing T4s only (1590 MHz). The 4090, A10 and 1080 were
+  not tested.
+- **Expected time.** Expected time to a p-digit factor =
+  E(curves) × (t1 + t2).
+- **Expected curves.** E(curves) comes from ecm's own table, via
+  `gpu_dev/e6prob.c`:
+  - param 3;
+  - polynomial: dF, k and S as gpu_ecm picks them;
+  - EDS: S = 1, B2 as given.
+- **Stage 1 time t1.** Measured once per size at full curve count and
+  scaled linearly in B1.
+- **Stage 2 time t2.** Wall time per curve at B1 = 1000 (stage 2 does not
+  depend on B1), minus a run without stage 2 at the same curve count.
+- **Grid.**
+  - N = 512, 661, 1000, 2200, 4096 and 8000 bits.
+  - B1 = 1e5 to 1e8 (1e7 at most for 2200 and 4096 bits, 1e6 at most for
+    8000 bits).
+  - B2 = 0.3, 1, 3 and 10 × the default (1e8: 0.3, 1 and 3).
+- **Results.** Every run finished. EDS cannot run at B1 1e8 with 3 × the
+  default B2: phi is 264960, over the 262142 limit.
+
+Ratio of EDS time to polynomial time per factor (below 1, EDS is faster).
+Each cell shows two ratios:
+- first, at the default B2 for both;
+- then, each method at its best B2 from the grid.
+
+Digit targets per B1: p40 (1e5), p40 (1e6), p45 (1e7), p55 (1e8). The
+other targets in the same row give ratios within 0.02.
+
+| N (bits) | B1 1e5 | B1 1e6 | B1 1e7 | B1 1e8 |
+|---|---|---|---|---|
+| 512 | 0.84 / 0.97 | 0.79 / 0.90 | 0.66 / 0.78 | 0.57 / 0.82 |
+| 661 | 0.82 / 0.92 | 0.77 / 0.87 | 0.65 / 0.77 | 0.58 / 0.83 |
+| 1000 | 0.92 / 0.92 | 0.86 / 0.82 | 0.75 / 0.79 | 0.71 / 0.84 |
+| 2200 | 1.01 / 0.98 | 0.91 / 0.87 | 0.81 / 0.77 | - |
+| 4096 | 1.01 / 1.04 | 0.94 / 0.89 | 0.83 / 0.75 | - |
+| 8000 | 1.01 / 1.02 | 0.81 / 0.75 | - | - |
+
+Observations:
+- **Stage 2 per curve.** EDS stage 2 per curve against the polynomial one
+  (wall, at the default B2, measured with an explicit B2 = default):
+  - 1.0-1.3× at B1 1e5;
+  - 1.6-3× at 1e6;
+  - 3-5.6× at 1e8.
+- **Success per curve.** EDS has no Brent-Suyama extension, so at the same
+  B2 it needs 4-16% more curves. The polynomial stage 2 makes up some of
+  this because it rounds B2 up.
+- **Best B2.**
+  - Polynomial: 0.3× the default at small N, 1-3× at large N.
+  - EDS: 1× the default at small N, 3-10× at 1000 bits and up.
+- **Crossover.** EDS gains 8-25% at B1 ≥ 1e6 for every size. At B1 1e5 it
+  gains 8-16% only up to 1000 bits. From 2200 bits up, the two are tied
+  within ±4%; at 4096 bits with best B2, EDS is 4% slower.
+
+Caveats:
+- **Curve counts.** Stage 2 ran at 32-2048 curves, sized to about a minute
+  per run. A default run uses 640-10240 curves (5120 at 1000 bits), so
+  t2 per curve at full occupancy may differ for both methods.
+- **"Default B2" for the polynomial.** Its column passes B2 explicitly.
+  With an explicit B2, set_stage_2_params picks a different dF/k than with
+  no B2. For example, at B1 1e6 it uses dF 8192, k 2, B2 1.43e9 instead of
+  dF 4096, k 6, B2 1.05e9. The best-B2 column is the cleaner comparison.
+
+Against the criteria:
+1. **Speed.** Met, with EDS ≥ 5% better at every tested point, for:
+   - B1 ≥ 1e6 at all sizes up to 8000 bits;
+   - B1 1e5 up to 1000 bits.
+
+   Not met at B1 1e5 from 2200 bits up.
+2. **Fit.** Not met as the code stands:
+   - At the default B2, phi passes 262142 a little above B1 1e8. Above
+     that the CPU runs the whole of stage 2 ("cannot run on the GPU"),
+     where it should fall back to the polynomial GPU stage 2.
+   - The EDS kernels go to N ≈ 12280 bits (TPI 32 × L 12 words); E6 measured up to 8000.
+   - Memory on cards smaller than the T4 was not measured; E5 measured
+     about 160 MB per curve at B2 1e11 for c200.
+3. **Families.** Not met: sm75 only.
+
+Decision (2026-12-03, on the user's go-ahead after these numbers): EDS-BGS
+is the `-gpu` default where the speed criterion holds. Criterion 3 (GPU
+families) is still open, and is the thing to check before a release.
+
+The rule (gpu_ecm, cudawrapper.c):
+- **When.** EDS-BGS when `-eds`/`-noeds` is not given, the polynomial
+  stage 2 would otherwise run (`-gpu`, not `-gpubsgs` or `-cpustage2`), no
+  polynomial-only option is given (`-k`, `-power`, `-dickson`, `-treefile`,
+  a Fermat base; not `-no-ntt`, which main() also sets for large N and
+  which the GPU polynomial stage 2 ignores), N ≤ 8192 bits (measured to
+  8000; `-eds` runs to the kernels' ~12280), and B1 ≥ 1e6, or B1 ≥ 1e5 with N ≤ 1000 bits.
+  E6 measured nothing below B1 1e5, so small B1 keeps the polynomial
+  stage 2.
+- **Fit check.** Once the GPU is set up and before stage 1,
+  `gpu_eds_check` (gpu_eds.cu) takes eds_plan's D and l for the B2 and
+  checks:
+  - D and the size of N (the narrow kernels);
+  - phi against the longest transform that gpu_rns has primes for
+    (`gpu_rns_lg_for`, the same choice as gpu_rns_create);
+  - memory for batches of at least min(curves, 32).
+
+  If any check fails, the polynomial stage 2 runs (at -v: "GPU: polynomial
+  stage 2 (EDS-BGS does not fit this GPU here)"). gpu_eds_stage2 uses the
+  same sizing (`ed_fit`).
+- **Runtime failure.** If EDS still fails after the check (an allocation,
+  or an inversion that fails for no single curve), the curves go to the
+  CPU EDS-BGS stage 2, as with `-eds`.
+- **Options.**
+  - `-noeds` and `-gpupoly` set `ecm_params.eds = -1`: never EDS.
+    `factor.c` passes only eds > 0 to the CPU `ecm()`.
+  - `-eds` keeps its meaning: EDS at any B1, with the CPU fallback.
+
+Still to do:
+- Run test.gpuecm, test.eds and E4's equality on a 4090, an A10 and a 1080
+  (sm89, sm86, sm61), with a speed check at their batch sizes.
+- Check the default at more full curve counts against E6's reduced counts
+  (done for c155 at B1 1e6: 94.3 s vs 135.6 s with -noeds, stage 2 40.7 vs
+  81.8 s, job 522914).
+- Measure 8K-12K bits to extend the size cap.
+
+### Memory (2026-12-03, T4, job 522933)
+
+Speed and peak use against the middle-product reserve, GMPECM_EDS_CONV_MB
+(default 1024). ed_fit keeps 2 × that, plus 256 MB, out of the batch budget.
+
+| c200, B1 1e4 | conv MB | curves per batch | peak used | stage 2 time |
+|---|---|---|---|---|
+| B2 1e9, 10240 curves | 1024 | 517 | 12062 MB | 51.5 s |
+| | 512 | 569 | 12938 MB | 51.2 s |
+| | 256 | 594 | 13354 MB | 51.6 s |
+| | 128 | 607 | 13570 MB | 51.3 s |
+| B2 1e11, 1024 curves | 1024 | 63 | 11990 MB | 67.2 s |
+| | 256 | 73 | 13224 MB | 66.1 s |
+
+The reserve can shrink to 256 MB with no loss of speed, and gives +15%
+curves per batch on a 16 GB card. On an 8 GB card the batch budget would
+grow from 0.85 × 7.5 − 2.25 ≈ 4.1 GB to about 5.9 GB (+40%).
+
+A fit of the four 1e9 runs:
+- **Per curve:** about 20.8 MB, while ed_fit's model gives 19.4 MB (7% low).
+- **Middle products:** they use about 0.4 × conv, not 2 ×.
+- **Fixed cost:** about 0.9 GB (gpu_rns tables and the like).
+
+With a smaller reserve the model must be corrected first. The peak reached
+13.6 GB of 14.8 GB free.
+
+Implemented (jobs 522936, 522941/522942 and 522943):
+1. **ed_prog with inverses.** It inverts the P products q = num·den and
+   sets s = (num/q)·num and 1/s = (den/q)·den. This drops the copy T (2P)
+   and halves the inversion tree; the multiplication count is the same.
+2. **ed_final.** `tmp` lives only for the keep-copy. `ker` and `y` are
+   allocated per block, after the progression.
+3. **ed_inv's reused tree** was too small by up to log2 M numbers for an M
+   within that much of its capacity, so the tree kernel wrote past the end.
+   This bug was already there; the new P-sized inversions hit it with
+   `-edsD 210` (compute-sanitizer). The check is now M + 64 against the
+   capacity.
+4. **ed_fit.** The per-curve model is now nb·max(18 phi, 6(l + phi) + 2 phi)
+   + 4 Pe l, fitted to measured slopes: six configs, 300-8000 bits, phi 480
+   to 48384, l 2^11 to 2^17, all within 3%. The middle-product reserve
+   defaults to 256 MB (ED_CONV_MB) and is at least one curve's middle
+   product, since ed_mp takes at least one curve.
+
+Per-curve peak (MB), measured as the slope between forced batches of 16 and
+64:
+
+| config | before | after |
+|---|---|---|
+| c200, B2 1e9 (phi 5760, l 2^14) | about 20.8 | 15.2 |
+| c200, B2 1e11 (phi 48384, l 2^17) | about 160 | 121 |
+
+Full runs on a T4, -eds, before (job 522933, 1 GB reserve) and after (job
+522943):
+
+| run | curves per batch | peak used | stage 2 |
+|---|---|---|---|
+| c200, 1e9, 10240 curves | 517 → 778 | 12062 → 11958 MB | 51.5 → 47.9 s |
+| c200, 1e11, 1024 curves | 63 → 96 | 11990 → 11898 MB | 67.2 → 61.6 s |
+| 2200 bits, 1e9, 2560 curves | 159 → 240 | → 12092 MB | 32.1 → 28.5 ms per curve (E6: 608 curves) |
+| 8000 bits, 1e9, 640 curves | → 67 | → 12312 MB | 348 → 310 ms per curve (E6: 64 curves) |
+
+Every peak stayed within 1% of the estimate and at most 83% of the free
+memory. Larger batches make stage 2 7-11% faster. test.gpuecm and test.eds
+pass. The GPU products equal the CPU's at 300, 661, 2200 and 8000 bits,
+with the pool on and off.
 
 ## Order of work
 

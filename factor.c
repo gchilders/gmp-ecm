@@ -159,7 +159,7 @@ ecm_factor (mpz_t f, mpz_t n, double B1, ecm_params p0)
                        p->os, p->es, p->chkfilename, p->TreeFilename, p->maxmem,
                        p->stage1time, p->rng, p->stop_asap, p->batch_s,
                        &(p->batch_last_B1_used), p->gw_k, p->gw_b, p->gw_n,
-                       p->gw_c, p->gw_cl_flag, p->eds);
+                       p->gw_c, p->gw_cl_flag, p->eds > 0 ? p->eds : 0);
 #ifdef WITH_GPU
         }
       else

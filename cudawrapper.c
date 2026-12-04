@@ -194,7 +194,10 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   int gpu_config;             /* Kernel configuration from gpu_ecm_stage1_plan */
   int gpu_stage2;             /* Do stage 2 on the GPU too? */
   int gpu_poly;               /* ... with the polynomial continuation? */
-  int gpu_eds = 0;            /* ... by EDS-BGS (-eds)? */
+  int gpu_eds = 0;            /* ... by EDS-BGS (-eds, or the default)? */
+  int eds_auto = 0;           /* EDS-BGS by default, if it fits the GPU? */
+  long eds = params->eds > 0 ? params->eds : 0; /* EDS-BGS stage 2: D or 1 */
+  mpz_t B2eds;                /* its B2 (as given, or the default) */
   int stopped = 0;            /* stop_asap during the GPU EDS stage 2 */
   char *cpu_todo = NULL;      /* curves whose stage 2 runs on the CPU */
   mpz_t B2_parm;              /* B2 as given, or the GPU stage 2 default */
@@ -295,6 +298,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   mpz_init (tmp_A);
   mpz_init (B2);
   mpz_init (B2min);
+  mpz_init (B2eds);
 
   /* params->gpu == 3 (the default with -gpu): the polynomial stage 2 on
      the GPU, with GMP-ECM's own parameters (the power-of-2 dF of its NTT
@@ -306,11 +310,24 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   gpu_stage2 = (params->gpu == 1 || gpu_poly);
   /* -eds: stage 2 by EDS-BGS (eds2.c), on the GPU (gpu_eds.cu) unless
      -cpustage2; curves it cannot finish go to the CPU one */
-  if (params->eds)
+  if (params->eds > 0)
     {
       gpu_eds = (params->gpu != 2);
       gpu_poly = gpu_stage2 = 0;
     }
+  /* With -gpu and no -eds or -noeds (params->eds 0), EDS-BGS is the
+     default stage 2 where gpu_dev/eds_plan.md (E6) found it faster than
+     the polynomial one: B1 >= 1e6, or B1 >= 1e5 for N up to 1000 bits;
+     N up to 8192 bits (E6 measured up to 8000; -eds goes further).
+     It needs the GPU to hold it (checked once the GPU is set up); else,
+     and with the polynomial stage 2's own options, that one stays
+     (use_ntt is no such option: main() clears it for large N, and the GPU
+     polynomial stage 2 always takes the NTT parameters). */
+  eds_auto = gpu_poly && params->eds == 0 && Fermat == 0
+             && params->S == ECM_DEFAULT_S && k_parm == ECM_DEFAULT_K
+             && params->TreeFilename == NULL
+             && mpz_sizeinbase (n, 2) <= 8192
+             && (B1 >= 1e6 || (B1 >= 1e5 && mpz_sizeinbase (n, 2) <= 1000));
   mpz_init_set (B2_parm, params->B2);
   if (gpu_stage2 && !gpu_poly && !ECM_IS_DEFAULT_B2 (B2_parm)
       && mpz_sizeinbase (B2_parm, 2) > 62)
@@ -340,7 +357,9 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       mpz_clear (B2_parm);
       goto end_gpu_ecm;
     }
-  if (params->eds)
+  /* EDS-BGS's B2: as given, else the default (as with -eds) */
+  mpz_set (B2eds, ECM_IS_DEFAULT_B2 (B2_parm) ? B2 : B2_parm);
+  if (params->eds > 0)
     {
       /* as in ecm(): no Brent-Suyama extension, a given B2 is covered as
          given, and D and B2 are checked before stage 1 */
@@ -398,6 +417,28 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       goto end_gpu_ecm;
     }
   mutable_params->gpu_number_of_curves = nb_curves;
+
+  /* the default EDS-BGS stage 2 if this GPU can run it for these curves
+     (phi, N, memory), else the polynomial one */
+  if (eds_auto && mpz_cmp (B2, B2min) >= 0)
+    {
+      eds_plan_t pl[1];
+      if (mpz_sizeinbase (B2eds, 2) <= 61
+          && eds_plan (pl, modulus, B2min, B2eds, 1, params->maxmem) == 0
+          && gpu_eds_check (n, pl->D, pl->l, nb_curves))
+        {
+          eds = 1;
+          gpu_eds = 1;
+          gpu_poly = gpu_stage2 = 0;
+          mpz_set (B2, B2eds);
+          root_params.S = 1;
+          outputf (OUTPUT_VERBOSE, "GPU: EDS-BGS stage 2 (-noeds for the "
+                   "polynomial one)\n");
+        }
+      else
+        outputf (OUTPUT_VERBOSE, "GPU: polynomial stage 2 (EDS-BGS does "
+                 "not fit this GPU here)\n");
+    }
 
   /* GPU stage 2 has kernels for every stage 1 configuration that the
      planner picks; a forced one without them gets stage 2 on the CPU. */
@@ -709,7 +750,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       for (i = 0; i < 4 * nb_curves; i++)
         mpz_init (xs[i]);
       mpz_init (cf);
-      r = eds_plan (pl, modulus, B2min, B2, params->eds, params->maxmem);
+      r = eds_plan (pl, modulus, B2min, B2, eds, params->maxmem);
       for (i = 0; r == 0 && i < nb_curves; i++)
         {
           mpres_set_z (P.x, factors[i], modulus);
@@ -852,8 +893,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
           mpz_clear (t);
         }
 
-      if (params->eds)
-        youpi = eds_stage2 (factors[i], &P, modulus, B2min, B2, params->eds,
+      if (eds)
+        youpi = eds_stage2 (factors[i], &P, modulus, B2min, B2, eds,
                             params->maxmem);
       else
         youpi = stage2 (factors[i], &P, modulus, dF, k, &root_params,
@@ -947,6 +988,7 @@ end_gpu_ecm:
   mpz_clear (tmp_A);
   mpz_clear (B2);
   mpz_clear (B2min);
+  mpz_clear (B2eds);
 
   return youpi;
 }

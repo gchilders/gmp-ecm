@@ -3,6 +3,9 @@ Changes between GMP-ECM 7.0.? and 7.1:
   -edsD d, on the CPU (eds2.c) and with -gpu on the GPU (gpu_eds.cu).
   Library interface change: ecm_params has a new field eds (at the end)
   and ecm() a new last argument eds; libecm's version-info is now 2:0:0
+* with -gpu, EDS-BGS is the default GPU stage 2 for B1 >= 1e6 (or B1 >= 1e5
+  when N has at most 1000 bits) where the GPU can hold it; -noeds (or
+  -gpupoly) keeps the polynomial stage 2.  ecm_params.eds = -1 is "never"
 * With --enable-mmap, allow mmap-ing batch s data with -bsavems and -bloadms
   to reduce memory use when multiple processes do ECM with the same B1
 

@@ -109,6 +109,10 @@ usage (void)
     printf ("  -eds         ECM stage 2 by EDS-BGS (elliptic divisibility sequences,\n"
             "               no Brent-Suyama extension; see eds2.c)\n");
     printf ("  -edsD d      as -eds, with giant-step distance d = 2*odd squarefree\n");
+#ifdef WITH_GPU
+    printf ("  -noeds       with -gpu, the polynomial stage 2 even where EDS-BGS is\n"
+            "               the default (B1 >= 1e6, or 1e5 for N up to 1000 bits)\n");
+#endif
     printf ("  -dickson n   use n-th Dickson's polynomial for Brent-Suyama's extension\n");
     printf ("  -c n         perform n runs for each input\n");
     printf ("  -pm1         perform P-1 instead of ECM\n");
@@ -146,8 +150,10 @@ usage (void)
     printf ("  -bloadms file With -param 1-3, mmap stage 1 exponent from file.\n");
 #endif
 #ifdef WITH_GPU
-    printf ("  -gpu         Use the GPU for stage 1 and stage 2 (stage 2: the FFT\n"
-            "               continuation, GMP-ECM's default B2).\n");
+    printf ("  -gpu         Use the GPU for stage 1 and stage 2 (stage 2: EDS-BGS for\n"
+            "               B1 >= 1e6, or 1e5 for N up to 1000 bits, where it fits\n"
+            "               the GPU, else the FFT continuation; default B2 as on the\n"
+            "               CPU).\n");
     printf ("  -gpubsgs     With -gpu, a baby-step giant-step stage 2 on the GPU\n"
             "               (default B2 = %d*B1).\n", GPU_STAGE2_DEFAULT_B2_FACTOR);
     printf ("  -cpustage2   With -gpu, do stage 2 on the CPU (FFT continuation).\n");
@@ -515,7 +521,8 @@ main (int argc, char *argv[])
                            /*   1=sigma from command line */
   int repr = ECM_MOD_DEFAULT; /* automatic choice */
   int nobase2step2 = 0; /* flag to turn off base 2 arithmetic in ecm stage 2 */
-  long eds = 0; /* ECM stage 2 by EDS-BGS: 0 no, 1 automatic D, > 1 this D */
+  long eds = 0; /* ECM stage 2 by EDS-BGS: 0 the default (no, but see -gpu),
+                   1 automatic D, > 1 this D, -1 never (-noeds) */
   unsigned long k = ECM_DEFAULT_K; /* default number of blocks in stage 2 */
   int S = ECM_DEFAULT_S;
              /* Degree for Brent-Suyama extension requested by user.
@@ -646,6 +653,12 @@ main (int argc, char *argv[])
         {
           if (eds <= 1)
             eds = 1;
+          argv++;
+          argc--;
+        }
+      else if (strcmp (argv[1], "-noeds") == 0)
+        {
+          eds = -1;
           argv++;
           argc--;
         }
@@ -1011,8 +1024,9 @@ main (int argc, char *argv[])
         }
       else if (strcmp (argv[1], "-gpupoly") == 0)
         {
-          /* the default with -gpu; kept as an option */
+          /* the polynomial stage 2 on the GPU, never EDS-BGS (-noeds) */
           use_gpu = 1;
+          eds = -1;
           argv++;
           argc--;
         }
@@ -1050,13 +1064,13 @@ main (int argc, char *argv[])
       exit (EXIT_FAILURE);
     }
 
-  if (eds && method != ECM_ECM)
+  if (eds > 0 && method != ECM_ECM)
     {
       fprintf (stderr, "Error, -eds%s is for ECM only, not %s\n",
                eds > 1 ? "D" : "", method == ECM_PM1 ? "-pm1" : "-pp1");
       exit (EXIT_FAILURE);
     }
-  if (eds && (S != ECM_DEFAULT_S || k != ECM_DEFAULT_K
+  if (eds > 0 && (S != ECM_DEFAULT_S || k != ECM_DEFAULT_K
               || TreeFilename != NULL || use_ntt == 0))
     fprintf (stderr, "Warning, EDS-BGS stage 2 ignores -power, -dickson, "
              "-k, -treefile and -no-ntt\n");

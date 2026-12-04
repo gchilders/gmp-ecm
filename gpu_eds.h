@@ -47,6 +47,13 @@ int gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
                     int64_t m1, unsigned long l, float *gputime, int verbose,
                     int (*stop_asap) (void));
 
+/* 1 if gpu_eds_stage2 can run for N, D and L with CURVES curves on the
+   current GPU (D, the size of N, phi against the longest transform, and
+   memory for batches of at least min (CURVES, 32) curves), else 0.  The
+   device must be initialized. */
+int gpu_eds_check (const mpz_t N, int64_t D, unsigned long l,
+                   uint32_t curves);
+
 #ifdef __cplusplus
 }
 

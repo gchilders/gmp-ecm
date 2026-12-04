@@ -1053,7 +1053,9 @@ ed_inv (gpu_eds *E, uint32_t *buf, uint64_t cnt)
     if (E->dead[c])
       ed_vop (E, VO_SET1, cnt, ed_o (ed_at (E, buf, c * cnt), 0, 1),
               ed_o (NULL, 0, 0), ed_o (NULL, 0, 0), 1);
-  if (M > E->tree_cap)
+  /* the levels take up to M - 1 + log2 M numbers: a tree sized for a
+     smaller M is reused only with that margin */
+  if (M + 64 > E->tree_cap)
     {
       if (E->d_tree != NULL)
         ed_free (E, E->d_tree);
@@ -1314,20 +1316,23 @@ ed_prog (gpu_eds *E, uint32_t *out, uint64_t osc, uint32_t *inv,
     }
   else
     {
-      /* one inversion of the denominators and the numerators: s = num /
-         den, 1/s = den / num */
-      uint32_t *T = ed_alloc (E, C * 2 * P);
-      ed_vop (E, VO_COPY, P, ed_o (T, 2 * P, 1), ed_o (den, P, 1),
-              ed_o (NULL, 0, 0));
-      ed_vop (E, VO_COPY, P, ed_o (ed_at (E, T, P), 2 * P, 1),
-              ed_o (num, P, 1), ed_o (NULL, 0, 0));
-      ed_inv (E, T, 2 * P);
-      ed_opd di = ed_o (T, 2 * P, 1), ni = ed_o (ed_at (E, T, P), 2 * P, 1);
-      di.lc = ni.lc = Lc;
-      di.ch = ni.ch = Ch;
-      ed_vop (E, VO_MUL, len, ed_o (out, osc, 1), nu, di);
-      ed_vop (E, VO_MUL, len, ed_o (inv, isc, 1), ni, de);
-      ed_free (E, T);
+      /* one inversion of P products q = num den (not of the 2P
+         denominators and numerators: half the inversion's tree, no
+         copies, the same multiplications): s = num / den = (num/q) num,
+         1/s = den / num = (den/q) den.  Q (interleaved as num, den): q,
+         then 1/q */
+      uint32_t *Q = ed_alloc (E, C * P);
+      ed_opd qo = ed_o (Q, P, 1);
+      qo.lc = Lc;
+      qo.ch = Ch;
+      ed_vop (E, VO_MUL, P, ed_o (Q, P, 1), ed_o (num, P, 1),
+              ed_o (den, P, 1));
+      ed_inv (E, Q, P);
+      ed_vop (E, VO_MUL, len, ed_o (out, osc, 1), nu, qo);
+      ed_vop (E, VO_MUL, len, ed_o (out, osc, 1), ed_o (out, osc, 1), nu);
+      ed_vop (E, VO_MUL, len, ed_o (inv, isc, 1), de, qo);
+      ed_vop (E, VO_MUL, len, ed_o (inv, isc, 1), ed_o (inv, isc, 1), de);
+      ed_free (E, Q);
     }
   ed_free (E, num);
   ed_free (E, den);
@@ -1409,6 +1414,11 @@ ed_set_IF (gpu_eds *E, int64_t D, uint64_t nmax)
 /* longest transform of the middle products: 2^ED_RNS_LG (fewer if N has
    too few primes for it, see gpu_rns_create) */
 #define ED_RNS_LG 18
+
+/* memory for one batch of middle products, MB (GMPECM_EDS_CONV_MB): 256
+   is as fast as 1024 on a T4 (gpu_dev/eds_plan.md, memory) and leaves
+   more for curves */
+#define ED_CONV_MB 256.0
 
 /* Y (curve stride YSC, M numbers) <- the middle product of U (curve stride
    USC, N1 numbers) and KER (curve stride KSC, N1 + M - 1 numbers):
@@ -1907,9 +1917,9 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
   prep = ed_walloc (E, C * P * l);
   ed_mp_prep (E, prep, u, n, n, lg);
   ed_free (E, u);
+  /* TMP, KER and Y live only where needed, so that they are not held
+     during the progression (with its inversion: the peak) */
   uint32_t *A = ed_alloc (E, C * W), *IA = ed_alloc (E, C * W);
-  uint32_t *tmp = ed_alloc (E, C * keep);
-  uint32_t *ker = ed_alloc (E, C * (Mmax + n - 1)), *y = ed_alloc (E, C * Mmax);
   uint64_t have = 0;
   int r = 0;
   for (int64_t s0 = ms; s0 < me && r == 0; )
@@ -1926,6 +1936,7 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
       if (have > 0)
         {
           const uint64_t off = have - keep;
+          uint32_t *tmp = ed_alloc (E, C * keep);
           for (uint32_t *V : { A, IA })
             {
               ed_vop (E, VO_COPY, keep, ed_o (tmp, keep, 1),
@@ -1933,6 +1944,7 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
               ed_vop (E, VO_COPY, keep, ed_o (V, W, 1), ed_o (tmp, keep, 1),
                       none);
             }
+          ed_free (E, tmp);
           have = keep;
         }
       if (have < Mb + 2 * n - 1)
@@ -1945,14 +1957,18 @@ ed_final (gpu_eds *E, const ed_home &H, int64_t ms, int64_t me, uint64_t l,
       if (r != 0)
         break;
       /* ker_i = A[i + n] / A[i] */
+      uint32_t *ker = ed_alloc (E, C * (Mmax + n - 1));
+      uint32_t *y = ed_alloc (E, C * Mmax);
       ed_vop (E, VO_MUL, L, ed_o (ker, Mmax + n - 1, 1),
               ed_o (ed_at (E, A, n), W, 1), ed_o (IA, W, 1));
       r = ed_mp (E, y, Mmax, NULL, 0, n, ker, Mmax + n - 1, Mb, prep, lg);
       if (r == 0)
         ed_acc_prod (E, acc, y, Mmax, Mb);
+      ed_free (E, ker);
+      ed_free (E, y);
       s0 += (int64_t) Mb;
     }
-  for (uint32_t *x : { A, IA, tmp, ker, y })
+  for (uint32_t *x : { A, IA })
     ed_free (E, x);
   ed_free (E, prep);
   return r;
@@ -2076,7 +2092,7 @@ gpu_eds_create (const mpz_t N, int C, int verbose, uint32_t tpi, uint32_t L)
   E->rns = NULL;
   {
     const char *ev = getenv ("GMPECM_EDS_CONV_MB");   /* development */
-    E->conv_bytes = (ev != NULL ? atof (ev) : 1024.0) * 1048576.0;
+    E->conv_bytes = (ev != NULL ? atof (ev) : ED_CONV_MB) * 1048576.0;
   }
   E->d_ks = NULL;
   E->ks_cap = 0;
@@ -2304,16 +2320,27 @@ ed_pow2_ge (uint64_t x)
   return p;
 }
 
-extern "C" int
-gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
-                const mpz_t N, uint32_t curves, int64_t D, int64_t m0,
-                int64_t m1, unsigned long l, float *gputime, int verbose,
-                int (*stop_asap) (void))
+/* gpu_eds_stage2's plan for N, D, l and CURVES on this GPU: phi, the
+   transform length LG of the final shift, the curves per batch CB (0 if
+   one curve does not fit the free memory), the free memory FR and the
+   estimates CONV (the middle products' batch, reserved twice) and PERC
+   (per curve).  Returns false if it cannot run at all (D, the
+   size of N, or phi above the longest transform). */
+struct ed_fit_t
 {
-  auto t0 = std::chrono::steady_clock::now ();
+  int64_t phi;
+  uint64_t lg, Cb;
+  size_t fr;
+  double conv, perc;
+};
+
+static bool
+ed_fit (ed_fit_t *F, const mpz_t N, int64_t D, unsigned long l,
+        uint64_t curves)
+{
   ed_summand sm[64];
   if (curves == 0 || ed_summands (D, sm) < 0)
-    return -1;
+    return false;
   int64_t phi = 1;
   {
     int64_t d = D / 2;
@@ -2326,39 +2353,48 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
   }
   uint32_t need = (uint32_t) ((mpz_sizeinbase (N, 2) + 4 + 31) / 32), tpi, L;
   if (!ed_shape (need, &tpi, &L))
-    return -1;
+    return false;
   /* the transform length of the final shift: L (the CPU plan's, or
-     GMPECM_EDS_L), a power of 2 > phi, at most 2^ED_RNS_LG */
+     GMPECM_EDS_L), a power of 2 > phi, at most 2^ED_RNS_LG (less if N has
+     too few primes for it, as gpu_rns_create picks them) */
   uint64_t lmin = ed_pow2_ge ((uint64_t) phi + 2);
+  const uint64_t lmax = (uint64_t) 1 << gpu_rns_lg_for (N, ED_RNS_LG, 1);
+  if (lmin > lmax)
+    return false;
   uint64_t lg_ = ed_pow2_ge (l > 0 ? l : 4 * lmin);
   {
     const char *ev = getenv ("GMPECM_EDS_L");        /* development */
     if (ev != NULL && atol (ev) > 0)
       lg_ = ed_pow2_ge ((uint64_t) atol (ev));
   }
-  lg_ = std::min (lg_, (uint64_t) 1 << ED_RNS_LG);
+  lg_ = std::min (lg_, lmax);
   lg_ = std::max (lg_, lmin);
-  /* curves per batch from the free memory (an estimate on the high side,
-     numbers per curve: the build's last shifts about 17 phi with the
-     window and the R_k table; the final shift about 8 l + 12 phi for its
-     sequence windows (l + phi each), progression scratch (4 windows),
-     kernel, outputs, the window and the R_k table, plus u's transforms).
-     The middle products take up to GMPECM_EDS_CONV_MB at a time, and
-     gpu_rns keeps up to as much again as scratch between them. */
+  /* curves per batch from the free memory.  Numbers per curve: the
+     final shift's peak is its progression, 6 W + 2 phi with the window W
+     = Mb + 2 phi - 1 <= l + phi (A and IA, and the progression's num, den,
+     num den and its inversion tree), plus u's transforms (P l words); the
+     build's last shifts stay below 18 phi.  Measured on a T4 (job 522936)
+     within 3% from 300 to 8000 bits, phi 480 to 48384, l 2^11 to 2^17.
+     The middle products take up to GMPECM_EDS_CONV_MB (at least one
+     curve's) at a time, and gpu_rns keeps up to as much again as scratch
+     between them. */
   const double nb = 4.0 * tpi * L;
   const double NLw = (double) ((mpz_sizeinbase (N, 2) + 4 + 31) / 32);
   const double Pe = (64.0 * NLw + 64.0) / 30.0 + 2.0;
   size_t fr, tot;
   CUDA_CHECK (cudaMemGetInfo (&fr, &tot));
   const char *ev = getenv ("GMPECM_EDS_CONV_MB");
-  const double conv = (ev != NULL ? atof (ev) : 1024.0) * 1048576.0;
-  double avail = 0.85 * (double) fr - 2.0 * conv - 256.0 * 1048576.0;
+  const double conv = (ev != NULL ? atof (ev) : ED_CONV_MB) * 1048576.0;
   uint64_t Cb = 0;
   double perc = 0;
   for (;;)
     {
-      perc = nb * std::max (18.0 * phi, 8.0 * lg_ + 12.0 * phi)
-             + 4.0 * Pe * lg_ + nb * EC_COUNT;
+      const double lf = (double) lg_;
+      const double mp1 = 4.0 * (2.0 * Pe + 3.0 * NLw) * lf;
+      const double avail = 0.85 * (double) fr - 2.0 * std::max (conv, mp1)
+                           - 256.0 * 1048576.0;
+      perc = nb * std::max (18.0 * phi, 6.0 * (lf + phi) + 2.0 * phi)
+             + 4.0 * Pe * lf + nb * EC_COUNT;
       Cb = avail > perc ? (uint64_t) (avail / perc) : 0;
       if (Cb >= curves || lg_ <= std::max (lmin, ed_pow2_ge (2 * phi)))
         break;
@@ -2369,8 +2405,41 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
     if (ev2 != NULL && atol (ev2) > 0)
       Cb = std::min (Cb > 0 ? Cb : (uint64_t) curves, (uint64_t) atol (ev2));
   }
-  if (Cb == 0)
+  F->phi = phi;
+  F->lg = lg_;
+  F->Cb = Cb;
+  F->fr = fr;
+  F->conv = std::max (conv, 4.0 * (2.0 * Pe + 3.0 * NLw) * (double) lg_);
+  F->perc = perc;
+  return true;
+}
+
+/* Whether gpu_eds_stage2 can run for N, D and l (eds_plan's) with CURVES
+   curves on this GPU, in batches of at least min (CURVES, 32): the check
+   gpu_ecm makes before choosing EDS-BGS as its default stage 2 */
+extern "C" int
+gpu_eds_check (const mpz_t N, int64_t D, unsigned long l, uint32_t curves)
+{
+  ed_fit_t F;
+  return ed_fit (&F, N, D, l, curves)
+         && F.Cb >= std::min ((uint64_t) curves, (uint64_t) 32);
+}
+
+extern "C" int
+gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
+                const mpz_t N, uint32_t curves, int64_t D, int64_t m0,
+                int64_t m1, unsigned long l, float *gputime, int verbose,
+                int (*stop_asap) (void))
+{
+  auto t0 = std::chrono::steady_clock::now ();
+  ed_fit_t F;
+  if (!ed_fit (&F, N, D, l, curves) || F.Cb == 0)
     return -1;
+  const int64_t phi = F.phi;
+  const uint64_t lg_ = F.lg;
+  const size_t fr = F.fr;
+  const double conv = F.conv, perc = F.perc;
+  uint64_t Cb = F.Cb;
   Cb = std::min (Cb, (uint64_t) curves);
   if (verbose)
     fprintf (stderr, "GPU EDS stage 2: D = %ld, phi = %ld, giant steps "
