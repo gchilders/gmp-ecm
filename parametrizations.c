@@ -434,7 +434,8 @@ get_curve_from_random_parameter (mpz_t f, mpres_t A, mpres_t x, mpz_t sigma,
      there is no valid sigma for n=3, see
      https://gitlab.inria.fr/zimmerma/ecm/-/issues/21876) */
   unsigned long bitsize = (param == ECM_PARAM_BATCH_SQUARE ||
-                           param == ECM_PARAM_BATCH_32BITS_D) ? 32 : 64;
+                           param == ECM_PARAM_BATCH_32BITS_D ||
+                           param == ECM_PARAM_EDWARDS_Z6) ? 32 : 64;
   mpz_urandomb (sigma, rng, bitsize);
   for (int i = 0; ret == ECM_ERROR && i < 10; i++)
     {
@@ -446,6 +447,8 @@ get_curve_from_random_parameter (mpz_t f, mpres_t A, mpres_t x, mpz_t sigma,
         ret = get_curve_from_param2 (f, A, x, sigma, modulus);
       else if (param == ECM_PARAM_BATCH_32BITS_D)
         ret = get_curve_from_param3 (A, x, sigma, modulus);
+      else if (param == ECM_PARAM_EDWARDS_Z6)
+        ret = get_curve_from_param4 (f, A, x, sigma, modulus);
       else
         return ECM_ERROR;
       if (ret == ECM_ERROR) // try next sigma value

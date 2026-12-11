@@ -628,6 +628,25 @@ void         mpz_sub_si (mpz_t, mpz_t, long);
 void         mpz_divby3_1op (mpz_t);
 #define double_to_size __ECM(double_to_size)
 size_t   double_to_size (double d);
+/* eds2.c */
+#define eds_stage2 __ECM(eds_stage2)
+int eds_stage2 (mpz_t, curve *, mpmod_t, mpz_t, mpz_t, long, double);
+#define eds_check_params __ECM(eds_check_params)
+int eds_check_params (long, mpz_t);
+typedef struct
+{
+  int64_t D, phi, zmax;   /* D, phi(D), max |z| of the baby-step set */
+  int64_t m0, m1;         /* giant steps g_m = (2m+1) D/2, m0 <= m <= m1 */
+  int64_t kn;             /* giant steps m >= kn need the final shift */
+  unsigned long l, lb;    /* NTT lengths: final shift, build */
+  double t_mul, cost, mem; /* modelled mulmod time, total time, bytes */
+} eds_plan_t;
+#define eds_plan __ECM(eds_plan)
+int eds_plan (eds_plan_t *, mpmod_t, mpz_t, mpz_t, long, double,
+              unsigned long, unsigned long, unsigned long, int);
+#define eds_plan_gpu_cost __ECM(eds_plan_gpu_cost)
+double eds_plan_gpu_cost (const eds_plan_t *, mpmod_t);
+
 #define cputime __ECM(cputime)
 long         cputime    (void);
 #define realtime __ECM(realtime)
@@ -717,6 +736,28 @@ int get_curve_from_param2 (mpz_t, mpres_t, mpres_t, mpz_t, mpmod_t);
 int get_curve_from_param3 (mpres_t, mpres_t, mpz_t, mpmod_t);
 #define get_default_param __ECM(get_default_param)
 int get_default_param (int, double, int);
+
+/* edwards.c: -param 4 (ECM_PARAM_EDWARDS_Z6) */
+#define get_curve_from_param4 __ECM(get_curve_from_param4)
+int get_curve_from_param4 (mpz_t, mpres_t, mpres_t, mpz_t, mpmod_t);
+#define edw_t6_curve __ECM(edw_t6_curve)
+int edw_t6_curve (mpz_t, mpz_t, mpz_t, mpz_t, mpz_t, mpz_t, const mpz_t,
+                  const mpz_t);
+#define edw_t6_curves __ECM(edw_t6_curves)
+void edw_t6_curves (int *, mpz_t *, mpz_t *, mpz_t *, mpz_t *, mpz_t *,
+                    const uint32_t *, unsigned, const mpz_t);
+#define edw_batch_invert __ECM(edw_batch_invert)
+unsigned edw_batch_invert (mpz_t *, int *, mpz_t *, const int *, unsigned,
+                           const mpz_t);
+#define edw_to_montgomery __ECM(edw_to_montgomery)
+void edw_to_montgomery (mpz_t *, int *, mpz_t *, mpz_t *, mpz_t *,
+                        const int *, unsigned, const mpz_t);
+#define edw_ref_recode __ECM(edw_ref_recode)
+uint32_t *edw_ref_recode (const mpz_t, int, size_t *, uint64_t *, uint64_t *);
+#define edw_ref_stage1 __ECM(edw_ref_stage1)
+int edw_ref_stage1 (mpz_t *, mpz_t *, mpz_t *, mpz_t *, const mpz_t,
+                    const mpz_t *, const mpz_t *, const mpz_t *, unsigned,
+                    const uint32_t *, size_t, int, int, float *, float *);
 
 /* sets_long.c */
 /* A set of long ints */

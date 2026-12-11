@@ -124,6 +124,12 @@ typedef struct
   signed long gw_c;    /* use for gwnum stage 1 if input has form k*b^n+c */
   signed long gw_cl_flag; /* command line flag: -1 = -force-no-gwnum, 1 = -force-gwnum,
                           0 = no command, use default thresholds */
+  /* added after gw_cl_flag so that the older fields keep their offsets
+     (the struct still grows: libecm's version-info is 2:0:0) */
+  long eds;            /* ECM stage 2 by EDS-BGS (eds2.c): 0 = the default
+                          (no; with the GPU, yes where it is faster and fits),
+                          1 = yes with automatic D, > 1: yes with this D,
+                          -1 = never */
 } __ecm_param_struct;
 typedef __ecm_param_struct ecm_params[1];
 typedef __ecm_param_struct *ecm_params_ptr;
@@ -147,7 +153,8 @@ int ecm (mpz_t, mpz_t, mpz_t, int, mpz_t, mpz_t, mpz_t, double *, double, mpz_t,
          unsigned long, int, int, int, int, int, int, 
 	 ell_curve_t,  FILE* os, FILE* es,
          char*, char *, double, double, gmp_randstate_t, int (*)(void), mpz_t, 
-         double *, double, unsigned long, unsigned long, signed long, signed long);
+         double *, double, unsigned long, unsigned long, signed long, signed long,
+         long);
 int pp1 (mpz_t, mpz_t, mpz_t, mpz_t, double *, double, mpz_t, mpz_t, 
          unsigned long, int, int, int, FILE*, FILE*, char*,
          char *, double, gmp_randstate_t, int (*)(void));
@@ -178,7 +185,10 @@ int pm1 (mpz_t, mpz_t, mpz_t, mpz_t, double *, double, mpz_t,
 #define ECM_PARAM_BATCH_SQUARE 1
 #define ECM_PARAM_BATCH_2 2
 #define ECM_PARAM_BATCH_32BITS_D 3
-/* we keep 4 as spare */
+/* twisted Edwards curves -x^2+y^2 = 1+dx^2y^2 with torsion Z/6 (Bernstein,
+   Birkner, Lange, "Starfish on strike", Thm 5.4; see edwards.c): the GPU
+   runs their stage 1 in Edwards form, the CPU in Montgomery form */
+#define ECM_PARAM_EDWARDS_Z6 4
 #define ECM_PARAM_WEIERSTRASS     5
 #define ECM_PARAM_HESSIAN         6
 #define ECM_PARAM_TWISTED_HESSIAN 7

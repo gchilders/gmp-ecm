@@ -97,7 +97,9 @@ usage (void)
     printf ("\nOptions:\n");
     printf ("  -x0 x        use x as initial point\n"); 
     printf ("  -y0 y        use y as initial point (Weierstrass form)\n"); 
-    printf ("  -param i     which parametrization should be used [ecm]\n");
+    printf ("  -param i     which parametrization should be used [ecm]\n"
+            "               (4: twisted Edwards curves with torsion Z/6; the\n"
+            "               default with -gpu, stage 1 in Edwards form)\n");
     printf ("  -sigma s     use s as parameter to compute curve's coefficients"
           "\n               can use -sigma i:s to specify -param i at the same"
                                                               " time [ecm]\n");
@@ -106,6 +108,13 @@ usage (void)
 	                                                "[ecm, see README]\n");
     printf ("  -k n         perform >= n steps in stage 2\n");
     printf ("  -power n     use x^n for Brent-Suyama's extension\n");
+    printf ("  -eds         ECM stage 2 by EDS-BGS (elliptic divisibility sequences,\n"
+            "               no Brent-Suyama extension; see eds2.c)\n");
+    printf ("  -edsD d      as -eds, with giant-step distance d = 2*odd squarefree\n");
+#ifdef WITH_GPU
+    printf ("  -noeds       with -gpu, the polynomial stage 2 even where EDS-BGS is\n"
+            "               the default (B1 >= 1e6, or 1e5 for N up to 1000 bits)\n");
+#endif
     printf ("  -dickson n   use n-th Dickson's polynomial for Brent-Suyama's extension\n");
     printf ("  -c n         perform n runs for each input\n");
     printf ("  -pm1         perform P-1 instead of ECM\n");
@@ -143,8 +152,11 @@ usage (void)
     printf ("  -bloadms file With -param 1-3, mmap stage 1 exponent from file.\n");
 #endif
 #ifdef WITH_GPU
-    printf ("  -gpu         Use the GPU for stage 1 and stage 2 (stage 2: the FFT\n"
-            "               continuation, GMP-ECM's default B2).\n");
+    printf ("  -gpu         Use the GPU for stage 1 and stage 2 (stage 2: EDS-BGS for\n"
+            "               B1 >= 1e6, or 1e5 for N up to 1000 bits, where it fits\n"
+            "               the GPU, else the FFT continuation; default B2 as on the\n"
+            "               CPU).  Default -param 4 (Edwards curves); -param 3\n"
+            "               where it cannot run (above 24572 bits).\n");
     printf ("  -gpubsgs     With -gpu, a baby-step giant-step stage 2 on the GPU\n"
             "               (default B2 = %d*B1).\n", GPU_STAGE2_DEFAULT_B2_FACTOR);
     printf ("  -cpustage2   With -gpu, do stage 2 on the CPU (FFT continuation).\n");
@@ -409,8 +421,9 @@ read_bound (mpz_t Bmin, mpz_t Bmax, char *arg, signed int default_bound)
 
 #ifdef WITH_GPU
 /* With -gpu, residues are resumed in batches: one GPU run per group of
-   consecutive save-file lines for the same number, all ECM with -param 3
-   and the same B1done.  On entry X and SIGMA are the first line's residue
+   consecutive save-file lines for the same number, all ECM with the same
+   -param PARAM (3 or 4) and the same B1done.  On entry X and SIGMA are the
+   first line's residue
    and sigma; RAWN is that line's number as saved and N what remains to be
    factored.  Following lines are read while they match (at most MAXC in all,
    0 = no limit); the first one that does not is pushed back by seeking, so
@@ -420,7 +433,7 @@ read_bound (mpz_t Bmin, mpz_t Bmax, char *arg, signed int default_bound)
 static unsigned int
 gpu_resume_batch (FILE *fd, mpz_t x, mpz_t y, const mpz_t N,
                   const mpz_t rawN, const mpz_t sigma, double b1done,
-                  unsigned int maxc)
+                  int param, unsigned int maxc)
 {
   const size_t bits = mpz_sizeinbase (N, 2);
   unsigned int k = 1;
@@ -455,7 +468,7 @@ gpu_resume_batch (FILE *fd, mpz_t x, mpz_t y, const mpz_t N,
           fseek (fd, pos, SEEK_SET);   /* also clears end-of-file */
           break;
         }
-      if (method2 != ECM_ECM || param2 != ECM_PARAM_BATCH_32BITS_D ||
+      if (method2 != ECM_ECM || param2 != param ||
           b1_2 != b1done || mpz_cmp (n2.n, rawN) != 0 ||
           mpz_cmp_ui (s2, 2) < 0 || mpz_sizeinbase (s2, 2) > 32)
         {
@@ -512,6 +525,8 @@ main (int argc, char *argv[])
                            /*   1=sigma from command line */
   int repr = ECM_MOD_DEFAULT; /* automatic choice */
   int nobase2step2 = 0; /* flag to turn off base 2 arithmetic in ecm stage 2 */
+  long eds = 0; /* ECM stage 2 by EDS-BGS: 0 the default (no, but see -gpu),
+                   1 automatic D, > 1 this D, -1 never (-noeds) */
   unsigned long k = ECM_DEFAULT_K; /* default number of blocks in stage 2 */
   int S = ECM_DEFAULT_S;
              /* Degree for Brent-Suyama extension requested by user.
@@ -637,6 +652,30 @@ main (int argc, char *argv[])
           repr = ECM_MOD_NOBASE2;
 	  argv++;
 	  argc--;
+        }
+      else if (strcmp (argv[1], "-eds") == 0)
+        {
+          if (eds <= 1)
+            eds = 1;
+          argv++;
+          argc--;
+        }
+      else if (strcmp (argv[1], "-noeds") == 0)
+        {
+          eds = -1;
+          argv++;
+          argc--;
+        }
+      else if ((argc > 2) && (strcmp (argv[1], "-edsD") == 0))
+        {
+          eds = atol (argv[2]);
+          if (eds < 6)
+            {
+              fprintf (stderr, "Error, -edsD needs D = 2 * odd squarefree\n");
+              exit (EXIT_FAILURE);
+            }
+          argv += 2;
+          argc -= 2;
         }
       else if (strcmp (argv[1], "-nobase2s2") == 0)
         {
@@ -989,8 +1028,9 @@ main (int argc, char *argv[])
         }
       else if (strcmp (argv[1], "-gpupoly") == 0)
         {
-          /* the default with -gpu; kept as an option */
+          /* the polynomial stage 2 on the GPU, never EDS-BGS (-noeds) */
           use_gpu = 1;
+          eds = -1;
           argv++;
           argc--;
         }
@@ -1027,6 +1067,17 @@ main (int argc, char *argv[])
               S < 0 ? "-dickson" : "-power", method == ECM_PM1 ? "-pm1" : "-pp1" );
       exit (EXIT_FAILURE);
     }
+
+  if (eds > 0 && method != ECM_ECM)
+    {
+      fprintf (stderr, "Error, -eds%s is for ECM only, not %s\n",
+               eds > 1 ? "D" : "", method == ECM_PM1 ? "-pm1" : "-pp1");
+      exit (EXIT_FAILURE);
+    }
+  if (eds > 0 && (S != ECM_DEFAULT_S || k != ECM_DEFAULT_K
+              || TreeFilename != NULL || use_ntt == 0))
+    fprintf (stderr, "Warning, EDS-BGS stage 2 ignores -power, -dickson, "
+             "-k, -treefile and -no-ntt\n");
 
   if (argc < 2)
     {
@@ -1158,6 +1209,7 @@ main (int argc, char *argv[])
   params->S = S;
   params->repr = repr;
   params->nobase2step2 = nobase2step2;
+  params->eds = eds;
   params->chkfilename = chkfilename;
   params->TreeFilename = TreeFilename;
   params->maxmem = maxmem;
@@ -1332,17 +1384,19 @@ main (int argc, char *argv[])
             {
               params->gpu = gpu_mode;
               if (method == ECM_ECM
-                  && params->param == ECM_PARAM_BATCH_32BITS_D
+                  && (params->param == ECM_PARAM_BATCH_32BITS_D
+                      || params->param == ECM_PARAM_EDWARDS_Z6)
                   && params->sigma_is_A == 0 && mpz_cmp_ui (sigma, 2) >= 0
                   && mpz_sizeinbase (sigma, 2) <= 32)
                 params->gpu_number_of_curves =
                   gpu_resume_batch (resumefile, x, y, n.n, resume_lastN,
-                                    sigma, params->B1done, gpucurves);
+                                    sigma, params->B1done, params->param,
+                                    gpucurves);
               else
                 {
                   if (verbose >= OUTPUT_NORMAL)
-                    printf ("Not an ECM -param %d residue: resuming it on "
-                            "the CPU\n", ECM_PARAM_BATCH_32BITS_D);
+                    printf ("Not an ECM -param 3 or 4 residue: resuming it "
+                            "on the CPU\n");
                   params->gpu = 0;
                 }
             }
@@ -1393,6 +1447,12 @@ main (int argc, char *argv[])
           /* the GPU code replaces a curve count of 0 by what fills the GPU
              for this number, which depends on its size: ask again */
           params->gpu_number_of_curves = gpucurves;
+#ifdef WITH_GPU
+          /* and the parametrization: the GPU code writes back the one it
+             chose for the default, which depends on the size of n */
+          if (use_gpu)
+            params->param = param;
+#endif
 
             /* "blank" lines, or lines that could not be parsed correctly 
                will leave a 1 in this value */
@@ -1504,6 +1564,7 @@ main (int argc, char *argv[])
         }
       else if (param != ECM_PARAM_DEFAULT && !IS_BATCH_MODE (param) 
                && param != ECM_PARAM_SUYAMA && param != ECM_PARAM_WEIERSTRASS
+               && param != ECM_PARAM_EDWARDS_Z6
                && param != ECM_PARAM_HESSIAN
 	       && param != ECM_PARAM_TWISTED_HESSIAN)
         {

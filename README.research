@@ -1,0 +1,754 @@
+EDS-BGS: an ECM stage 2 built on elliptic divisibility sequences
+=================================================================
+
+Who did this.  The mathematics, the code, the measurements and this text
+were produced by Claude (AI) agents directed by the user of this
+repository, and checked by independent agent reviews and by numerical
+tests.  No human expert has reviewed the mathematics or the code.  Please
+read every claim below with that in mind.
+
+Conventions.  Numbers are marked MEASURED (timed or counted on the machine
+described in section 4), DERIVED (computed from measured numbers by the
+stated arithmetic) or MODELLED (from a fitted model).  "c200" and "c300"
+are the 200- and 300-digit inputs of the benchmarks.  All raw data and
+scripts are in eds_research/ (section 10).
+
+
+Where to look (to check this yourself)
+--------------------------------------
+
+Sections of this file: 1 claims, 2 mathematics, 3 implementation, 4 how the
+numbers were measured, 5 results, 6 correctness testing, 7 a bug found in
+GMP-ECM, 8 prior art, 9 limitations, 10 how to reproduce.
+
+The code is one file, eds2.c.  Its header comment states the identities.
+The functions, in the order of section 2:
+
+    psi_single    psi_k at one index (double-and-add)
+    prog          psi along an arithmetic progression, identity (I2)
+    shift         the one-convolution shift, identity (I3)
+    build_home    Theta_Z from the sumset decomposition
+    final_shift   Theta_Z moved onto all giant steps
+    inv_robust    what happens when an inversion fails
+    eds_stage2    the whole stage 2 (called from ecm.c)
+
+The tests:
+
+    test_eds.c    130 unit checks: each function above against a direct
+                  computation, and every failure case of section 2.9
+    test.eds      command-line cases, including a two-factor input
+    eds_research/e2e_eds.py
+                  planted factors: GMP-ECM's own stage 2 (-power 1) and
+                  -eds on the same stage-1 residue, truth from PARI/gp
+
+To check the identities without reading any of the code, compute psi_k
+from the recurrences of section 2.1 for a random curve modulo a small prime
+and test (I1), (I2) and (I3) directly; each is a few lines of PARI/gp or
+Python.
+
+The quickest end-to-end check (about two minutes after the build):
+
+    autoreconf -i && ./configure --with-gmp=/usr/local && make -j4
+    make check        # the last two tests are test_eds and test.eds
+    ./ecm -v -eds -resume eds_research/bench_out/c200.save 1e6 1e12
+    ./ecm -v -power 1 -resume eds_research/bench_out/c200.save 1e6 1e12
+
+The last two lines run the new and the existing stage 2 on the same
+stage-1 residue of a 200-digit number and print their times.  To try it on
+your own number: `ecm -eds B1 B2`, with any B1 and B2 you would otherwise
+use.  Section 10 has the commands behind every table.
+
+
+1. What the method is and what is claimed
+-----------------------------------------
+
+`ecm -eds B1 B2` replaces GMP-ECM's ECM stage 2 by a different stage 2,
+called EDS-BGS here.  It computes, for the stage-1 point Q, the product of
+the division-polynomial values psi_u(Q) over every unit u (modulo a
+giant-step distance D) in [B2min, B2], and takes a gcd with N.  The values
+psi_k(Q) form an elliptic divisibility sequence (EDS).  Products of psi over
+the baby-step set are built with the sumset decomposition that Montgomery
+and Kruppa use for their P+-1 stage 2, and they are moved onto all giant
+steps by "shifts", each of which is one convolution (a middle product).
+There are no product trees and no multipoint evaluation; the cost is
+O(phi(D)) multiplications plus O(phi(D) log phi(D)) of NTT work.
+
+What is claimed:
+* The identities used are classical (division polynomials and their
+  recurrences; the addition formula for x-coordinates; Lagrange
+  interpolation of theta functions).  Nothing new is claimed about them.
+* The algorithm uses these identities to move products of psi values
+  between arithmetic progressions of indices by one convolution, and so
+  builds an ECM stage 2 in the style of Montgomery-Kruppa's P+-1 stage 2.
+  As far as the searches described in section 8 found, it has not been
+  published before.  Section 8 lists exactly what was and was not read; a
+  publication we did not find may exist.
+* On one CPU core, at equal effective coverage, its stage 2 is 2.7-3.65 times
+  faster than GMP-ECM's strongest stage-2 configuration and 3.8-7.3 times
+  faster than GMP-ECM's default stage 2 (MEASURED, section 5.1).  Because it
+  has no Brent-Suyama extension, the gain in expected time per factor is
+  smaller: 0.68-0.81 of GMP-ECM's when B1 and B2 are optimised for each
+  method (MODELLED from measurements, section 5.4).
+
+
+2. The mathematics
+------------------
+
+2.1 Setting
+
+N is the number to factor, p an unknown prime factor.  Stage 1 ends with a
+point Q = (x, y) on E: y^2 = x^3 + a x + b over Z/NZ (GMP-ECM converts its
+Montgomery, Weierstrass or Hessian stage-1 curve to this form; section
+2.10).  For k in Z let psi_k = psi_k(Q) be the k-th division polynomial
+evaluated at Q, normalised by
+
+    psi_0 = 0, psi_1 = 1, psi_2 = 2y, psi_{-k} = -psi_k,
+    psi_3 = 3x^4 + 6a x^2 + 12b x - a^2,
+    psi_4 = 4y (x^6 + 5a x^4 + 20b x^3 - 5a^2 x^2 - 4ab x - 8b^2 - a^3),
+    psi_{2m+1} = psi_{m+2} psi_m^3 - psi_{m-1} psi_{m+1}^3,
+    psi_{2m}   = psi_m (psi_{m+2} psi_{m-1}^2 - psi_{m-2} psi_{m+1}^2) / (2y).
+
+The sequence (psi_k) is an elliptic divisibility sequence (Ward 1948).  The
+fact used throughout: modulo p (E non-singular mod p), psi_k(Q) = 0 if and
+only if kQ = O, i.e. if and only if ord(Q mod p) divides k.  So if the order
+of Q mod p is a prime q in [B2min, B2], the product of psi_u over all units
+u in that range is 0 mod p.
+
+2.2 Relation with the usual stage 2
+
+The usual degree-1 stage 2 multiplies x(mQ) - x(jQ) over giant steps m and
+baby steps j.  By the classical identity
+
+  (I1)  x(mQ) - x(jQ) = - psi_{m+j} psi_{m-j} / (psi_m^2 psi_j^2),
+
+that product equals, up to factors whose vanishing also reveals p, a product
+of psi values at the indices m +- j.  EDS-BGS computes products of psi
+directly.
+
+2.3 Baby steps, giant steps and the sumset
+
+D = 2M with M odd and squarefree, h = D/2, giant steps g_m = (2m+1) h.  Z is
+a set of phi(D) even integers, one for each class of units modulo D (the
+unit being h - z), written as a sumset of symmetric arithmetic progressions:
+
+    R_f = { -(f-1), -(f-3), ..., f-3, f-1 },   R_{fr} = r R_f + R_r,
+    Z = sum over primes p | M of (D/p) R_{p-1},
+
+each R_{p-1} being expanded into summands s R_f with f prime.  This is the
+decomposition of Montgomery and Kruppa's P+-1 stage 2 (GMP-ECM's
+sets_long.c).  Every unit u is g_m - z for exactly one (m, z), so
+
+    prod over m of Theta_Z[g_m],   Theta_S[v] := prod over z in S of psi_{v-z},
+
+contains psi_u for every unit u in [g_{m0} + max Z, g_{m1} - max Z].  The
+giant-step range is extended at both ends so that [B2min, B2] is covered
+completely (max Z is about 3-5 D).
+
+2.4 Tool 1: psi along an arithmetic progression (recurrence)
+
+For s(j) = psi_{e + jD} the EDS addition law gives, for every e,
+
+  (I2)  s(j+2) s(j-2) psi_D^2
+            = s(j+1) s(j-1) psi_{2D}^2 - s(j)^2 psi_{3D} psi_D,
+
+so a progression costs O(1) multiplications per term once four starting
+terms and the three constants psi_D, psi_2D, psi_3D are known.  The
+division by s(j-2) is done for many independent chains at once with one
+batched inversion per step (section 3.2).
+
+2.5 Tool 2: the shift (one convolution)
+
+Theta_S, seen as a function of the index, is (up to the normalisation) a
+theta function of degree n = |S|, and the elliptic analogue of Lagrange
+interpolation gives, for source indices v_j = v0 + jD (j < n) and
+c = sum(S) - sum_j v_j, with c != 0:
+
+  (I3)  Theta_S[w] = sum_k Theta_S[v_k] * prod_{j!=k} psi_{w-v_j}
+                     * psi_{w-v_k-c} / ( prod_{j!=k} psi_{v_k-v_j} * psi_{-c} ).
+
+For targets w_i = w0 + iD (i < M), with delta = w0 - v0,
+
+    a(d) = psi_{delta + dD},  b(d) = psi_{delta - c + dD},
+    u_k  = Theta_S[v_k] / ( R_k psi_{-c} ),
+    R_k  = prod_{j!=k} psi_{(k-j)D}
+         = F_k F_{n-1-k} (-1)^{n-1-k},  F_k = prod_{d=1..k} psi_{dD},
+    y_i  = sum_k u_k * b(i-k) / a(i-k),
+    Theta_S[w_i] = P_i y_i,   P_i = prod_{j<n} a(i-j),
+
+i.e. diagonal times Toeplitz times diagonal: one middle product of lengths
+n and n+M-1 plus O(n + M) multiplications.  The sequences a and b are
+progressions (tool 1).  When c is a multiple of D (n even with the window
+used below), b(d) = a(d - c/D) and one sequence serves both.
+
+2.6 Tool 3: building Theta_Z (the sumset build)
+
+Theta_{S+A}[v] = prod over t in A of Theta_S[v - t], and
+Theta_S[-v] = (-1)^{|S|} Theta_S[v] for symmetric S.  Starting from S = {0}
+(Theta = psi), each summand s R_f is added in turn, largest odd f first and
+f = 2 last; for each pair +-t of the summand one shift moves the current
+Theta_S from its home window of giant-step indices onto the progression
+needed.  The home window for |S| = n is k in [-(n/2)+1, n/2] (n even) or
+[-(n-1)/2, (n-1)/2] (n odd), deliberately off-centre: the exactly symmetric
+window would give c = 0 in (I3).  The sizes grow geometrically, so the
+total cost is a constant times phi(D).
+
+2.7 The complete algorithm
+
+  1. From (x, y, a): b = y^2 - x^3 - a x; psi_2..psi_5; 1/(2y).
+  2. Choose D and the final NTT length l (planner, section 3.4).
+  3. Table IF[k] = 1/F_k for k < phi(D) (one progression psi_{dD} with its
+     inverses, then prefix products).
+  4. Build Theta_Z on the home window (tool 3).
+  5. Final shift: Theta_Z onto all giant steps m0..m1 (tool 2), in blocks of
+     l - phi(D) + 1 giant steps that share the transform of the source
+     vector; the psi_{jD} sequence is generated once and slid from block to
+     block.  The factors P_i and 1/psi_{-c}, which are units modulo every
+     prime for which the inversions succeeded, are dropped.
+  6. Multiply all outputs (and the giant steps that lie inside the home
+     window), gcd with N.
+
+2.8 Cost, with measured multiplication counts
+
+Per term of a progression: 8 modular multiplications with lock-step chains
+(5 for the recurrence, 3 for the batched inversion; the inverses are a
+by-product and are reused by the shift's kernel), 15 in projective form
+(MEASURED counts in the code; chains were 24-28% faster end to end,
+MEASURED).  Measured counts for c300, B2 = 1e13 (D = 3079230,
+phi(D) = 604800, untuned build; MEASURED, -v output):
+
+    build of Theta_Z                  35.76 M mulmods (21.11 M in the
+                                      progressions of the shifts, 1.79 M in
+                                      single psi evaluations), 11.5 s
+    final shift                       41.98 M mulmods (DERIVED: total minus
+                                      build), 17.9 s
+    total                             77.75 M mulmods = 128.5 per phi(D)
+    stage 2 time                      29.4 s (GMP-ECM -power 1: 131 s)
+
+The final shift costs about 13 multiplication-times per giant step
+(MEASURED: 1.1 us per giant step for c200, against 85 ns per mulmod).  In
+the build, NTT and CRT conversions take about 45% of the time (MEASURED,
+c200, D = 3079230: 2.0 s NTT + 1.2 s CRT of 7.1 s).
+
+2.9 Failure cases (each has a unit test)
+
+* c = 0 in (I3): refused; the off-centre window avoids it.
+* A target on the source grid makes a(d) = psi_0 = 0: refused; the build
+  never places one there.
+* A recurrence through index 0 (division by psi_0): refused; never happens
+  in the build.
+* Coverage of both ragged ends: the giant-step range is extended; checked
+  per residue class for every candidate D.
+* A value that is not invertible modulo N.  Its gcd with N is a multiple of
+  some prime p.  See inv_robust, section 3.7: the prime is recorded and the
+  computation continues modulo the cofactor.  If every prime of N is found
+  this way, N is reported, as GMP-ECM does when its gcd is N.
+
+2.10 Small orders and torsion
+
+psi_k(Q) = 0 mod p exactly when ord(Q mod p) divides k, so a value can
+vanish modulo p (and an inversion fail) only when that order divides an
+index that is used, and then the gcd reveals p.  The small cases:
+* order 1 cannot occur for an affine point (Q = O mod p would have made an
+  inversion fail during stage 1 or the conversion);
+* order 2 means y = 0 mod p: psi_2 = 2y is not invertible and p is revealed
+  at once;
+* orders dividing jD for some j (D is even and divisible by 3, so in
+  particular 3, 4 and 6) make psi_{jD} = 0 and p is revealed by the
+  inversions of the psi_{jD} table or of the final kernel;
+* any other order divides covered units and is caught by the final gcd.
+Rational torsion of the curve only makes the group order divisible by a
+small B1-smooth number, which stage 1 removes from ord(Q mod p).  A curve
+that is singular mod p changes the group to the multiplicative or additive
+group; the same argument applies.
+
+How GMP-ECM produces the Weierstrass point (checked in ecm.c, addlaws.c,
+torsions.c): Montgomery curves (-param 0..4, -A/-x0, -torsion Z2xZ8, Z4xZ4)
+via montgomery_to_weierstrass (the point (x, 1) on g Y^2 = x^3 + A x^2 + x,
+g = x^3 + A x^2 + x, a twist with the same x-only arithmetic); Weierstrass
+curves (-param 5, -torsion Z5, Z7, Z9, Z10) directly; Hessian curves
+(-param 6, -torsion Z3xZ3, Z3xZ6) and twisted Hessian (-param 7) via
+hessian_to_weierstrass followed by a multiplication by 3.  EDS-BGS
+recomputes b from (x, y, a), so it needs only a correct point and a correct
+a.  For Z3xZ3 and Z3xZ6 the a was wrong in GMP-ECM itself; section 7.
+
+2.11 Why there is no Brent-Suyama extension
+
+Brent-Suyama replaces the baby and giant steps by values of a polynomial
+(x^S or a Dickson polynomial), so that f(i) - f(j) has extra factors that
+catch primes slightly above B2.  EDS-BGS works with psi at indices that form
+arithmetic progressions: the recurrence (I2) and the shift (I3) both need
+equally spaced indices.  An index map n -> n^S destroys that structure, and
+we found no substitute.  We did not prove that none exists; it is an open
+question (section 9).  The cost of not having it is a probability loss of
+8-13% at fixed B1 and B2 (DERIVED from GMP-ECM's ecmprob, section 5.4).
+
+
+3. Implementation notes (eds2.c)
+--------------------------------
+
+3.1 Representation.  All arithmetic is GMP-ECM's mpres (MODMULN for c200
+and c300; base-2 reduction for divisors of 2^n +- 1).  Values entering the
+NTT are reduced to [0, N); the Montgomery factor of a raw product is folded
+into the constants.
+
+3.2 Progressions.  C chains run in lock-step; at each step the C divisors
+are inverted together (Montgomery's trick: 3 multiplications each plus one
+inversion).  Chain starts are four coarse progressions of step Lc*D,
+computed recursively.  With OpenMP, the chains are split into per-thread
+groups, each with its own batched inversion.  The default is 128 chains (at
+least 16 per thread); 32/64/128/256 chains gave 5.15/5.22/5.08/5.12 s at
+c200, B2 = 1e12 (MEASURED).
+
+3.3 Middle products.  GMP-ECM's small-prime NTT (mpzspv, spv_ntt_gfp_dif/
+dit), a cyclic convolution of power-of-two length l >= n + M - 1 (the
+wrap-around does not reach the needed coefficients), parallel over the
+small primes.  When the power-of-two padding is poor, the targets are split
+into blocks that share the transform of the source vector.  The final shift
+always works in blocks; its length was measured at c200, 1e13: l = 2^20,
+2^21, 2^22, 2^23 gave 21.2, 18.4, 19.6, 25.8 s and 1.27, 2.19, 3.70,
+5.28 GB (MEASURED).
+
+3.4 Planner and cost model.  D is chosen among all 2 * (squarefree
+products of odd primes <= 47) with phi(D) <= 2^28, and l among powers of
+two, by a cost model in mulmod units: build 150 per phi(D); final 13 per
+sequence term, 4.0 per coefficient into and 3.0 out of the RNS, NTT
+0.52 ns per prime, point and level.  The mulmod time is a fixed function of
+the limb count (85 ns at 11 limbs, proportional to limbs^1.78), so the plan
+is deterministic for given N size, B2min, B2 and -maxmem.  Among plans
+within 3% of the cheapest modelled time the one with least memory is taken.
+The model predicted 30.65 s for c300 at 1e13 (MEASURED 29.4 s).  The chosen
+D is within 2% of its fastest neighbour (MEASURED, section 5.1).
+
+3.5 Memory.  About 10 phi(D) residues in the build plus two NTT vectors;
+the final shift needs about 4 l residues plus two NTT vectors of length l.
+-maxmem limits the planner.
+
+3.6 Threads.  OpenMP over chains, NTT primes, CRT chunks and pointwise
+loops, with per-thread copies of the modulus.  Speed-up on 6 P-cores:
+3.3-3.7x at B2 = 1e12-1e13 (MEASURED); hyper-threads do not help.
+
+3.7 inv_robust (non-invertible values).  Invariant: every residue is the
+correct value modulo R = N / found, where "found" is the product of the
+primes already revealed.  Ring operations commute with Z/N -> Z/R.  An
+inversion inverts x e + (1 - e) instead of x, with e = 1 mod R and
+e = 0 mod found (CRT), which is the correct inverse modulo R.  If the
+adjusted product is still not invertible, its gcd with N is a new factor of
+R: it is recorded, R shrinks, and the inversion is retried (at most one
+retry per prime).  At the end the product equals, modulo R, what a stage 2
+run modulo R would compute, so every prime of R whose order divides a
+covered unit divides gcd(product, R).  The factor reported is found times
+gcd(product, R).  The shared state is updated under an OpenMP critical
+section.  This mechanism was added after the independent review found that
+the first version lost the second prime (section 6).
+
+
+4. How the numbers were measured
+--------------------------------
+
+Machine: Intel Core i5-12600KF (6 performance cores, 4 efficiency cores,
+16 hardware threads), 62 GB, Ubuntu 24.04, gcc 13.3.0, GMP 6.3.0.  The
+machine was shared with other agents (mostly GPU work); timings were taken
+one process at a time, single thread, unless stated.
+
+Build: this branch, `./configure --with-gmp=/usr/local` (CFLAGS -O2
+-march=alderlake, asm redc).  The tables of section 5 use a build tuned
+with `make ecm-params` (the tuned header is eds_research/tuned/
+ecm-params.h); tuning made GMP-ECM's stage 2 2-8% faster and did not change
+EDS (MEASURED, section 5.1).  Multi-thread numbers come from a second build
+with --enable-openmp.
+
+Inputs: c200 (662 bits, 11 limbs) and c300 (997 bits, 16 limbs) from the
+project's benchmark set; one -param 3 stage-1 residue each, saved and
+resumed, so every program sees the same residue; B2min = B1.
+
+Fairness rules.
+* Equal effective coverage.  GMP-ECM rounds B2 up to an effective B2'
+  (1.44x at 1e11, 1.16x at 1e12, 1.27x at 1e13); B2' is computed from its
+  dF/k/d/d2/i0 line with bestd.c's formula.  EDS covers the nominal B2 plus
+  a few D, and is run at GMP-ECM's B2' when the two are compared.
+* Strongest GMP-ECM configuration.  For each level the candidates are the
+  default stage 2 (Dickson degree 12 or 30), -power 1 with the default k,
+  -k 1 and -k 2 (and, where memory binds, -maxmem); "strongest" is the one
+  with the smallest time ratio to EDS at its own B2'.  It was always
+  -power 1, with the default k or k = 2.
+* Expected time per factor E = (t1 + t2) / P, with P from GMP-ECM's own
+  ecmprob (the -param 3 smoothness correction; the Brent-Suyama degree that
+  was actually used), t1 = measured stage-1 rate times B1, t2 measured.
+
+
+5. Results
+----------
+
+5.1 Stage 2 at equal effective coverage (tuned build, single thread,
+    MEASURED, median of 3 runs, spread below 1% unless noted)
+
+  N    B2'             default  strongest config       EDS          EDS vs
+       (def / str)                                                def / str
+  c200 1.44e11           8.70 s  6.22 s -power 1        2.11 s       4.12x/2.93x
+  c200 1.16e12/1.59e12  43.20 s 23.65 s -power 1 -k 2   5.93/6.86 s  7.28x/3.45x
+  c200 1.27e13/2.60e13  139.5 s 111.8 s -power 1 -k 2  20.21/30.60 s 6.90x/3.65x
+  c300 1.44e11          14.46 s 10.38 s -power 1        3.79 s       3.82x/2.72x
+  c300 1.16e12/1.59e12  71.83 s 39.53 s -power 1 -k 2  10.61/12.31 s 6.77x/3.21x
+  c300 1.27e13/2.60e13  231.9 s 185.6 s -power 1 -k 2  35.78/53.23 s 6.48x/3.49x
+
+  (Where two B2' are given, the first is the default's and the second the
+  strongest configuration's; each ratio uses EDS at the same B2'.)
+  Untuned build: GMP-ECM 2-8% slower, EDS the same within noise.
+  Plan neighbours (one run each): c200 at 1.16e12, D = 570570 / 690690 /
+  746130 (chosen) / 870870: 6.50 / 6.05 / 5.86 / 5.73 s; c300 at 1.27e13,
+  D = 2309070 / 2574390 (chosen) / 2649570 / 3079230: 42.0 / 35.8 / 36.1 /
+  35.5 s.
+
+5.2 Prime95 / mprime 30.19 build 20 (MEASURED, single thread, one curve)
+
+  Numbers: N1 = (2^683-1)/1367 (203 digits), N2 = (2^1013-1)/6079 (302
+  digits), both composite.  mprime works modulo 2^n - 1 with an FFT of 32-64
+  words; GMP-ECM and EDS work modulo the cofactor with GMP-ECM's base-2
+  reduction, -param 0, B1 = 1e6.  mprime's stage 2 is a polynomial stage 2
+  of degree phi(D)/2 (its log: "D: 4594590, degree-414720 polynomials" at
+  1e13): all units, x-coordinates, no prime pairing, no Brent-Suyama, i.e.
+  degree 1 like -power 1 and EDS.  mprime time = its "Stage 2 init" plus
+  "Stage 2 complete" lines.
+
+  N   B2       mprime   mprime at     EDS        GMP-ECM    EDS vs
+               12 GB    EDS's memory  (same B2)  -power 1   mprime
+  N1  1.03e11   3.89 s   4.37 s        1.82 s     6.67 s    2.1-2.4x
+  N1  1.03e12  18.06 s  18.20 s        5.09 s    23.33 s    3.5-3.6x
+  N1  1.01e13  50.62 s  53.94 s       16.76 s    81.49 s    3.0-3.2x
+  N2  1.03e11   3.85 s   3.90 s        2.83 s    10.73 s    1.4x
+  N2  1.03e12  18.34 s  17.12 s        8.17 s    37.80 s    2.1-2.2x
+  N2  1.01e13  49.70 s  51.28 s       26.47 s   131.17 s    1.9x
+
+  (GMP-ECM at its own B2', 1.16-1.44x the nominal B2.)  mprime's stage 2
+  time hardly depends on the size of N in this range; EDS's lead over it
+  shrinks from 2.1-3.6x at 203 digits to 1.4-2.2x at 302 digits.  Expected
+  time per factor (DERIVED, same probability model for all three, which is
+  an unchecked assumption for mprime's Edwards curves): EDS / mprime
+  0.59-0.61 (N1) and 0.78-0.82 (N2); EDS / GMP-ECM strongest 0.85-0.93.
+  mprime's stage 1 measured slower than GMP-ECM's (1.41 vs 0.96 us per unit
+  of B1 at 203 digits, MEASURED only at B1 = 1e6), which dominates the
+  first ratio.
+
+5.3 Memory (peak RSS, MEASURED, untuned build, single thread)
+
+  B2      GMP-ECM default c200 / c300    EDS c200 / c300
+  1e9          26 /   35 MB                26 /   34 MB
+  1e10         92 /  123 MB               169 /  231 MB
+  1e11        373 /  504 MB               299 /  403 MB
+  1e12        713 /  957 MB               578 /  771 MB
+  1e13       2819 / 3785 MB              2138 / 2842 MB
+  1e14      11645 /   -  MB              4445 / 5886 MB
+  1e15          - /   -                  9289 / 11572 MB (-maxmem 12000)
+
+  EDS's memory grew like B2^0.37-0.39 over 1e11-1e15 and GMP-ECM default's
+  like B2^0.53 (DERIVED fits).  At equal coverage EDS is not always smaller:
+  GMP-ECM with many blocks (-k 8: 713 MB at 1.55e12) and at B2 = 1e10
+  needs less.
+
+5.4 Expected time per factor, three meanings
+
+  (a) Same B2', EDS against GMP-ECM's default (tuned build, DERIVED):
+      0.947 / 0.847 / 0.975 (c200 at B2' 1.44e11 / 1.16e12 / 1.27e13, B1
+      43e6 / 110e6 / 850e6, 50 / 55 / 65 digits) and 0.971 / 0.879 / 0.997
+      (c300).  The independent review's figures 0.945 and 0.967 are this
+      meaning (untuned build).  At equal B2 most of EDS's stage-2 speed
+      pays for the Brent-Suyama probability it lacks (P is 9-11% lower at
+      these three points).
+  (b) Same B2', EDS against GMP-ECM's strongest configuration: 0.911 /
+      0.869 / 0.909 (c200) and 0.926 / 0.887 / 0.924 (c300) (DERIVED).
+  (c) Each method at its own best B1 and B2 (2-D search, MODELLED from
+      measurements): 0.68-0.81 against GMP-ECM's strongest configuration
+      and 0.61-0.71 against GMP-ECM's standard parameters, at 35-70 digits,
+      for both c200 and c300 (table 5.5).
+  Meaning (c) answers "how much faster are factors found"; (a) answers
+  "what happens if only the default stage 2 is swapped"; (b) "what happens
+  at the same coverage against the best GMP-ECM stage 2".
+
+5.5 Parameter table
+
+  Expected time E[t] to find a factor of `dig` digits with -param 3 curves,
+  one thread, each method at its best B1 and B2 (2-D search in steps of
+  10^0.02).  Stage-1 time = measured rate x B1; stage-2 time = log-log
+  interpolation of MEASURED runs (lower envelope over configurations, no
+  extrapolation; leave-one-out error of the interpolation 2-9% mean, 11-17%
+  max); probability = GMP-ECM's ecmprob.  So E[t] is MODELLED from
+  measurements.  "std" = GMP-ECM's standard B1 with its default B2.
+  config: def = default Dickson stage 2, p1 = -power 1, kN = -k N, mm =
+  -maxmem 12000.  GB = EDS planned memory (the RSS of the nearest measured
+  run is within 10% of it).  Rows 55-70 are given for two memory budgets:
+  "12" = only runs with RSS <= 12 GB, "36" = runs with up to 33.6 GB RSS
+  added (-maxmem 34000 under a 40 GB address-space cap).  * = the optimum
+  is at the end of the measured range (GMP-ECM was not run above B2' = 1e15
+  because the next point would take more than 40 minutes).  The full table,
+  with B1/B2 ranges within 1% of the optimum, is
+  eds_research/eds_params_table.txt.
+
+  c200 (stage 1: 0.962 us per unit of B1, MEASURED)
+  dig GB| GMP-ECM best                  | EDS                      | EDS E[t]/
+        | B1     B2'    config   E[t]   | B1     B2      GB  E[t]   | std   GMP
+  35   | 1.7e6  2.5e9  def k2   1477s  | 2.2e6  5e10    0.1 1174s  | 0.701 0.794
+  40   | 5.5e6  1.4e10 def k3   2.9h   | 6e6    2.4e11  0.5 2.2h   | 0.677 0.774
+  45   | 1.6e7  7e10   def k3   20.0h  | 2e7    2.4e12  1.0 14.5h  | 0.659 0.726
+  50   | 6e7    4.4e11 def k4   5.2d   | 5.5e7  1.3e13  2.1 3.7d   | 0.659 0.706
+  55 12| 2e8    1.3e13 p1 k4    30.4d  | 1.6e8  1e14    4.5 20.7d  | 0.614 0.682
+  55 36| 2e8    1.3e13 p1 k4    30.4d  | 1.6e8  1e14    4.5 20.7d  | 0.614 0.682
+  60 12| 7e8    4e13   def k2   158.0d | 4.4e8  5e14    8.9 112.2d | 0.618 0.710
+  60 36| 7e8    4e13   def k2   158.0d | 5e8    1e15   16.9 109.8d | 0.605 0.695
+  65 12| 1.1e9  4e13   def k2   2.2y   | 9e8    1e15    9.0 1.6y   | 0.643 0.737
+  65 36| 1.1e9  4e13   def k2   2.2y   | 1.2e9  3.6e15 33.2 1.5y   | 0.609 0.699
+  70 12| 2.5e9  2e14   def k6   11.2y  | 1.8e9  2e15    9.2 8.5y   | 0.704 0.758
+  70 36| 3.3e9  1e15*  p1 k5    11.1y  | 2e9    5e15   33.6 7.7y   | 0.641 0.695
+
+  c300 (stage 1: 1.878 us per unit of B1, MEASURED)
+  dig GB| GMP-ECM best                  | EDS                      | EDS E[t]/
+        | B1     B2'    config   E[t]   | B1     B2      GB  E[t]   | std   GMP
+  35   | 1.7e6  2.5e9  def k2   2750s  | 2e6    5e10    0.2 2216s  | 0.712 0.806
+  40   | 5e6    1.4e10 def k3   5.4h   | 6e6    2.6e11  0.4 4.2h   | 0.691 0.791
+  45   | 1.6e7  7e10   def k3   37.4h  | 2e7    2.8e12  1.4 27.7h  | 0.671 0.739
+  50   | 5e7    4.4e11 def k4   9.8d   | 5e7    1.3e13  2.8 7.0d   | 0.661 0.712
+  55 12| 2.4e8  2.6e13 p1 k2    56.8d  | 1.7e8  1.3e14 11.0 39.6d  | 0.620 0.696
+  55 36| 2.3e8  2.6e13 p1 k2    56.8d  | 1.8e8  2e14   21.4 39.0d  | 0.611 0.686
+  60 12| 6.3e8  4e13   def k7mm 305.5d | 3.3e8  3e14   11.4 214.0d | 0.620 0.701
+  60 36| 6e8    4e13   def k2   294.7d | 5e8    1e15   23.0 208.9d | 0.606 0.709
+  65 12| 1e9    4e13   def k7mm 4.3y   | 8e8    1e15   11.8 3.2y   | 0.650 0.731
+  65 36| 9e8    4e13   def k2   4.2y   | 9e8    1.8e15 23.5 3.0y   | 0.619 0.718
+  70 12| 1.6e9  4e13   def k7mm 22.7y  | 1.5e9  1.3e15 11.9 16.6y  | 0.699 0.733
+  70 36| 2.5e9  2e14   def k6   21.2y  | 2e9    3.8e15 24.1 15.5y  | 0.651 0.730
+
+  Where the optimum lies (from the same data):
+  * EDS with 12 GB: from 60 digits on, every optimum uses 8.9-11.9 GB, i.e.
+    it is set by the memory budget.  With 36 GB: c200 at 65 and 70 digits
+    plans 33.2-33.6 GB and is still memory-limited; all other rows are
+    interior (c300 plans stop at 21-24 GB by the cost model).
+  * GMP-ECM: at 55-65 digits the larger budget changes nothing for c200,
+    and for c300 lets the default stage 2 run unblocked (3-3.5% better).  At
+    70 digits c200 moves to -power 1 at B2' = 1e15 (limited by the 40-minute
+    rule) and c300 to the default stage 2 at 2e14 (6.5% better).
+  * The 36 GB budget improves EDS's E[t] by 0-9% and GMP-ECM's by 0-6.5%;
+    the ratio EDS/GMP at 55-70 digits is 0.68-0.73 with 36 GB and
+    0.68-0.76 with 12 GB (DERIVED from the table).
+
+5.6 Threads (MEASURED, OpenMP build, wall seconds)
+
+  N    B2    GMP-ECM default  -power 1   EDS 1 thr  EDS 6 thr  EDS 12 thr
+             6 threads        6 threads
+  c200 1e11      8.78            6.27       1.95       0.68        -
+  c200 1e12     43.0            21.6        5.17       1.50       1.70
+  c200 1e13    139.9            76.4       17.25       4.69       4.95
+  c300 1e11     14.4            10.3        3.48       1.22        -
+  c300 1e12     71.2            35.5        9.30       2.64       2.96
+  c300 1e13    229.8           126.0       30.47       9.21      10.18
+
+  (untuned builds; GMP-ECM's ECM stage 2 is essentially single-threaded.)
+
+
+6. Correctness testing
+----------------------
+
+* Unit tests (test_eds, in `make check`): 130 checks.  psi against a
+  textbook recursion and against x(kQ) from independent scalar
+  multiplication; progressions in both modes; random shifts against
+  directly computed Theta; the build and the final shift against direct
+  products for D = 30, 210, 2310, 30030; every failure case of 2.9; primes
+  revealed by inversions (one and two primes) with all values checked
+  modulo the cofactor; psi = 0 modulo N itself.  Moduli: prime and
+  composite, MPZ, MODMULN, REDC and base-2 representations.
+* End to end against GMP-ECM's stage 2 on the same residue (truth from
+  PARI): 1736 curves with planted 15-30 digit factors, including two small
+  factors and divisors of 2^n +- 1, 0 violations; every one of the 1383
+  curves whose stage-1 order is a prime in [B1, B2] was found.
+* The independent review (another agent, its own harness): it found that a
+  factor was lost when two primes of N both had their order in range and an
+  inversion revealed one of them first (the first version reported that gcd
+  and stopped; GMP-ECM -power 1 reports the product).  About 12% of its
+  two-factor runs, 50 misses.  The fix is inv_robust (3.7).  After the fix,
+  a replay of all its runs from the exact Weierstrass points (2698 + 1140 +
+  1178 runs, the last with 4 threads) gave 0 misses and 0 wrong factors.
+* 218 new two-factor curves (both orders in range), 4142 stage-2 runs with
+  the review's harness: 0 misses, 0 wrong factors.
+* Every curve family: -torsion Z5, Z7, Z9, Z10, Z2xZ8, Z3xZ3, Z3xZ6, Z4xZ4,
+  -param 0-4, 6, 7; 150 curves each with two small primes, truth = PARI
+  order of the exact point ecm prints, compared with -power 1 on the same
+  residue: 0 misses, 0 wrong factors, 0 crashes (after the fix of
+  section 7).
+* Constructed small orders 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 30, 210, 2310,
+  4620, alone and with a second prime of order in range: 240 EDS runs, the
+  small-order prime always found, the second prime always found when in
+  range, no errors.  (-power 1 reports only the first prime in the
+  two-prime runs.)
+* Without -eds, GMP-ECM's behaviour is unchanged except for the bug fix of
+  section 7.
+
+
+7. A bug in GMP-ECM: Hessian torsion curves
+-------------------------------------------
+
+For -torsion Z3xZ3 and -torsion Z3xZ6 (Hessian curves x^3 + y^3 + 1 =
+3 D x y) the conversion to Weierstrass form before stage 2 used D = 0: in
+ecm() the curve parameter P.A was set only for Weierstrass and Montgomery
+torsion curves, and the Z3xZ3 builder initialised the curve with D = 0
+before computing D and never stored it.  Stage 1 is unaffected (the Hessian
+addition law does not use D), but stage 2, GMP-ECM's own as well as EDS,
+ran on an unrelated curve and could never find a factor.  In our test both
+stage 2s found 0 factors on 150 curves, against 89 / 108 (Z3xZ3 / Z3xZ6)
+after the fix.  The fix is its own commit on this branch; its message
+explains how to reproduce the bug on unpatched code.
+
+
+8. Prior art
+------------
+
+A separate agent did the literature search (about 50 web searches plus
+direct downloads).  "Read" below means that agent read the passage named.
+Nothing here was checked by a human.
+
+* P. L. Montgomery and A. Kruppa, "Improved stage 2 to P+-1 factoring
+  algorithms", ANTS-VIII, LNCS 5011 (2008), 180-195 (HAL inria-00188192).
+  The template for this work: a P+-1 stage 2 that evaluates along geometric
+  progressions with one convolution, and the sumset decomposition used
+  here.  Read: the introduction ("Those patterns are not present in ECM, so
+  these techniques do not apply there") and the reply to referees appended
+  to the HAL version ("No adaptation to ECM is imminent ... there is no
+  analogue of a geometric progression").  It has no Brent-Suyama extension.
+* A. Kruppa, "Speeding up integer multiplication and factorization", PhD
+  thesis, Nancy, 2010 (HAL tel-01748662).  Read: section 2.1 and the
+  conclusion, which asks "Is a stage 2 for ECM possible that is similarly
+  fast as stage 2 for P-1 and P+1?  Currently it is not clear how it might
+  work".
+* A. Bostan, P. Gaudry and E. Schost, "Linear recurrences with polynomial
+  coefficients and application to integer factorization and Cartier-Manin
+  operator", SIAM J. Comput. 36 (2007), 1777-1806.  Read: section 3 and
+  Theorem 5 of the preprint (shifting the values of a polynomial on an
+  arithmetic progression, with kernel 1/(a + i - d)).  The name "BGS" comes
+  from this result.  (I3) on progressions is its elliptic counterpart; no
+  elliptic version appears in the paper.
+* H. Rosengren, "Elliptic hypergeometric functions", lecture notes,
+  arXiv:1608.06161.  Read: section 1.6.  Prop. 1.6.1, eqs. (1.21)-(1.22),
+  is the interpolation identity behind (I3) in theta-function notation; a
+  footnote traces it to Tannery and Molk, "Elements de la theorie des
+  fonctions elliptiques", vol. III (1898), p. 46 (not read).  The notes give
+  no algorithm and no statement for progressions.
+* M. Ward, "Memoir on elliptic divisibility sequences", Amer. J. Math. 70
+  (1948), 31-74.  Not read.  The relation behind (I2) was read in A. J. van
+  der Poorten and C. S. Swart, "Recurrence relations for elliptic
+  sequences" (arXiv:math/0412293), eq. (1), and in K. Stange's "Formulary
+  for elliptic divisibility sequences and elliptic nets", which also gives
+  (I1).
+* Z. Liao and F. Zhang, "Accelerating Stage 2 in ECM Using Elliptic
+  Divisibility Sequences", Theory of Computing Systems 70(3), 2026, DOI
+  10.1007/s00224-026-10284-9.  THE FULL TEXT WAS NOT READ (paywalled).
+  Read: the abstract and the reference list.  The abstract says the
+  recurrences of the sequence replace the group operations in stage 2 and
+  reports a 10.09% stage-2 speed-up over EECM-MPFQ at Dickson degree 1.
+  The reference list has no Bostan-Gaudry-Schost, no Montgomery-Kruppa and
+  no interpolation or convolution work.  The same authors' "Accelerating
+  Baby-step Giant-step Algorithm for Solving ECDLP Using Elliptic
+  Divisibility Sequences", IACR TCHES 2026(3), 518-540, was read in full:
+  it walks the sequence term by term and uses no convolution.  Our
+  inference is that the ECM paper is a standard continuation with cheaper
+  steps, a different and smaller technique.  That is an inference, and
+  this paper is the main gap in the search.
+* Zhihong Li, "Elliptic curve factoring method via FFTs with division
+  polynomials", PhD thesis, Purdue, 2006 (CERIAS TR 2006-43).  Read: table
+  of contents, abstract, sections 1.3, 3.3 and Algorithm 4.1.1.  It treats
+  psi_m as a polynomial in the curve parameter and evaluates it at many
+  curves at once by FFT.  It is in effect a many-curve stage 1, with no
+  stage 2 of this kind.
+* Prime95/mprime 30.19 (G. Woltman).  Read: ecm.cpp and the header of
+  gwnum/polymult.c in the source.  Its ECM stage 2 builds product trees and
+  goes down a scaled remainder tree ("similar to the GMP-ECM program" in
+  the release notes); only its P-1 stage 2 follows Montgomery-Kruppa.  No
+  division polynomials and no Brent-Suyama extension.  It is also a
+  measured baseline here (5.2).
+* J.-M. Couveignes and R. Lercier, "Elliptic butterflies"
+  (arXiv:2510.27375), introduction read, and the ECFFT papers of
+  Ben-Sasson, Carmon, Kopparty and Levit (arXiv:2107.08473), abstract only.
+  These are FFT analogues that need a rational point of 2-power order, not
+  a shift along the multiples of an arbitrary point.
+* Checked at abstract or snippet level only, and found to use the standard
+  continuation or tree stage 2: Brent-Kruppa-Zimmermann's FFT chapter
+  (section 8.2.4 read in full), GMP-ECM's NEWS and TODO (read), AVX-ECM,
+  EECM, Bos-Kleinjung 2012, Bouvier-Imbert 2020, Miele et al. 2014, FLINT,
+  and A. Hone's Somos-sequence ECM papers (stage 1 only).
+* Not obtained: P. L. Montgomery's 1992 UCLA thesis; D. V. and G. V.
+  Chudnovsky, "Sequences of numbers generated by addition in formal groups
+  and new primality and factorization tests" (1986); R. Shipsey's and
+  C. Swart's theses on elliptic divisibility sequences.
+
+No source found describes an ECM stage 2 that moves products of division
+polynomial values between index progressions by convolutions.  The search
+agent put its confidence that the algorithm is new at about 75-80%, with
+the unread Liao-Zhang paper as the main reason it is not higher.  This is
+a statement about what was found, not a proof of novelty.
+
+
+9. Known limitations and open questions
+---------------------------------------
+
+* No Brent-Suyama extension; whether an analogue exists is open (2.11).
+* At equal B2 the gain in expected time per factor is small (5.4 (a), (b));
+  EDS pays off when B2 is raised (its optimal B2 is 5-35x GMP-ECM's,
+  table 5.5).
+* Memory: about 10 phi(D) residues; at the largest B2 the optimum is set by
+  the memory budget (table 5.5 shows both a 12 GB and a 36 GB budget).
+* Threads: 3.3-3.7x on 6 cores; the start of each progression and the
+  constants are serial.
+* Against Prime95 at 300 digits the stage-2 lead is only 1.4-2.2x, because
+  Prime95's arithmetic is much faster for numbers of this special form.
+* The cost model's constants were fitted on this machine.
+* The probability model used for Prime95's Edwards curves was not checked.
+* Not tested: -eds in a build configured with --enable-gpu beyond
+  compiling it and running test_eds (the GPU stage 2 is separate code and
+  does not use this method on this branch); numbers above 300 digits.
+
+
+10. How to reproduce
+--------------------
+
+Build and unit tests (the default stage 2 is unchanged):
+
+  autoreconf -i
+  ./configure --with-gmp=/usr/local
+  make -j4
+  make check                       # includes test_eds and test.eds
+  ./test_eds 1                     # the 130 unit checks
+
+One run (the -v output shows D, the covered range and the phases):
+
+  ./ecm -v -eds -resume eds_research/bench_out/c200.save 1e6 1e12
+
+The scripts in eds_research/ run `../ecm` unless the environment
+variable ECM says otherwise, write JSON lines, and were always run one
+process at a time under `bash -c 'ulimit -v 16000000; exec timeout <secs>
+<cmd>'` (ulimit -v 40000000 for the 36 GB rows).  Some need PARI/gp,
+gmpy2, and the files c200, c300 and rebase_save.py from gpu_dev/bench/.
+
+  cd eds_research
+  cc -O2 -o tlevel_prob tlevel_prob.c ../.libs/libecm.a -lgmp -lm
+  # end to end with planted factors (truth from PARI/gp):
+  python3 e2e_eds.py 20 10000 2e7 6000 1000 0 auto,210,2310,30030
+  bash run_e2e_all.sh; bash run_e2e_base2.sh
+  # curve families and constructed small orders:
+  python3 fam_e2e.py ../ecm Z3xZ3 150 fam.jsonl
+  python3 small_order.py ../ecm small.jsonl
+  # stage-2 timings at equal coverage (section 5.1):
+  python3 tuned_compare.py ../ecm tuned cmp.jsonl
+  python3 analyse_tuned.py ./tlevel_prob cmp.jsonl
+  # measurements for the parameter table, then the table (5.5):
+  python3 e_measure.py ../ecm e.jsonl
+  python3 f_measure.py ../ecm f.jsonl
+  MAXRSS_MB=12300 PLANMEM=12000 python3 optimal_params.py ./tlevel_prob \
+      ../ecm opt12.txt e.jsonl cmp.jsonl tuned/eds_untuned_mm.jsonl f.jsonl
+  MAXRSS_MB=37000 PLANMEM=34000 python3 optimal_params.py ./tlevel_prob \
+      ../ecm opt36.txt e.jsonl cmp.jsonl tuned/eds_untuned_mm.jsonl f.jsonl
+  python3 combine_tables.py header.txt opt12.txt opt36.txt table.txt
+  # Prime95 baseline (needs an mprime 30.19 binary, not included):
+  python3 mp_bench.py mp.jsonl
+  python3 mp_analyse.py ./tlevel_prob mp.jsonl
+
+The data behind every table are in eds_research/tuned/, bench_out/,
+mprime_out/, review_fix/ and torsion/.  Result files larger than 100 kB
+are not included; their summaries (.analysis, .summary, .log) are.
+eds_research/results.md is the working log with all intermediate results.
+replay_review.py needs the independent review's harness, which is not
+part of this branch.

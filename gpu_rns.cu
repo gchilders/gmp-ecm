@@ -146,6 +146,7 @@ gpu_rns_prof_end (void)
 
 struct gpu_rns {
   int nl, K, P, base;
+  size_t smem_max;                  /* shared memory a block can have */
   std::vector<uint32_t> p;          /* host copy of the primes */
   uint32_t *d_p, *d_pinv;           /* primes, -1/p mod 2^32 */
   uint32_t *d_ws, *d_wsi;           /* [P][2^base]: entry 2^s + k, k < 2^s,
@@ -1325,6 +1326,24 @@ k_mul (uint32_t *r, const uint32_t *a, const uint32_t *b, size_t rowlen,
     }
 }
 
+/* R += A B (Montgomery), all in [0, 2p) */
+__global__ void
+k_muladd (uint32_t *r, const uint32_t *a, const uint32_t *b, size_t rowlen,
+          int rows, int P, int lg, const uint32_t *pr, const uint32_t *pinv)
+{
+  const size_t total = (size_t) rows << lg;
+  for (size_t x = (size_t) blockIdx.x * blockDim.x + threadIdx.x; x < total;
+       x += (size_t) gridDim.x * blockDim.x)
+    {
+      const size_t row = x >> lg, e = x & (((size_t) 1 << lg) - 1);
+      const int i = (int) (row % P);
+      const size_t off = row * rowlen + e;
+      const uint32_t p2 = 2 * pr[i];
+      const uint32_t v = r[off] + rns_mont (a[off], b[off], pr[i], pinv[i]);
+      r[off] = v >= p2 ? v - p2 : v;
+    }
+}
+
 /* ---- host ------------------------------------------------------------- */
 
 static uint64_t
@@ -1435,8 +1454,61 @@ to_limbs (uint32_t *w, int n, const mpz_t a)
   mpz_export (w, &cnt, -1, sizeof (uint32_t), 0, 0, a);
 }
 
+/* The primes for N (NL limbs) and transforms up to 2^LG_WANT: the largest
+   K <= LG_WANT with enough of them, M = prod p > 2^(K+1) Bn^2 with the
+   inputs below Bn: a convolution value is then below 2^K Bn^2 < M / 2, what
+   the CRT's alpha needs (see the top).  P and PM (their product) are set;
+   returns K. */
+static int
+rns_primes (const mpz_t N, int nl, int lg_want, int below_2n,
+            std::vector<uint32_t> &p, mpz_t Pm, int extra)
+{
+  mpz_t T, Bn;
+  mpz_inits (T, Bn, NULL);
+  if (below_2n)
+    mpz_mul_2exp (Bn, N, 1);
+  else
+    mpz_setbit (Bn, 32 * (size_t) nl);
+  int K;
+  for (K = lg_want; K >= 1; K--)
+    {
+      p.clear ();
+      mpz_set_ui (Pm, 1);
+      mpz_mul (T, Bn, Bn);
+      mpz_mul_2exp (T, T, K + 1 + extra);
+      bool enough = false;
+      for (uint32_t c = (RNS_PLIM - 2) >> K; c >= 1 && !enough; c--)
+        {
+          const uint32_t q = (c << K) | 1;
+          if (q >= RNS_PLIM || !is_prime32 (q))
+            continue;
+          p.push_back (q);
+          mpz_mul_ui (Pm, Pm, q);
+          enough = mpz_cmp (Pm, T) > 0;
+        }
+      if (enough)
+        break;
+    }
+  mpz_clears (T, Bn, NULL);
+  return K;
+}
+
+/* the K gpu_rns_create (N, LG_WANT, BELOW_2N, EXTRA) would pick, without
+   a GPU */
+int
+gpu_rns_lg_for (const mpz_t N, int lg_want, int below_2n, int extra)
+{
+  std::vector<uint32_t> p;
+  mpz_t Pm;
+  mpz_init (Pm);
+  int K = rns_primes (N, (int) ((mpz_sizeinbase (N, 2) + 4 + 31) / 32),
+                      lg_want, below_2n, p, Pm, extra);
+  mpz_clear (Pm);
+  return K;
+}
+
 gpu_rns *
-gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
+gpu_rns_create (const mpz_t N, int lg_want, int below_2n, int extra)
 {
   gpu_rns *R = new gpu_rns;
   /* 4 spare bits: results below 2N, and sums of a few of them, fit */
@@ -1444,41 +1516,26 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
   R->d_tmp = NULL;
   R->tmp_words = 0;
 
-  /* the primes: the largest K <= lg_want with enough of them, M = prod p
-     > 2^(K+1) Bn^2 with the inputs below Bn: a convolution value is then
-     below 2^K Bn^2 < M / 2, what the CRT's alpha needs (see the top) */
-  mpz_t Pm, T, Bn;
-  mpz_inits (Pm, T, Bn, NULL);
-  if (below_2n)
-    mpz_mul_2exp (Bn, N, 1);
-  else
-    mpz_setbit (Bn, 32 * (size_t) R->nl);
-  int K;
-  for (K = lg_want; K >= 1; K--)
-    {
-      R->p.clear ();
-      mpz_set_ui (Pm, 1);
-      mpz_mul (T, Bn, Bn);
-      mpz_mul_2exp (T, T, K + 1);
-      bool enough = false;
-      for (uint32_t c = (RNS_PLIM - 2) >> K; c >= 1 && !enough; c--)
-        {
-          const uint32_t p = (c << K) | 1;
-          if (p >= RNS_PLIM || !is_prime32 (p))
-            continue;
-          R->p.push_back (p);
-          mpz_mul_ui (Pm, Pm, p);
-          enough = mpz_cmp (Pm, T) > 0;
-        }
-      if (enough)
-        break;
-    }
+  /* the primes (see rns_primes) */
+  mpz_t Pm;
+  mpz_init (Pm);
+  int K = rns_primes (N, R->nl, lg_want, below_2n, R->p, Pm, extra);
   assert (K >= 1);
   R->K = K;
   R->P = (int) R->p.size ();
   /* in-block transforms up to 2^14 (on an A10, 2^14 in a block is faster
-     than four-step 2 x 2^13; the four-step rows stay 2^13) */
+     than four-step 2 x 2^13; the four-step rows stay 2^13), and as long as
+     a row of them fits in a block's shared memory (2^13 below sm70: 48K) */
+  {
+    int dev, optin = 0;
+    CUDA_CHECK (cudaGetDevice (&dev));
+    CUDA_CHECK (cudaDeviceGetAttribute (&optin,
+                    cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    R->smem_max = optin > 48 * 1024 ? (size_t) optin : 48 * 1024;
+  }
   R->base = K < 14 ? K : 14;
+  while (R->base > 1 && ((size_t) 4 << R->base) > R->smem_max)
+    R->base--;
   const int P = R->P, nl = R->nl, base = R->base;
 
   /* transform tables and scales */
@@ -1598,7 +1655,7 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n)
       inv *= 2 - n0 * inv;
     R->ninv = 0 - inv;
   }
-  mpz_clears (Mi, t, R64, Pm, T, Bn, NULL);
+  mpz_clears (Mi, t, R64, Pm, NULL);
 
   R->d_p = upload (R, R->p);
   R->d_pinv = upload (R, pinv);
@@ -1817,7 +1874,7 @@ to_z (gpu_rns *R, uint32_t *a, size_t sc, const uint32_t *res, size_t rowlen,
     tb /= 2;
   const size_t tsmem = (size_t) tb * R->P * 4;
   static size_t tsmem_set = 0;
-  if (tsmem <= 99 * 1024 && R->nl >= 2)
+  if (tsmem <= R->smem_max && R->nl >= 2)
     {
       if (tsmem > 48 * 1024 && tsmem > tsmem_set)
         {
@@ -2048,6 +2105,23 @@ gpu_rns_mul (gpu_rns *R, uint32_t *r, const uint32_t *a, const uint32_t *b,
              size_t rowlen, int rows, size_t len, int bbc)
 {
   rns_mul (R, r, a, b, rowlen, rows, len, bbc ? rows / R->P : 1);
+}
+
+void
+gpu_rns_muladd (gpu_rns *R, uint32_t *r, const uint32_t *a,
+                const uint32_t *b, size_t rowlen, int rows, size_t len)
+{
+  int lg = 0;
+  while (((size_t) 1 << lg) < len)
+    lg++;
+  assert (((size_t) 1 << lg) == len);
+  rns_prof.lg = lg;
+  rp_begin ();
+  k_muladd<<<flat_blocks ((size_t) rows << lg), 256>>> (r, a, b, rowlen, rows,
+                                                        R->P, lg, R->d_p,
+                                                        R->d_pinv);
+  CUDA_CHECK (cudaGetLastError ());
+  rp_end (RP_MUL);
 }
 
 static uint32_t *

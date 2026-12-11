@@ -1,0 +1,66 @@
+
+c200 = 200-digit input, stage 1 = 0.962 us x B1 (measured)
+dig| standard: B1   B2'     curves  E[t]   | GMP-ECM best: B1  B2'     config        curves  E[t]
+   | EDS best:   B1   B2      D         MB   curves  E[t]   | EDS/std EDS/GMP
+35 | 1e6    1e9     1116    1673s  | 1.7e6  2.5e9   def k=2       611     1477s    0.1G
+   | 2.2e6  5e10     163590    131   348     1174s  | 0.701   0.794
+40 | 3e6    5.7e9   2872    3.3h   | 5.5e6  1.4e10  def k=3       1371    2.9h     0.2G
+   | 6e6    2.4e11   510510    501   991     2.2h   | 0.677   0.774
+45 | 1.1e7  3.5e10  5429    22.0h  | 1.6e7  7e10    def k=3       3402    20.0h    0.4G
+   | 2e7    2.4e12   1452990   1047  1905    14.5h  | 0.659   0.726
+50 | 4.3e7  2.4e11  9009    5.6d   | 6e7    4.4e11  def k=4       5991    5.2d     0.7G
+   | 5.5e7  1.3e13   2649570   2077  4362    3.7d   | 0.659   0.706
+55 | 1.1e8  7.8e11  21207   33.7d  | 2e8    1.3e13  p1 k=4        9812    30.4d    2.8G
+   | 1.6e8  1e14     9699690   4458  8607    20.7d  | 0.614   0.682
+60 | 2.6e8  3.2e12  49588   181.5d | 7e8    4e13    def k=2       14729   158.0d  11.4G
+   | 5e8    1e15     26193090  16902 14405   109.8d | 0.605   0.695
+65 | 8.5e8  1.6e13  81676   2.5y   | 1.1e9  4e13    def k=2       53071   2.2y    11.4G
+   | 1.2e9  3.6e15   45555510  33234 32138   1.5y   | 0.609   0.699
+70 | 2.9e9  1.1e14  119095  12.1y  | 3.3e9  1e15*   p1 k=5        85732   11.1y   23.2G
+   | 2e9    5e15     48969690  33594 103911  7.7y   | 0.641   0.695
+flatness: ranges of B1 and B2 with E within 1% of the optimum
+  35  GMP B1 1.4e6-2.2e6 B2 2.5e9-2.8e9 | EDS B1 1.7e6-3e6 B2 2.2e10-1.2e11
+  40  GMP B1 4.6e6-6.6e6 B2 1.4e10-1.5e10 | EDS B1 4.4e6-7.9e6 B2 1.7e11-5e11
+  45  GMP B1 1.3e7-2.1e7 B2 7.2e10-7.9e10 | EDS B1 1.4e7-2.6e7 B2 1.1e12-4.8e12
+  50  GMP B1 4.6e7-6.9e7 B2 4.4e11-4.6e11 | EDS B1 4.2e7-7.2e7 B2 6.9e12-2.2e13
+  55  GMP B1 1.6e8-3e8 B2 7.2e12-3e13 | EDS B1 1.3e8-2.2e8 B2 6.6e13-2e14
+  60  GMP B1 5.2e8-8.7e8 B2 4.2e13-4.6e13 | EDS B1 4e8-6.6e8 B2 5.5e14-1.5e15
+  65  GMP B1 7.9e8-1.3e9 B2 4.2e13-4.6e13 | EDS B1 7.9e8-1.7e9 B2 1.4e15-5.8e15
+  70  GMP B1 2.5e9-4.2e9 B2 7.2e14-1e15 | EDS B1 1.6e9-3e9 B2 3.8e15-1e16
+
+c300 = 300-digit input, stage 1 = 1.878 us x B1 (measured)
+dig| standard: B1   B2'     curves  E[t]   | GMP-ECM best: B1  B2'     config        curves  E[t]
+   | EDS best:   B1   B2      D         MB   curves  E[t]   | EDS/std EDS/GMP
+35 | 1e6    1e9     1116    3112s  | 1.7e6  2.5e9   def k=2       611     2750s    0.1G
+   | 2e6    5e10     163590    178   358     2216s  | 0.712   0.806
+40 | 3e6    5.7e9   2872    6.1h   | 5e6    1.4e10  def k=3       1514    5.4h     0.2G
+   | 6e6    2.6e11   510510    371   977     4.2h   | 0.691   0.791
+45 | 1.1e7  3.5e10  5429    41.2h  | 1.6e7  7e10    def k=3       3402    37.4h    0.5G
+   | 2e7    2.8e12   1231230   1396  1866    27.7h  | 0.671   0.739
+50 | 4.3e7  2.4e11  9009    10.6d  | 5e7    4.4e11  def k=4       6645    9.8d     0.9G
+   | 5e7    1.3e13   2649570   2828  4510    7.0d   | 0.661   0.712
+55 | 1.1e8  7.8e11  21207   63.8d  | 2.3e8  2.6e13  p1 k=2        7977    56.8d    7.6G
+   | 1.8e8  2e14     13123110  21430 7069    39.0d  | 0.611   0.686
+60 | 2.6e8  3.2e12  49588   345.0d | 6e8    4e13    def k=2       16267   294.7d  15.4G
+   | 5e8    1e15     26193090  23000 14903   208.9d | 0.606   0.709
+65 | 8.5e8  1.6e13  81676   4.9y   | 9e8    4e13    def k=2       63694   4.2y    15.4G
+   | 9e8    1.8e15   30591330  23512 43630   3.0y   | 0.619   0.718
+70 | 2.9e9  9.1e13  121009  23.8y  | 2.5e9  2e14    def k=6       117169  21.2y   15.4G
+   | 2e9    3.8e15   35705670  24102 111957  15.5y  | 0.651   0.730
+flatness: ranges of B1 and B2 with E within 1% of the optimum
+  35  GMP B1 1.3e6-1.9e6 B2 2.5e9-2.8e9 | EDS B1 1.5e6-2.8e6 B2 2.1e10-1.1e11
+  40  GMP B1 4e6-6.3e6 B2 1.4e10-1.5e10 | EDS B1 4.4e6-7.9e6 B2 1.7e11-5.8e11
+  45  GMP B1 1.2e7-1.9e7 B2 7.2e10-8.3e10 | EDS B1 1.4e7-2.6e7 B2 1.2e12-5.8e12
+  50  GMP B1 4e7-6.6e7 B2 4.4e11-4.6e11 | EDS B1 4e7-7.2e7 B2 7.9e12-3.5e13
+  55  GMP B1 1.4e8-3e8 B2 8.3e12-3.6e13 | EDS B1 1.4e8-2.3e8 B2 1.3e14-2.5e14
+  60  GMP B1 4.8e8-7.6e8 B2 4.2e13-4.6e13 | EDS B1 3.6e8-6e8 B2 5.2e14-1.3e15
+  65  GMP B1 6.9e8-1.2e9 B2 4.2e13-4.8e13 | EDS B1 6.3e8-1.2e9 B2 9.5e14-2.6e15
+  70  GMP B1 1.7e9-2.9e9 B2 1.9e14-2.1e14 | EDS B1 1.3e9-2.8e9 B2 2e15-6.6e15
+
+Stage-2 models (lower envelope of measured runs, log-log interpolation):
+  c200 DEF 13 points, B2 1.29e+08..3.15e+14, leave-one-out error max 16% mean 8%
+  c200 EDS 21 points, B2 1e+07..1e+16, leave-one-out error max 11% mean 2%
+  c200 P1  16 points, B2 1.02e+07..1.06e+15, leave-one-out error max 11% mean 8%
+  c300 DEF 13 points, B2 1.29e+08..3.15e+14, leave-one-out error max 17% mean 9%
+  c300 EDS 21 points, B2 1e+07..1e+16, leave-one-out error max 12% mean 3%
+  c300 P1  15 points, B2 1.02e+07..3.15e+14, leave-one-out error max 12% mean 8%
