@@ -121,7 +121,21 @@ continuation and the usual default B2), add "-cpustage2":
 
   $ echo "(2^835+1)/33" | ./ecm -gpu -cpustage2 1e4
 
-The only parametrization compatible with GPU code is "-param 3".
+The GPU code takes "-param 4" (the default with -gpu) and "-param 3", with
+sigmas below 2^32:
+
+  $ echo "(2^835+1)/33" | ./ecm -gpu 1e6                  (-param 4)
+  $ echo "(2^835+1)/33" | ./ecm -gpu -param 3 1e6         (the default before)
+
+"-param 4" uses twisted Edwards curves -x^2 + y^2 = 1 + d x^2 y^2 with
+torsion Z/6 (edwards.c).  Step 1 runs on the GPU in Edwards form
+(gpu_edw.cu); step 2 (EDS-BGS, polynomial or baby-step giant-step, on the
+GPU or the CPU) runs on the Montgomery curve the Edwards curve is
+birational to.  The CPU runs the same curves without -gpu
+("ecm -param 4 -sigma 4:k").  Inputs of N | 2^n -/+ 1 may run step 1
+modulo 2^n -/+ 1 ("-nobase2" turns this off).  Where -param 4 cannot run
+(above 24572 bits, or a build without its kernels) the default is
+-param 3, with the message "GPU: using -param 3 (...)".
 
 You can save the end of step 1 with "-save" and resume it later, on the GPU
 too:
@@ -129,7 +143,7 @@ too:
   $ ./ecm -gpu -resume saved.txt 1e4 1e6
 
 With "-gpu", consecutive lines for the same number that are ECM with
-"-param 3" and the same B1done are resumed together as one GPU batch (their
+"-param 3" or "-param 4" and the same B1done are resumed together as one GPU batch (their
 sigmas need not be consecutive; "-gpucurves n" caps the batch size).  If B1 is
 larger than the saved B1done, step 1 is continued on the GPU from B1done to
 B1 (giving exactly the residue a run from scratch to B1 would), then step 2

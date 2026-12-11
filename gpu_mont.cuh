@@ -1099,6 +1099,374 @@ GM_DEV void gm_mul_ui_eo (uint32_t (&r)[L], const uint32_t (&a)[L],
   gm_eo_final<L> (r, p, q);
 }
 
+/* ---- solo squaring, even L: even/odd accumulators -------------------- */
+
+/* a^2 = sum_r a_r W^r (a_r W^r + 2 sum_(i>r) a_i W^i): row r of the
+ * interleaved (CIOS) product needs only the multiplicand limbs i >= r, at
+ * the same accumulator positions as in gm_mul_eo, with the limbs above r
+ * doubled.  The doubling uses D = 2a (L limbs: a < R/4): D_i = 2 a_i mod W
+ * + c_(i-1), c_k = a_k >> 31, so for row r the multiplicand is u_r = a_r,
+ * u_(r+1) = D_(r+1) - c_r (= 2 a_(r+1) mod W), u_i = D_i above; a_r itself
+ * is recomputed from D.  The partial sums of rows 0..r agree with those of
+ * a * a modulo W^(r+1) (they differ by a multiple of W^(r+1)), so every
+ * quotient digit and the result are exactly those of gm_mul_eo (a, a); a
+ * partial sum is below 2a W^(r+1), so the accumulator bounds of gm_mul_eo
+ * hold (2a + m < R).  Rows after the first skip their leading products, so
+ * the shift by two limbs is done by the reduction's odd chain instead. */
+
+/* multiplicand limb I of square row RW (see above), from D */
+template<int L>
+GM_DEV uint32_t gm_sq_u (const uint32_t (&d)[L], int rw, int i)
+{
+  if (i == rw)
+    return __funnelshift_r (d[rw], rw + 1 < L ? d[rw + 1 < L ? rw + 1 : 0]
+                                              : 0u, 1);
+  if (i == rw + 1)
+    return d[i] & ~1u;
+  return d[i];
+}
+
+/* x (+)= u_(j+o) y over even j with j + o >= RW, one fused chain (fresh
+   carry); FIRST: x = the products.  Returns whether any product was added
+   (the carry out of x[L-1] is then in CC unless LAST_NOCC). */
+template<int L, bool FIRST, bool LAST_NOCC>
+GM_DEV bool gm_sq_mad (uint32_t (&x)[L], const uint32_t (&d)[L], int o,
+                       int rw, uint32_t y)
+{
+  bool any = false;
+#pragma unroll
+  for (int j = 0; j < L; j += 2)
+    {
+      if (j + o < rw)
+        continue;
+      const uint32_t u = gm_sq_u<L> (d, rw, j + o);
+      if (FIRST)
+        {
+          x[j] = u * y;
+          x[j + 1] = __umulhi (u, y);
+        }
+      else
+        {
+          x[j] = !any ? madlo_cc (u, y, x[j]) : madclo_cc (u, y, x[j]);
+          x[j + 1] = LAST_NOCC && j == L - 2 ? madchi (u, y, x[j + 1])
+                                             : madchi_cc (u, y, x[j + 1]);
+        }
+      any = true;
+    }
+  return any;
+}
+
+/* square row RW >= 1; on entry p holds the old Q, q the old P */
+template<int L, int RW>
+GM_DEV void gm_sq_row (uint32_t (&p)[L], uint32_t (&q)[L],
+                       const uint32_t (&d)[L], const uint32_t (&m)[L],
+                       uint32_t mp0)
+{
+  const uint32_t y = gm_sq_u<L> (d, RW, RW);
+  /* limb 0 = old Q[0] + old P[1] gets no product in this row */
+  const uint32_t qm = (p[0] + q[1]) * mp0;
+  /* Q' = (old P >> 2 limbs) + carry of limb 0 + qm m_odd */
+  p[0] = add_cc (p[0], q[1]);
+#pragma unroll
+  for (int j = 0; j < L - 2; j += 2)
+    {
+      q[j] = madclo_cc (m[j + 1], qm, q[j + 2]);
+      q[j + 1] = madchi_cc (m[j + 1], qm, q[j + 3]);
+    }
+  q[L - 2] = madclo_cc (m[L - 1], qm, 0);
+  q[L - 1] = madchi (m[L - 1], qm, 0);
+  /* products: even limbs into P (carry to limb L), odd limbs into Q */
+  if (gm_sq_mad<L, false, false> (p, d, 0, RW, y))
+    q[L - 1] = addc (q[L - 1], 0);
+  gm_sq_mad<L, false, true> (q, d, 1, RW, y);
+  /* P reduction: limb 0 becomes zero */
+  gm_eo_mad<L, false> (p, m, 0, qm);
+  q[L - 1] = addc (q[L - 1], 0);
+}
+
+template<int L, int RW>
+struct gm_sq_rows {
+  GM_DEV static void run (uint32_t (&p)[L], uint32_t (&q)[L],
+                          const uint32_t (&d)[L], const uint32_t (&m)[L],
+                          uint32_t mp0)
+  {
+    gm_sq_row<L, RW> (p, q, d, m, mp0);
+    gm_sq_row<L, RW + 1> (q, p, d, m, mp0);
+    gm_sq_rows<L, RW + 2>::run (p, q, d, m, mp0);
+  }
+};
+template<int L>
+struct gm_sq_rows<L, L> {
+  GM_DEV static void run (uint32_t (&)[L], uint32_t (&)[L],
+                          const uint32_t (&)[L], const uint32_t (&)[L],
+                          uint32_t) {}
+};
+
+/* r = a^2 / R mod m, solo, L even; equal to gm_mul_eo (r, a, a, m, mp0).
+   r may alias a. */
+template<int L>
+GM_DEV void gm_sqr_eo (uint32_t (&r)[L], const uint32_t (&a)[L],
+                       const uint32_t (&m)[L], uint32_t mp0)
+{
+  uint32_t d[L], p[L], q[L];
+  d[0] = a[0] << 1;
+#pragma unroll
+  for (int k = 1; k < L; k++)
+    d[k] = __funnelshift_l (a[k - 1], a[k], 1);
+  /* row 0 */
+  {
+    const uint32_t y = a[0];
+    gm_sq_mad<L, true, false> (p, d, 0, 0, y);
+    gm_sq_mad<L, true, false> (q, d, 1, 0, y);
+    const uint32_t qm = p[0] * mp0;
+    gm_eo_mad<L, false> (q, m, 1, qm);
+    gm_eo_mad<L, false> (p, m, 0, qm);
+    q[L - 1] = addc (q[L - 1], 0);
+  }
+  /* rows 1 .. L-1: odd rows with the arrays swapped */
+  gm_sq_row<L, 1> (q, p, d, m, mp0);
+  gm_sq_rows<L, 2>::run (p, q, d, m, mp0);
+  /* L rows: the last (odd) one had the arrays swapped, so P is in q */
+  gm_eo_final<L> (r, q, p);
+}
+
+/* ---- solo product and squaring, odd L: even/odd accumulators ---------- */
+
+/* The same algorithms (gm_mul_eo, gm_sqr_eo) for an odd number L of limbs:
+ * the accumulators get LE = L + 1 entries (P at limbs 0..L, Q at 1..L+1),
+ * the missing multiplicand limb L counts as zero (its products are left
+ * out; a carry chain over it becomes two additions), and there are L rows,
+ * so R = W^L, the quotient digits and the result are those of the L-limb
+ * product.  Q[L] (limb L + 1) stays zero by the bounds. */
+
+/* x (+)= a_(j+o) y over even j < LE, a_i = 0 for i >= L; FIRST: x = ... */
+template<int LE, int L, bool FIRST>
+GM_DEV void gm_eox_mad (uint32_t (&x)[LE], const uint32_t (&a)[L], int o,
+                        uint32_t y)
+{
+#pragma unroll
+  for (int j = 0; j < LE; j += 2)
+    {
+      const int i = j + o;
+      const uint32_t ai = a[i < L ? i : 0];
+      if (FIRST)
+        {
+          x[j] = i < L ? ai * y : 0u;
+          x[j + 1] = i < L ? __umulhi (ai, y) : 0u;
+        }
+      else if (i < L)
+        {
+          x[j] = j == 0 ? madlo_cc (ai, y, x[j]) : madclo_cc (ai, y, x[j]);
+          x[j + 1] = madchi_cc (ai, y, x[j + 1]);
+        }
+      else
+        {
+          x[j] = addc_cc (x[j], 0);
+          x[j + 1] = addc_cc (x[j + 1], 0);
+        }
+    }
+}
+
+/* x = a_(j+1) y + (x >> 2 limbs) + CC over even j < LE */
+template<int LE, int L>
+GM_DEV void gm_eox_mad_shift (uint32_t (&x)[LE], const uint32_t (&a)[L],
+                              uint32_t y)
+{
+#pragma unroll
+  for (int j = 0; j < LE - 2; j += 2)
+    {
+      x[j] = madclo_cc (a[j + 1], y, x[j + 2]);
+      x[j + 1] = madchi_cc (a[j + 1], y, x[j + 3]);
+    }
+  if (LE - 1 < L)
+    {
+      x[LE - 2] = madclo_cc (a[LE - 1 < L ? LE - 1 : 0], y, 0);
+      x[LE - 1] = madchi (a[LE - 1 < L ? LE - 1 : 0], y, 0);
+    }
+  else
+    {
+      x[LE - 2] = addc (0, 0);
+      x[LE - 1] = 0;
+    }
+}
+
+template<int LE, int L, bool FIRST>
+GM_DEV void gm_eox_row (uint32_t (&p)[LE], uint32_t (&q)[LE],
+                        const uint32_t (&a)[L], uint32_t x,
+                        const uint32_t (&m)[L], uint32_t mp0)
+{
+  if (FIRST)
+    {
+      gm_eox_mad<LE, L, true> (p, a, 0, x);
+      gm_eox_mad<LE, L, true> (q, a, 1, x);
+    }
+  else
+    {
+      p[0] = add_cc (p[0], q[1]);
+      gm_eox_mad_shift<LE, L> (q, a, x);
+      gm_eox_mad<LE, L, false> (p, a, 0, x);
+      q[LE - 1] = addc (q[LE - 1], 0);
+    }
+  const uint32_t qm = p[0] * mp0;
+  gm_eox_mad<LE, L, false> (q, m, 1, qm);
+  gm_eox_mad<LE, L, false> (p, m, 0, qm);
+  q[LE - 1] = addc (q[LE - 1], 0);
+}
+
+template<int LE, int L, int I, bool DONE = (I >= L)>
+struct gm_eox_rows {
+  GM_DEV static void run (uint32_t (&p)[LE], uint32_t (&q)[LE],
+                          const uint32_t (&a)[L], const uint32_t (&b)[L],
+                          const uint32_t (&m)[L], uint32_t mp0)
+  {
+    gm_eox_row<LE, L, I == 0> (p, q, a, b[I], m, mp0);
+    if constexpr (I + 1 < L)
+      gm_eox_row<LE, L, false> (q, p, a, b[I + 1], m, mp0);
+    gm_eox_rows<LE, L, I + 2>::run (p, q, a, b, m, mp0);
+  }
+};
+template<int LE, int L, int I>
+struct gm_eox_rows<LE, L, I, true> {
+  GM_DEV static void run (uint32_t (&)[LE], uint32_t (&)[LE],
+                          const uint32_t (&)[L], const uint32_t (&)[L],
+                          const uint32_t (&)[L], uint32_t) {}
+};
+
+/* r = (Q + P[1]) + W (P >> 2) after an even number of row swaps */
+template<int LE, int L>
+GM_DEV void gm_eox_final (uint32_t (&r)[L], const uint32_t (&p)[LE],
+                          const uint32_t (&q)[LE])
+{
+  r[0] = add_cc (q[0], p[1]);
+#pragma unroll
+  for (int k = 1; k < L - 1; k++)
+    r[k] = addc_cc (q[k], p[k + 1]);
+  r[L - 1] = addc (q[L - 1], p[L]);
+}
+
+/* r = a * b / R mod m, solo, L odd (r may alias a or b) */
+template<int L>
+GM_DEV void gm_mul_eox (uint32_t (&r)[L], const uint32_t (&a)[L],
+                        const uint32_t (&b)[L], const uint32_t (&m)[L],
+                        uint32_t mp0)
+{
+  static_assert (L % 2 == 1 && L >= 3, "odd L only");
+  constexpr int LE = L + 1;
+  uint32_t p[LE], q[LE];
+  gm_eox_rows<LE, L, 0>::run (p, q, a, b, m, mp0);
+  /* L rows, the last one (even) unswapped: P in p */
+  gm_eox_final<LE, L> (r, p, q);
+}
+
+/* squaring, odd L: x (+)= u_(j+o) y over even j < LE with RW <= j + o < L */
+template<int LE, int L, bool FIRST, bool LAST_NOCC>
+GM_DEV bool gm_sqx_mad (uint32_t (&x)[LE], const uint32_t (&d)[L], int o,
+                        int rw, uint32_t y)
+{
+  bool any = false;
+#pragma unroll
+  for (int j = 0; j < LE; j += 2)
+    {
+      const int i = j + o;
+      if (FIRST)
+        {
+          const uint32_t u = gm_sq_u<L> (d, rw, i < L ? i : 0);
+          x[j] = i < L ? u * y : 0u;
+          x[j + 1] = i < L ? __umulhi (u, y) : 0u;
+          continue;
+        }
+      if (i < rw)
+        continue;
+      const bool last = LAST_NOCC && j == LE - 2;
+      if (i < L)
+        {
+          const uint32_t u = gm_sq_u<L> (d, rw, i);
+          x[j] = !any ? madlo_cc (u, y, x[j]) : madclo_cc (u, y, x[j]);
+          x[j + 1] = last ? madchi (u, y, x[j + 1])
+                          : madchi_cc (u, y, x[j + 1]);
+          any = true;
+        }
+      else if (any)
+        {
+          x[j] = addc_cc (x[j], 0);
+          x[j + 1] = last ? addc (x[j + 1], 0) : addc_cc (x[j + 1], 0);
+        }
+    }
+  return any;
+}
+
+/* square row RW >= 1, odd L; on entry p holds the old Q, q the old P */
+template<int LE, int L, int RW>
+GM_DEV void gm_sqx_row (uint32_t (&p)[LE], uint32_t (&q)[LE],
+                        const uint32_t (&d)[L], const uint32_t (&m)[L],
+                        uint32_t mp0)
+{
+  const uint32_t y = gm_sq_u<L> (d, RW, RW);
+  const uint32_t qm = (p[0] + q[1]) * mp0;
+  p[0] = add_cc (p[0], q[1]);
+  gm_eox_mad_shift<LE, L> (q, m, qm);
+  if (gm_sqx_mad<LE, L, false, false> (p, d, 0, RW, y))
+    q[LE - 1] = addc (q[LE - 1], 0);
+  gm_sqx_mad<LE, L, false, true> (q, d, 1, RW, y);
+  gm_eox_mad<LE, L, false> (p, m, 0, qm);
+  q[LE - 1] = addc (q[LE - 1], 0);
+}
+
+template<int LE, int L, int RW, bool DONE = (RW >= L)>
+struct gm_sqx_rows {
+  GM_DEV static void run (uint32_t (&p)[LE], uint32_t (&q)[LE],
+                          const uint32_t (&d)[L], const uint32_t (&m)[L],
+                          uint32_t mp0)
+  {
+    gm_sqx_row<LE, L, RW> (p, q, d, m, mp0);
+    if constexpr (RW + 1 < L)
+      gm_sqx_row<LE, L, RW + 1> (q, p, d, m, mp0);
+    gm_sqx_rows<LE, L, RW + 2>::run (p, q, d, m, mp0);
+  }
+};
+template<int LE, int L, int RW>
+struct gm_sqx_rows<LE, L, RW, true> {
+  GM_DEV static void run (uint32_t (&)[LE], uint32_t (&)[LE],
+                          const uint32_t (&)[L], const uint32_t (&)[L],
+                          uint32_t) {}
+};
+
+/* r = a^2 / R mod m, solo, L odd; equal to gm_mul_eox (r, a, a, m, mp0) */
+template<int L>
+GM_DEV void gm_sqr_eox (uint32_t (&r)[L], const uint32_t (&a)[L],
+                        const uint32_t (&m)[L], uint32_t mp0)
+{
+  static_assert (L % 2 == 1 && L >= 3, "odd L only");
+  constexpr int LE = L + 1;
+  uint32_t d[L], p[LE], q[LE];
+  d[0] = a[0] << 1;
+#pragma unroll
+  for (int k = 1; k < L; k++)
+    d[k] = __funnelshift_l (a[k - 1], a[k], 1);
+  {
+    const uint32_t y = a[0];
+    gm_sqx_mad<LE, L, true, false> (p, d, 0, 0, y);
+    gm_sqx_mad<LE, L, true, false> (q, d, 1, 0, y);
+    const uint32_t qm = p[0] * mp0;
+    gm_eox_mad<LE, L, false> (q, m, 1, qm);
+    gm_eox_mad<LE, L, false> (p, m, 0, qm);
+    q[LE - 1] = addc (q[LE - 1], 0);
+  }
+  gm_sqx_row<LE, L, 1> (q, p, d, m, mp0);
+  gm_sqx_rows<LE, L, 2>::run (p, q, d, m, mp0);
+  gm_eox_final<LE, L> (r, p, q);
+}
+
+/* odd solo L from GM_EOX_MIN_L limbs use the odd even/odd forms */
+#ifndef GM_EOX_MIN_L
+#define GM_EOX_MIN_L 3
+#endif
+template<int L, bool SOLO>
+struct gm_use_eox {
+  static constexpr bool value = SOLO && L >= GM_EOX_MIN_L && L >= 3
+                                && L % 2 == 1;
+};
+
 /* the even/odd product for solo kernels of even L */
 template<int L, bool SOLO>
 struct gm_use_eo {
@@ -1113,6 +1481,8 @@ GM_DEV void gm_mul (const G &g, uint32_t (&r)[L],
 {
   if constexpr (gm_use_eo<L, SOLO>::value)
     gm_mul_eo<L> (r, a, b, m, mp0);
+  else if constexpr (gm_use_eox<L, SOLO>::value)
+    gm_mul_eox<L> (r, a, b, m, mp0);
   else if constexpr (!SOLO && L >= (G::wide ? 4 : 2))
     gm_mul_dist<L> (g, r, a, b, m, mp0);
   else
@@ -1252,10 +1622,19 @@ GM_DEV void gm_sqr (const G &g, uint32_t (&r)[L],
                     uint32_t mp0)
 {
 #ifndef GM_SOLO_OLD_SQR
-  /* the even/odd product beats the squaring below, whose rows shift the
-     pairs as gm_row does */
+  /* even L: the even/odd squaring (GM_SOLO_EO_MUL_SQR: the even/odd
+     product instead); both beat gm_sqr_solo, whose rows shift the pairs as
+     gm_row does */
   if constexpr (gm_use_eo<L, SOLO>::value)
-    gm_mul_eo<L> (r, a, a, m, mp0);
+    {
+#ifndef GM_SOLO_EO_MUL_SQR
+      gm_sqr_eo<L> (r, a, m, mp0);
+#else
+      gm_mul_eo<L> (r, a, a, m, mp0);
+#endif
+    }
+  else if constexpr (gm_use_eox<L, SOLO>::value)
+    gm_sqr_eox<L> (r, a, m, mp0);
   else
 #endif
   if (SOLO && L > 1)

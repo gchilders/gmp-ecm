@@ -668,9 +668,10 @@ write_resumefile (char *fn, int method, ecm_params params,
           mpz_mod (tmp_x, tmp_x, n->n);
           write_resumefile_line (file, method, params->B1done, params->sigma,
 				 params->sigma_is_A, params->E->type,
-                                 /* since the gpu version always uses -param 3,
-                                    we hardcode it in the save file */
-				 ECM_PARAM_BATCH_32BITS_D,
+                                 /* the GPU's parametrization: 3 (its
+                                    default) or 4 (-param 4) */
+				 params->param == ECM_PARAM_DEFAULT
+				 ? ECM_PARAM_BATCH_32BITS_D : params->param,
 				 tmp_x, NULL, n, orig_x0, orig_y0,
 				 comment);
           if (!sigma_list)

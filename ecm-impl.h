@@ -737,6 +737,28 @@ int get_curve_from_param3 (mpres_t, mpres_t, mpz_t, mpmod_t);
 #define get_default_param __ECM(get_default_param)
 int get_default_param (int, double, int);
 
+/* edwards.c: -param 4 (ECM_PARAM_EDWARDS_Z6) */
+#define get_curve_from_param4 __ECM(get_curve_from_param4)
+int get_curve_from_param4 (mpz_t, mpres_t, mpres_t, mpz_t, mpmod_t);
+#define edw_t6_curve __ECM(edw_t6_curve)
+int edw_t6_curve (mpz_t, mpz_t, mpz_t, mpz_t, mpz_t, mpz_t, const mpz_t,
+                  const mpz_t);
+#define edw_t6_curves __ECM(edw_t6_curves)
+void edw_t6_curves (int *, mpz_t *, mpz_t *, mpz_t *, mpz_t *, mpz_t *,
+                    const uint32_t *, unsigned, const mpz_t);
+#define edw_batch_invert __ECM(edw_batch_invert)
+unsigned edw_batch_invert (mpz_t *, int *, mpz_t *, const int *, unsigned,
+                           const mpz_t);
+#define edw_to_montgomery __ECM(edw_to_montgomery)
+void edw_to_montgomery (mpz_t *, int *, mpz_t *, mpz_t *, mpz_t *,
+                        const int *, unsigned, const mpz_t);
+#define edw_ref_recode __ECM(edw_ref_recode)
+uint32_t *edw_ref_recode (const mpz_t, int, size_t *, uint64_t *, uint64_t *);
+#define edw_ref_stage1 __ECM(edw_ref_stage1)
+int edw_ref_stage1 (mpz_t *, mpz_t *, mpz_t *, mpz_t *, const mpz_t,
+                    const mpz_t *, const mpz_t *, const mpz_t *, unsigned,
+                    const uint32_t *, size_t, int, int, float *, float *);
+
 /* sets_long.c */
 /* A set of long ints */
 typedef struct {

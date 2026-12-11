@@ -7,6 +7,7 @@
 #include "gpu_stage1.h"
 #include "gpu_stage2.h"
 #include "gpu_s2poly.h"
+#include "gpu_edw.h"
 #include "gpu_eds.h"
 
 
@@ -228,6 +229,174 @@ gpu_eds_plan (eds_plan_t *pl, mpmod_t modulus, mpz_t n, mpz_t B2min,
 }
 
 
+/* -param 4: stage 1 on the GPU in twisted Edwards form (gpu_edw.h) for the
+   curves (xE[i], yE[i], d[i]) with the exponent S, recoded once per call
+   into the kernel's op stream.  Every curve whose skip[i] is 0 gets
+   factors[i] = its Montgomery x = (Z+Y)/(Z-Y) of [S] P (the residue that
+   stage 2 and the save files take; one batched inversion for the batch),
+   or, with array_found[i] = ECM_FACTOR_FOUND_STEP1, a factor: gcd (Z-Y, N)
+   when [S] P is the neutral element mod some p (exactly when the
+   Montgomery ladder's Z is 0 mod p), or the kernel's gcd when the
+   inversion that makes the curve's table affine fails.  GMPECM_EDW_REF in
+   the environment runs the GMP reference of edwards.c instead of the GPU
+   (for checks).  Returns ECM_NO_FACTOR_FOUND, ECM_FACTOR_FOUND_STEP1 or
+   ECM_ERROR. */
+static int
+gpu_edw_run_stage1 (mpz_t *factors, int *array_found, const int *skip,
+                    const mpz_t N, const mpz_t s, mpz_t *xE, mpz_t *yE,
+                    mpz_t *d, unsigned nb_curves, uint32_t sigma0,
+                    float *gputime, int verbose, int base2)
+{
+  size_t bits = mpz_sizeinbase (N, 2), nops;
+  uint64_t ndbl = 0, nadd = 0;
+  int w, rc, youpi = ECM_NO_FACTOR_FOUND, *found, *skip2;
+  int use_ref = getenv ("GMPECM_EDW_REF") != NULL;
+  uint32_t *ops;
+  float btime = 0;
+  long st = cputime ();
+  mpz_t *X;
+  unsigned i;
+
+  w = gpu_edw_choose_w_sp (bits, use_ref ? 0 : base2, nb_curves, 0);
+  ops = gpu_edw_recode (s, w, &nops, &ndbl, &nadd);
+  if (ops == NULL)
+    {
+      outputf (OUTPUT_ERROR, "GPU: Error, cannot recode the stage 1 "
+               "exponent (w=%d)\n", w);
+      return ECM_ERROR;
+    }
+  outputf (OUTPUT_VERBOSE, "GPU: Edwards stage 1 (-param 4)%s: window w=%d, "
+           "%zu ops (%" PRIu64 " doublings, %" PRIu64 " additions), recoded "
+           "in %ldms\n", use_ref ? " on the CPU (GMPECM_EDW_REF)" : "", w,
+           nops, ndbl, nadd, elltime (st, cputime ()));
+  X = (mpz_t *) malloc (4 * (size_t) nb_curves * sizeof (mpz_t));
+  found = (int *) malloc (2 * (size_t) nb_curves * sizeof (int));
+  ASSERT_ALWAYS (X != NULL && found != NULL);
+  skip2 = found + nb_curves;
+  for (i = 0; i < 4 * nb_curves; i++)
+    mpz_init (X[i]);
+  if (use_ref)
+    rc = edw_ref_stage1 (X, X + nb_curves, X + 2 * nb_curves,
+                         X + 3 * nb_curves, N, (const mpz_t *) xE,
+                         (const mpz_t *) yE, (const mpz_t *) d, nb_curves,
+                         ops, nops, w, verbose, gputime, &btime);
+  else
+    rc = gpu_edw_stage1_sp (X, X + nb_curves, X + 2 * nb_curves,
+                            X + 3 * nb_curves, N, (const mpz_t *) xE,
+                            (const mpz_t *) yE, (const mpz_t *) d, nb_curves,
+                            ops, nops, w, verbose, gputime, &btime, base2);
+  free (ops);
+  if (rc < 0)
+    {
+      outputf (OUTPUT_ERROR, "GPU: Error in the Edwards stage 1 (%s)\n",
+               rc == GPU_EDW_ERR_NOKERNEL ? "no kernel for this size"
+               : rc == GPU_EDW_ERR_TOOBIG ? "input too large"
+               : rc == GPU_EDW_ERR_NOMEM ? "not enough GPU memory"
+               : "invalid arguments");
+      youpi = ECM_ERROR;
+      goto end;
+    }
+  outputf (OUTPUT_VERBOSE, "GPU: Edwards tables (w=%d) took %.0fms of the "
+           "GPU time\n", w, btime);
+  for (i = 0; i < nb_curves; i++)
+    {
+      skip2[i] = skip[i];
+      if (skip[i])
+        continue;
+      if (mpz_sgn (X[3 * nb_curves + i]) != 0)
+        {
+          /* the table inversion of this curve met a factor */
+          mpz_set (factors[i], X[3 * nb_curves + i]);
+          array_found[i] = ECM_FACTOR_FOUND_STEP1;
+          youpi = ECM_FACTOR_FOUND_STEP1;
+          skip2[i] = 1;
+          outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 1 with "
+                   "curve %u (-sigma %d:%u)\n", factors[i], i,
+                   ECM_PARAM_EDWARDS_Z6, sigma0 + i);
+        }
+    }
+  edw_to_montgomery (factors, found, X, X + nb_curves, X + 2 * nb_curves,
+                     skip2, nb_curves, N);
+  for (i = 0; i < nb_curves; i++)
+    {
+      if (skip2[i])
+        continue;
+      array_found[i] = ECM_NO_FACTOR_FOUND;
+      if (found[i])
+        {
+          array_found[i] = ECM_FACTOR_FOUND_STEP1;
+          youpi = ECM_FACTOR_FOUND_STEP1;
+          outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 1 with "
+                   "curve %u (-sigma %d:%u)\n", factors[i], i,
+                   ECM_PARAM_EDWARDS_Z6, sigma0 + i);
+        }
+    }
+ end:
+  for (i = 0; i < 4 * nb_curves; i++)
+    mpz_clear (X[i]);
+  free (X);
+  free (found);
+  return youpi;
+}
+
+/* Special-form inputs for the Edwards stage 1 (PERF_LOG.md entry H): the
+   base2 exponent of N (as isbase2 and -base2: -nb for N | 2^nb - 1, +nb
+   for N | 2^nb + 1) for which gpu_edw_sp_choose has decided to run stage 1
+   modulo 2^nb -/+ 1, or 0.  Detection as the CPU's mpmod_init: -nobase2
+   (repr ECM_MOD_NOBASE2) turns it off, -base2 n (|repr| >= 16) forces
+   F = 2^|n| -/+ 1 (mpmod_init has checked that N divides it), otherwise
+   isbase2 with the widest threshold it can decide (2: any F with at most
+   twice the bits of N) finds F, and the GPU times the special kernel
+   against the generic one (the CPU's BASE2_THRESHOLD of 1.4 is a CPU
+   cost rule).  Inputs of F above the solo kernels (nb > 1019) and builds
+   without the kernels (-DGPU_NO_EDW_SP) get 0. */
+#define GPU_SP_ISBASE2_THRESHOLD 2.0
+static int
+gpu_edw_special (const mpz_t n, int repr, int verbose)
+{
+  int base2, force = 0;
+  if (repr == ECM_MOD_NOBASE2)
+    return 0;
+  if (abs (repr) >= 16)
+    {
+      base2 = repr;
+      force = 1;
+    }
+  else if (repr == ECM_MOD_DEFAULT || repr == ECM_MOD_BASE2)
+    base2 = isbase2 (n, GPU_SP_ISBASE2_THRESHOLD);
+  else
+    return 0;
+  if (base2 == 0)
+    return 0;
+  return gpu_edw_sp_choose (n, base2, force, verbose) ? base2 : 0;
+}
+
+/* The -gpu default parametrization for N (neither -param nor -sigma i:s
+   given): -param 4 where its Edwards kernels can run, else -param 3 (its
+   kernels take every size the GPU takes), with a one-line
+   "GPU: using -param 3 (why)".  EDW_WHY: a reason found by the caller why
+   -param 4 cannot run (NULL: only the checks that need no GPU are made
+   here: the build and the size).  An explicit -param 4 never comes here:
+   what it cannot run is an error. */
+static int
+gpu_default_param (const mpz_t n, const char *edw_why)
+{
+  char why4[192];
+  size_t bits = mpz_sizeinbase (n, 2), lim = gpu_edw_max_bits ();
+
+  if (edw_why != NULL)
+    snprintf (why4, sizeof why4, "%s", edw_why);
+  else if (lim == 0)
+    snprintf (why4, sizeof why4, "this build has no -param 4 kernels");
+  else if (bits > lim)
+    snprintf (why4, sizeof why4, "-param 4 takes inputs of at most %zu "
+              "bits; this one has %zu", lim, bits);
+  else
+    return ECM_PARAM_EDWARDS_Z6;
+  outputf (OUTPUT_NORMAL, "GPU: using -param 3 (%s)\n", why4);
+  return ECM_PARAM_BATCH_32BITS_D;
+}
+
 int
 gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, double B1)
 {
@@ -257,6 +426,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   int gpu_stage2;             /* Do stage 2 on the GPU too? */
   int gpu_poly;               /* ... with the polynomial continuation? */
   int gpu_eds = 0;            /* ... by EDS-BGS (-eds, or the default)? */
+  int param_default;          /* -param chosen here (neither -param nor -sigma i:s)? */
   int eds_auto = 0;           /* EDS-BGS by default, if it fits the GPU? */
   long eds = params->eds > 0 ? params->eds : 0; /* EDS-BGS stage 2: D or 1 */
   mpz_t B2eds;                /* its B2 (as given, or the default) */
@@ -268,7 +438,15 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
      params->k must stay as given for the next number (it depends on N
      here, through the GPU memory and the BSGS fallback) */
   unsigned long k = k_parm;
-  mpz_t *As = NULL;           /* curve parameters for the polynomial one */
+  mpz_t *As = NULL;           /* every curve's Montgomery A (stage 2) */
+  mpz_t *a24s = NULL;         /* -param 4: a24 = (A+2)/4 (the Montgomery
+                                 ladder's kernels: baby-step giant-step
+                                 stage 2, continued residues) */
+  int *curve_found = NULL;    /* -param 4: making curve i found a factor */
+  int param;                  /* 3 (the default) or 4 */
+  int edw;                    /* -param 4: Edwards stage 1 (gpu_edw.h) */
+  int edw_base2 = 0;          /* its stage 1 modulo 2^|b| -/+ 1 (b != 0) */
+  mpz_t *edw_d = NULL, *edw_x = NULL, *edw_y = NULL; /* its curves */
   /* A resumed batch (B1done set): params->x holds the saved residues and
      params->y their sigmas, packed as main.c's gpu_resume_batch does. */
   int resume = !ECM_IS_DEFAULT_B1_DONE (params->B1done);
@@ -294,15 +472,53 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       return ECM_ERROR;
     }
 
-  /* Only param = ECM_PARAM_BATCH_32BITS_D is accepted on GPU */
-  if (params->param == ECM_PARAM_DEFAULT)
-      mutable_params->param = ECM_PARAM_BATCH_32BITS_D;
+  /* The GPU takes ECM_PARAM_EDWARDS_Z6 (4, the default: stage 1 in
+     twisted Edwards form, gpu_edw.cu) and ECM_PARAM_BATCH_32BITS_D (3, the
+     default where -param 4 cannot run), with 32-bit sigmas.  The choice is
+     written back to params->param (save files, the printed sigma=4:..., the
+     expected-curves table, the next batch of -c); main.c asks again for
+     each new number. */
+  param_default = (params->param == ECM_PARAM_DEFAULT);
+  if (param_default)
+    mutable_params->param = gpu_default_param (n, NULL);
 
-  if (params->param != ECM_PARAM_BATCH_32BITS_D)
+  if (params->param != ECM_PARAM_BATCH_32BITS_D
+      && params->param != ECM_PARAM_EDWARDS_Z6)
     {
-      outputf (OUTPUT_ERROR, "GPU: Error, only param = ECM_PARAM_BATCH_32BITS_D "
-                             "is accepted on GPU.\n");
+      outputf (OUTPUT_ERROR, "GPU: Error, only param = 3 or 4 is accepted "
+                             "on GPU.\n");
       return ECM_ERROR;
+    }
+  param = params->param;
+
+  /* -param 4: inputs it cannot take are an error */
+  edw = (param == ECM_PARAM_EDWARDS_Z6);
+  if (edw)
+    {
+      size_t lim = gpu_edw_max_bits ();
+      if (lim == 0)
+        {
+          outputf (OUTPUT_ERROR, "GPU: Error, this build has no -param 4 "
+                   "(Edwards) kernels\n");
+          return ECM_ERROR;
+        }
+      if (mpz_sizeinbase (n, 2) > lim)
+        {
+          outputf (OUTPUT_ERROR, "GPU: Error, -param 4 takes inputs of at "
+                   "most %zu bits; this one has %zu\n", lim,
+                   mpz_sizeinbase (n, 2));
+          return ECM_ERROR;
+        }
+      /* a saved -param 4 residue is a Montgomery x: stage 1 continues on
+         the -param 2 ladder (same curve, same exponent) */
+      if (resume && params->B1done < B1
+          && gpu_ecm_stage1_param_unsupported (n, ECM_PARAM_BATCH_2, &lim))
+        {
+          outputf (OUTPUT_ERROR, "GPU: Error, continuing -param 4 residues "
+                   "from B1=%1.0f needs the -param 2 kernels, which this "
+                   "input or build does not have\n", params->B1done);
+          return ECM_ERROR;
+        }
     }
 
   if (params->go != NULL && mpz_cmp_ui (params->go, 1) > 0)
@@ -327,8 +543,12 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       return ECM_ERROR;
     }
 
-  /* check that repr == ECM_MOD_DEFAULT or ECM_MOD_BASE2 (only for stage 2) */
-  if (params->repr != ECM_MOD_DEFAULT && params->repr != ECM_MOD_BASE2)
+  /* check that repr == ECM_MOD_DEFAULT or ECM_MOD_BASE2 (only for stage 2);
+     -nobase2 and -base2 n also choose the arithmetic of the -param 4
+     stage 1 (gpu_edw_special) */
+  if (params->repr != ECM_MOD_DEFAULT && params->repr != ECM_MOD_BASE2
+      && !(edw && (params->repr == ECM_MOD_NOBASE2
+                   || abs (params->repr) >= 16)))
       outputf (OUTPUT_ERROR, "GPU: Warning, the value of repr will be ignored "
       "for step 1 on GPU.\n");
 
@@ -462,6 +682,23 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       mutable_params->gpu_device_init = 1;
     }
 
+  /* the default -param 4 needs an Edwards kernel shape for this size
+     (planned now that the GPU is set up): GMPECM_EDW_KERNEL may force one
+     that does not exist, then the default falls back to -param 3 */
+  if (edw && param_default
+      && gpu_edw_default_curves (mpz_sizeinbase (n, 2)) == 0)
+    {
+      char why[128];
+      const char *env = getenv ("GMPECM_EDW_KERNEL");
+      if (env != NULL)
+        snprintf (why, sizeof why, "no -param 4 kernel for "
+                  "GMPECM_EDW_KERNEL=%s", env);
+      else
+        snprintf (why, sizeof why, "no -param 4 kernel for this size");
+      param = mutable_params->param = gpu_default_param (n, why);
+      edw = 0;
+    }
+
   /* Pick the kernel for this size of n; if the number of curves wasn't
      given, this also chooses it (enough to fill the GPU).  A given count is
      rounded up as select_and_init_GPU does (which only runs once). */
@@ -472,11 +709,36 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
         nb_curves = (nb_curves / ECM_GPU_CURVES_BY_BLOCK + 1)
                     * ECM_GPU_CURVES_BY_BLOCK;
     }
-  gpu_config = gpu_ecm_stage1_plan (n, &nb_curves, params->verbose);
-  if (gpu_config < 0)
+  if (edw)
     {
-      youpi = ECM_ERROR;
-      goto end_gpu_ecm;
+      /* the Edwards kernel's own curve count; the Montgomery plan (for a
+         baby-step giant-step stage 2 or continued residues) comes later,
+         when it is known to be needed.  Special-form inputs (N | 2^n -/+ 1):
+         stage 1 modulo 2^n -/+ 1 where that kernel is faster (a fresh
+         stage 1 only: continued residues run on the -param 2 ladder) */
+      if (!resume && getenv ("GMPECM_EDW_REF") == NULL)
+        edw_base2 = gpu_edw_special (n, params->repr, params->verbose);
+      if (nb_curves == 0)
+        nb_curves = gpu_edw_default_curves_sp (mpz_sizeinbase (n, 2),
+                                               edw_base2);
+      gpu_config = -1;
+      if (nb_curves == 0)
+        {
+          outputf (OUTPUT_ERROR, "GPU: Error, no -param 4 kernel for this "
+                   "size\n");
+          youpi = ECM_ERROR;
+          goto end_gpu_ecm;
+        }
+    }
+  else
+    {
+      gpu_config = gpu_ecm_stage1_plan (n, &nb_curves, params->verbose,
+                                        param);
+      if (gpu_config < 0)
+        {
+          youpi = ECM_ERROR;
+          goto end_gpu_ecm;
+        }
     }
   mutable_params->gpu_number_of_curves = nb_curves;
 
@@ -574,7 +836,22 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
     }
   mpz_clear (B2_parm);
 
-  if (gpu_stage2 && !gpu_poly && !gpu_ecm_stage2_supported (gpu_config))
+  if (edw && ((gpu_stage2 && !gpu_poly && mpz_cmp (B2, B2min) >= 0)
+              || (resume && params->B1done < B1)))
+    {
+      /* -param 4 on the Montgomery ladder's kernels (-param 2 plan): the
+         baby-step giant-step stage 2 takes the shape and every curve's
+         a24, a continued stage 1 the Montgomery x */
+      gpu_config = gpu_ecm_stage1_plan (n, &nb_curves, params->verbose,
+                                        ECM_PARAM_BATCH_2);
+      if (gpu_config < 0 && resume && params->B1done < B1)
+        {
+          youpi = ECM_ERROR;
+          goto end_gpu_ecm;
+        }
+    }
+  if (gpu_stage2 && !gpu_poly && (!edw || mpz_cmp (B2, B2min) >= 0)
+      && (gpu_config < 0 || !gpu_ecm_stage2_supported (gpu_config)))
     {
       outputf (OUTPUT_NORMAL, "GPU: stage 2 on the CPU (no GPU stage 2 "
                "kernel for this configuration)\n");
@@ -666,6 +943,95 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       array_found[i] = ECM_NO_FACTOR_FOUND;
     }
 
+  /* every curve's Montgomery A, as the CPU makes it (stage 2, all paths);
+     for -param 4 also its Edwards form (stage 1) and a24 */
+  As = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
+  ASSERT_ALWAYS (As != NULL);
+  for (i = 0; i < nb_curves; i++)
+    mpz_init (As[i]);
+  if (edw)
+    {
+      a24s = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
+      curve_found = (int *) malloc (nb_curves * sizeof (int));
+      ASSERT_ALWAYS (a24s != NULL && curve_found != NULL);
+      for (i = 0; i < nb_curves; i++)
+        mpz_init (a24s[i]);
+    }
+  if (edw)
+    {
+      /* -param 4: Edwards curves and points for the GPU, Montgomery A for
+         stage 2 and a24 for the Montgomery kernels; consecutive sigmas
+         cost one addition on the auxiliary curve each (edwards.c) */
+      mpz_t *cf = (mpz_t *) malloc (4 * (size_t) nb_curves * sizeof (mpz_t));
+      int *rets = (int *) malloc ((size_t) nb_curves * sizeof (int));
+      uint32_t *ks = (uint32_t *) malloc ((size_t) nb_curves
+                                          * sizeof (uint32_t));
+      int bad = 0;
+      ASSERT_ALWAYS (cf != NULL && rets != NULL && ks != NULL);
+      edw_d = cf + nb_curves;
+      edw_x = edw_d + nb_curves;
+      edw_y = edw_x + nb_curves;
+      for (i = 0; i < 4 * nb_curves; i++)
+        mpz_init (cf[i]);
+      for (i = 0; i < nb_curves; i++)
+        ks[i] = CURVE_SIGMA (i);
+      st = cputime ();
+      edw_t6_curves (rets, cf, edw_d, edw_x, edw_y, As, ks, nb_curves, n);
+      outputf (OUTPUT_VERBOSE, "GPU: making %u -param 4 curves took %ldms\n",
+               nb_curves, elltime (st, cputime ()));
+      for (i = 0; i < nb_curves; i++)
+        {
+          curve_found[i] = 0;
+          if (rets[i] == ECM_ERROR)
+            {
+              outputf (OUTPUT_ERROR, "GPU: Error, invalid value of sigma "
+                       "(%d:%u).\n", param, CURVE_SIGMA (i));
+              bad = 1;
+            }
+          else if (rets[i] != ECM_NO_FACTOR_FOUND)
+            {
+              /* as ecm () does: the factor is curve i's result; a stand-in
+                 runs in its place (the neutral point of a valid curve) */
+              curve_found[i] = 1;
+              mpz_set (factors[i], cf[i]);
+              mpz_set_ui (a24s[i], 2);
+              mpz_set_ui (As[i], 6);
+              mpz_set_ui (edw_x[i], 0);
+              mpz_set_ui (edw_y[i], 1);
+              mpz_set_ui (edw_d[i], 2);
+            }
+          else
+            {
+              /* a24 = (A + 2) / 4 mod N, N odd */
+              mpz_add_ui (a24s[i], As[i], 2);
+              for (int j = 0; j < 2; j++)
+                {
+                  if (mpz_odd_p (a24s[i]))
+                    mpz_add (a24s[i], a24s[i], n);
+                  mpz_fdiv_q_2exp (a24s[i], a24s[i], 1);
+                }
+              mpz_mod (a24s[i], a24s[i], n);
+            }
+        }
+      /* cf[0 .. nb_curves-1] are the factors (copied); keep the rest */
+      for (i = 0; i < nb_curves; i++)
+        mpz_clear (cf[i]);
+      edw_d = (mpz_t *) memmove (cf, edw_d, 3 * (size_t) nb_curves
+                                            * sizeof (mpz_t));
+      edw_x = edw_d + nb_curves;
+      edw_y = edw_x + nb_curves;
+      free (rets);
+      free (ks);
+      if (bad)
+        {
+          youpi = ECM_ERROR;
+          goto end_gpu_ecm_factors;
+        }
+    }
+  else
+    for (i = 0; i < nb_curves; i++)
+      A_from_sigma (As[i], CURVE_SIGMA (i), modulus->orig_modulus);
+
 
   if (resume)
     {
@@ -675,6 +1041,12 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       mpz_init_set (rest, params->x);
       for (i = 0; i < nb_curves; i++)
         {
+          if (curve_found != NULL && curve_found[i])
+            {
+              /* factors[i] keeps the factor that making the curve found */
+              mpz_fdiv_q_2exp (rest, rest, bits);
+              continue;
+            }
           mpz_fdiv_r_2exp (factors[i], rest, bits);
           mpz_fdiv_q_2exp (rest, rest, bits);
           mpz_mod (factors[i], factors[i], n);
@@ -710,10 +1082,62 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
         }
 
       st = cputime ();
-      youpi = gpu_ecm_stage1 (factors, array_found, n,
-                              resume ? s_cont : params->batch_s, nb_curves,
-                              firstsigma_ui, sigmas, resume, gpu_config,
-                              &gputime, params->verbose);
+      {
+        /* -param 4 curves whose making found a factor run a stand-in from
+           x = 2: keep their factors aside */
+        mpz_t *cfs = NULL;
+        if (curve_found != NULL)
+          for (i = 0; i < nb_curves; i++)
+            if (curve_found[i])
+              {
+                if (cfs == NULL)
+                  {
+                    cfs = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
+                    ASSERT_ALWAYS (cfs != NULL);
+                  }
+                mpz_init_set (cfs[i], factors[i]);
+                mpz_set_ui (factors[i], 2);
+              }
+        if (edw && !resume)
+          youpi = gpu_edw_run_stage1 (factors, array_found, curve_found, n,
+                                      params->batch_s, edw_x, edw_y, edw_d,
+                                      nb_curves, firstsigma_ui, &gputime,
+                                      params->verbose, edw_base2);
+        else if (edw)
+          {
+            /* continued -param 4 residues, on the -param 2 ladder (its
+               messages would name the curves -sigma 2:..., so they are
+               silenced and the factors reported here) */
+            set_verbose (params->verbose < 0 ? params->verbose : 0);
+            youpi = gpu_ecm_stage1 (factors, array_found, n, s_cont,
+                                    nb_curves, firstsigma_ui, sigmas,
+                                    (const mpz_t *) a24s, 1, gpu_config,
+                                    &gputime, params->verbose);
+            set_verbose (params->verbose);
+            for (i = 0; i < nb_curves && youpi != ECM_ERROR; i++)
+              if (array_found[i] != ECM_NO_FACTOR_FOUND
+                  && (curve_found == NULL || !curve_found[i]))
+                outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 1 "
+                         "with curve %u (-sigma %d:%u)\n", factors[i], i,
+                         param, CURVE_SIGMA (i));
+          }
+        else
+          youpi = gpu_ecm_stage1 (factors, array_found, n,
+                                  resume ? s_cont : params->batch_s,
+                                  nb_curves, firstsigma_ui, sigmas, NULL,
+                                  resume, gpu_config, &gputime,
+                                  params->verbose);
+        if (cfs != NULL)
+          {
+            for (i = 0; i < nb_curves; i++)
+              if (curve_found[i])
+                {
+                  mpz_swap (factors[i], cfs[i]);
+                  mpz_clear (cfs[i]);
+                }
+            free (cfs);
+          }
+      }
       mpz_clear (s_cont);
 
       outputf (OUTPUT_NORMAL, "Computing %u Step 1 took %ldms of CPU time / "
@@ -726,6 +1150,18 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       tottime = (long) gputime;
       mutable_params->B1done = B1;
     }
+
+  /* -param 4 curves whose making found a factor (as ecm () would) */
+  if (curve_found != NULL && youpi != ECM_ERROR)
+    for (i = 0; i < nb_curves; i++)
+      if (curve_found[i])
+        {
+          array_found[i] = ECM_FACTOR_FOUND_STEP1;
+          youpi = ECM_FACTOR_FOUND_STEP1;
+          outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 1 with "
+                   "curve %u (-sigma %d:%u)\n", factors[i], i, param,
+                   CURVE_SIGMA (i));
+        }
 
   /* GMP documentation says mpz_sizeinbase(op, 2) is always the exact value. */
   size_t n_bits = mpz_sizeinbase(n, 2);
@@ -751,33 +1187,23 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       float gputime2 = 0;
       st2 = cputime ();
       if (gpu_poly)
-        {
-          As = (mpz_t *) malloc (nb_curves * sizeof (mpz_t));
-          ASSERT_ALWAYS (As != NULL);
-          for (i = 0; i < nb_curves; i++)
-            {
-              mpz_init (As[i]);
-              A_from_sigma (As[i], CURVE_SIGMA (i), modulus->orig_modulus);
-            }
-          youpi = gpu_ecm_stage2_poly (factors, array_found, As, n,
-                                       root_params.S, root_params.d1,
-                                       root_params.d2, root_params.i0, dF,
-                                       k, nb_curves, &gputime2,
-                                       params->verbose);
-          for (i = 0; i < nb_curves; i++)
-            mpz_clear (As[i]);
-          free (As);
-        }
+        youpi = gpu_ecm_stage2_poly (factors, array_found, As, n,
+                                     root_params.S, root_params.d1,
+                                     root_params.d2, root_params.i0, dF,
+                                     k, nb_curves, &gputime2,
+                                     params->verbose);
       else
         youpi = gpu_ecm_stage2 (factors, array_found, n, B2min, B2,
-                                nb_curves, firstsigma_ui, sigmas, gpu_config,
+                                nb_curves, firstsigma_ui, sigmas,
+                                (const mpz_t *) a24s, param, gpu_config,
                                 &gputime2, params->verbose);
       if (youpi == ECM_ERROR)
         goto end_gpu_ecm_factors;
       for (i = 0; i < nb_curves; i++)
         if (array_found[i] != ECM_NO_FACTOR_FOUND)
           outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 with"
-                   " curve %u (-sigma 3:%u)\n", factors[i], i, CURVE_SIGMA (i));
+                   " curve %u (-sigma %d:%u)\n", factors[i], i,
+                   param, CURVE_SIGMA (i));
       outputf (OUTPUT_NORMAL, "Computing %u Step 2 took %ldms of CPU time / "
                "%.0fms of GPU time\n", nb_curves, elltime (st2, cputime ()),
                gputime2);
@@ -820,8 +1246,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
         {
           mpres_set_z (P.x, factors[i], modulus);
           mpres_set_ui (P.y, 1, modulus);
-          A_from_sigma (tmp_A, CURVE_SIGMA (i), modulus->orig_modulus);
-          mpres_set_z (P.A, tmp_A, modulus);
+          mpres_set_z (P.A, As[i], modulus);
           /* into CF: factors[i] keeps the residue for the CPU loop */
           youpi = montgomery_to_weierstrass (cf, P.x, P.y, P.A, modulus);
           if (youpi != ECM_NO_FACTOR_FOUND)
@@ -831,7 +1256,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
               mpz_set (factors[i], cf);
               array_found[i] = youpi;
               outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 "
-                       "with curve %u (-sigma 3:%u)\n", factors[i], i,
+                       "with curve %u (-sigma %d:%u)\n", factors[i], i, param,
                        CURVE_SIGMA (i));
               if (factor_found == ECM_NO_FACTOR_FOUND)
                 factor_found = youpi;
@@ -889,7 +1314,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
                 {
                   array_found[i] = ECM_FACTOR_FOUND_STEP2;
                   outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 "
-                           "with curve %u (-sigma 3:%u)\n", factors[i], i,
+                           "with curve %u (-sigma %d:%u)\n", factors[i], i,
+                           param,
                            CURVE_SIGMA (i));
                   if (factor_found == ECM_NO_FACTOR_FOUND)
                     factor_found = ECM_FACTOR_FOUND_STEP2;
@@ -933,8 +1359,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
 
       mpres_set_z (P.x, factors[i], modulus);
       mpres_set_ui (P.y, 1, modulus);
-      A_from_sigma (tmp_A, CURVE_SIGMA (i), modulus->orig_modulus);
-      mpres_set_z (P.A, tmp_A, modulus);
+      mpres_set_z (P.A, As[i], modulus);
 
       /* compute stage 2 */
       youpi = montgomery_to_weierstrass (factors[i], P.x, P.y, P.A, modulus);
@@ -973,7 +1398,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
         {
           array_found[i] = youpi;
           outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 with"
-                " curve %u (-sigma 3:%u)\n", factors[i], i, CURVE_SIGMA (i));
+                " curve %u (-sigma %d:%u)\n", factors[i], i,
+                param, CURVE_SIGMA (i));
           /* factor_found corresponds to the first factor found */
           if (factor_found == ECM_NO_FACTOR_FOUND)
             factor_found = youpi;
@@ -1036,13 +1462,32 @@ end_gpu_ecm_rhotable:
           if (youpi == ECM_NO_FACTOR_FOUND &&
               (params->stop_asap == NULL || !params->stop_asap()))
               print_exptime (B1, B2, dF, k, root_params.S,
-                             (long) (tottime / nb_curves), params->param);
+                             (double) tottime / nb_curves, params->param);
           rhoinit (1, 0); /* Free memory of rhotable */
         }
     }
 
 
 end_gpu_ecm:
+  if (As != NULL)
+    {
+      for (i = 0; i < nb_curves; i++)
+        mpz_clear (As[i]);
+      free (As);
+    }
+  if (a24s != NULL)
+    {
+      for (i = 0; i < nb_curves; i++)
+        mpz_clear (a24s[i]);
+      free (a24s);
+    }
+  if (edw_d != NULL)
+    {
+      for (i = 0; i < 3 * nb_curves; i++)
+        mpz_clear (edw_d[i]);
+      free (edw_d);
+    }
+  free (curve_found);
   free (sigmas);
   free (cpu_todo);
   mpz_clear (root_params.i0);

@@ -54,6 +54,13 @@ extern int mpzspv_from_mpzv_slow_time, mpzspv_to_mpzv_time,
    is that of a generic Suyama curve multiplied by the constant 
    1/(3*3^(1/128)) */
 #define EXTRA_SMOOTHNESS_32BITS_D 0.330484606500389
+/* For the twisted Edwards curves with torsion Z/6 of -param 4 (Suyama's
+   curves for a sigma from a rank-1 curve: average 2-valuation 11/3 instead
+   of 10/3), measured, not derived: exp (alpha - alpha_Suyama) with alpha =
+   sum_l (E[v_l(#E)] - 1/(l-1)) ln l over l <= 13, from 1.02 M group orders
+   (BigNumberGuy's gpu_dev/curves/REPORT.md, table A, family T6: 1.268;
+   theory for the 2-part alone: 2^(1/3) = 1.260) */
+#define EXTRA_SMOOTHNESS_EDWARDS_Z6 1.268
 /******************************************************************************
 *                                                                             *
 *                            Elliptic Curve Method                            *
@@ -1064,13 +1071,15 @@ void max_continuation( chain_element *Lchain, uint8_t *chain_length, uint8_t i )
 	   B1done is set to B1 if stage 1 completed normally,
 	   or to the largest prime processed if interrupted, but never
 	   to a smaller value than B1done was upon function entry.
-   Return value: ECM_FACTOR_FOUND_STEP1 if a factor, otherwise 
+   Return value: ECM_FACTOR_FOUND_STEP1 if a factor, otherwise
            ECM_NO_FACTOR_FOUND
+   quiet_lchain: no "Lchain_codes.dat file failed to open" message (the
+           CPU reference of -param 4 runs here too; the message is -param 0's)
 */
 static int
 ecm_stage1 (mpz_t f, mpres_t x, mpres_t A, mpmod_t n, double B1, 
             double *B1done, mpz_t go, int (*stop_asap)(void), 
-            char *chkfilename)
+            char *chkfilename, int quiet_lchain)
 {
   mpres_t b, z, u, v, w, xB, zB, xC, zC, xT, zT, xT2, zT2;
   uint64_t p, r, last_chkpnt_p;
@@ -1137,7 +1146,7 @@ ecm_stage1 (mpz_t f, mpres_t x, mpres_t A, mpmod_t n, double B1,
       Lchain[2].comp_offset_2 = 1;
       Lchain[2].dif_offset = 1;
     }
-    else
+    else if (!quiet_lchain)
     {
       outputf (OUTPUT_NORMAL, "Lchain_codes.dat file failed to open, using prac\n");
     }
@@ -1564,6 +1573,8 @@ print_expcurves (double B1, const mpz_t B2, unsigned long dF, unsigned long k,
       smoothness_correction = EXTRA_SMOOTHNESS_SQUARE;
   else if (param == ECM_PARAM_BATCH_32BITS_D)
       smoothness_correction = EXTRA_SMOOTHNESS_32BITS_D;
+  else if (param == ECM_PARAM_EDWARDS_Z6)
+      smoothness_correction = EXTRA_SMOOTHNESS_EDWARDS_Z6;
   else /* This case should never happen */
       smoothness_correction = 0.0; 
 
@@ -1610,6 +1621,8 @@ print_exptime (double B1, const mpz_t B2, unsigned long dF, unsigned long k,
       smoothness_correction = EXTRA_SMOOTHNESS_SQUARE;
   else if (param == ECM_PARAM_BATCH_32BITS_D)
       smoothness_correction = EXTRA_SMOOTHNESS_32BITS_D;
+  else if (param == ECM_PARAM_EDWARDS_Z6)
+      smoothness_correction = EXTRA_SMOOTHNESS_EDWARDS_Z6;
   else /* This case should never happen */
       smoothness_correction = 0.0; 
   
@@ -1954,6 +1967,7 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
 
   /* In resume case, set (P.x,P.y) from x. */
   int resume = mpz_cmp_ui (x, 0);
+  int resume_curve = ECM_NO_FACTOR_FOUND; /* -param 4: making the curve */
   if (resume)
   {
     /* Call get_curve_from_param0() before setting P.x otherwise it would
@@ -1964,6 +1978,13 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
       get_curve_from_param1 (P.A, P.x, sigma, modulus);
     else if (param == ECM_PARAM_BATCH_2)
       get_curve_from_param2 (f, P.A, P.x, sigma, modulus);
+    else if (param == ECM_PARAM_EDWARDS_Z6)
+      {
+        /* the saved x is the Montgomery x of the Edwards point */
+        resume_curve = get_curve_from_param4 (f, P.A, P.x, sigma, modulus);
+        if (resume_curve == ECM_ERROR)
+          outputf (OUTPUT_ERROR, "Error, invalid value of sigma.\n");
+      }
     else
       get_curve_from_param3 (P.A, P.x, sigma, modulus);
     mpres_set_z (P.x, x, modulus);
@@ -1981,6 +2002,11 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
   youpi = set_stage_2_params (B2, B2_parm, B2min, B2min_parm,
 			      &root_params, B1, &k, S, use_ntt,
 			      &po2, &dF, TreeFilename, maxmem, Fermat,modulus);
+  if (youpi != ECM_ERROR && resume_curve != ECM_NO_FACTOR_FOUND)
+    {
+      youpi = resume_curve;      /* a factor, or an invalid sigma */
+      goto end_of_ecm;
+    }
 
   /* EDS-BGS has no Brent-Suyama extension: degree 1 (also for the -v
      probability estimates) */
@@ -2013,6 +2039,8 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
               outputf (OUTPUT_ERROR, "Error, invalid parametrization.\n");
 	            goto end_of_ecm;
             }
+          if (youpi != ECM_NO_FACTOR_FOUND && param == ECM_PARAM_EDWARDS_Z6)
+            goto end_of_ecm;    /* making the curve found a factor */
         }
       else /* Compute A and x0 from given sigma values */
         {
@@ -2024,6 +2052,8 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
               youpi = get_curve_from_param2 (f, P.A, P.x, sigma, modulus);
           else if (param == ECM_PARAM_BATCH_32BITS_D)
               youpi = get_curve_from_param3 (P.A, P.x, sigma, modulus);
+          else if (param == ECM_PARAM_EDWARDS_Z6)
+              youpi = get_curve_from_param4 (f, P.A, P.x, sigma, modulus);
           else
             {
               outputf (OUTPUT_ERROR, "Error, invalid parametrization.\n");
@@ -2267,7 +2297,8 @@ ecm (mpz_t f, mpz_t x, mpz_t y, int param, mpz_t sigma, mpz_t n, mpz_t go,
 	    if(E->type == ECM_EC_TYPE_MONTGOMERY)
 #endif
             youpi = ecm_stage1 (f, P.x, P.A, modulus, B1, B1done, go, 
-                                stop_asap, chkfilename);
+                                stop_asap, chkfilename,
+                                param == ECM_PARAM_EDWARDS_Z6);
 #ifdef HAVE_ADDLAWS
 	    else{
 		ell_point_init (PE, E, modulus);
