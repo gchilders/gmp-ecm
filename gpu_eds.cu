@@ -351,6 +351,9 @@ ed_psi_kernel (uint32_t tpi, uint64_t C, uint64_t Cp, uint64_t nk,
       m.neg (blk[1], blk[3]);
       m.neg (blk[0], blk[4]);
       int top = 63 - __clzll ((long long) un);
+      /* not unrolled: CUDA 13.3 unrolled it ~32 times at L = 11 (5.7 M
+         lines of PTX, ptxas past 32 GB for sm_120) */
+#pragma unroll 1
       for (int bit = top - 1; bit >= 0; bit--)
         {
           /* only psi_{k-2} .. psi_{k+3} are squared (eds2.c squares all

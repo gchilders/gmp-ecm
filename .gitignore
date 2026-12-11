@@ -72,3 +72,7 @@ missing
 powerpc64/Makefile
 stamp-h1
 stamp-h2
+
+# GPU kernel-set build modes (written by make)
+*.kmode
+test_eds
