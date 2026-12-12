@@ -32,7 +32,10 @@
    p = c 2^K + 1 < 2^30, with 2^K the longest transform, and enough of them
    that a cyclic convolution of length up to 2^K of numbers below Bn is
    exact and comes back through the CRT: prod p > 2^(K+1) Bn^2, with Bn =
-   2^(32 NL), or 2N if the context is made for inputs below 2N.
+   2^(32 NL), or 2N if the context is made for inputs below 2N.  When there
+   are not enough such primes, the primes have a lower order 2^K0 and the
+   transforms longer than 2^K0 (up to 2^(K0+4)) are twisted ones (see
+   gpu_rns.cu): the same interface, except gpu_rns_corr_kept.
 
    Transforms: forward leaves the values in a permuted order (the same for
    every polynomial of a length), in [0, 2p); a pointwise product is a
@@ -54,16 +57,22 @@ struct gpu_rns;
    (gpu_rns_conv and the like) is below 2N (fewer primes); else they can be
    anything below 2^(32 NL).  EXTRA: room for sums of up to 2^EXTRA
    products (convolution values of up to 2^(K+EXTRA) terms; gpu_rns_muladd)
-   at the cost of more primes, or a smaller K. */
+   at the cost of more primes, or a smaller K.  TWIST: twisted transforms
+   allowed (lengths above the primes' order); 0 for callers that multiply
+   transforms pointwise themselves (gpu_rns_muladd). */
 gpu_rns *gpu_rns_create (const mpz_t N, int lg_want, int below_2n = 0,
-                         int extra = 0);
+                         int extra = 0, int twist = 1);
 void gpu_rns_destroy (gpu_rns *R);
-/* the K gpu_rns_create would pick (host only, no GPU needed) */
+/* the K gpu_rns_create would pick with TWIST 0 (host only, no GPU
+   needed) */
 int gpu_rns_lg_for (const mpz_t N, int lg_want, int below_2n = 0,
                     int extra = 0);
 
 int gpu_rns_primes (const gpu_rns *R);   /* P */
 int gpu_rns_lg (const gpu_rns *R);       /* K: longest transform 2^K */
+/* K0 <= K: the primes' order 2^K0; transforms longer than 2^K0 are
+   twisted */
+int gpu_rns_native_lg (const gpu_rns *R);
 int gpu_rns_limbs (const gpu_rns *R);    /* NL */
 const uint32_t *gpu_rns_dev_N (const gpu_rns *R);   /* N, NL limbs (device) */
 
@@ -117,9 +126,21 @@ void gpu_rns_conv (gpu_rns *R, uint32_t *c, size_t sc, size_t o0, size_t oc,
 
 /* The same with B's transforms from gpu_rns_prep only: pair j uses B
    transform j / SHARE (SHARE >= BATCH: one for all). */
-void gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0,
-                        size_t oc, const uint32_t *a, size_t sa, size_t na,
-                        const uint32_t *bprep, int share, int lg, int batch);
+/* An addend for the results of gpu_rns_conv_prep and gpu_rns_corr_kept:
+   item b's coefficient c plus Y's number (b >> SHIFT) SY + c (below 2N),
+   the sum reduced below 2N, as k_zn_lin's ZN_ADD would, inside the
+   conversion back to Z/N.  Those functions return whether they did it (not
+   for every NL: else the caller adds). */
+struct gpu_rns_add {
+  const uint32_t *y;
+  size_t sy;
+  int shift;
+};
+
+int gpu_rns_conv_prep (gpu_rns *R, uint32_t *c, size_t sc, size_t o0,
+                       size_t oc, const uint32_t *a, size_t sa, size_t na,
+                       const uint32_t *bprep, int share, int lg, int batch,
+                       const gpu_rns_add *add = NULL);
 
 /* For each of BATCH pairs: the 2D low coefficients of (x^D + A)(x^D + B),
    A and B of D coefficients (pair j at A + j SA, B + j SB), into C + j SC
@@ -137,10 +158,11 @@ void gpu_rns_conv_monic (gpu_rns *R, uint32_t *c, size_t sc,
    gpu_rns_prep, one per node) with a = the D coefficients of the right
    (item 2j) or the left (item 2j + 1) child, read from KEEPY or KEEPX of
    the gpu_rns_conv_monic that made node j: no transform of the children
-   again. */
-void gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
-                        const uint32_t *bprep, const uint32_t *keepx,
-                        const uint32_t *keepy, size_t d, int nodes);
+   again.  Not for 2D above 2^gpu_rns_native_lg (twisted lengths). */
+int gpu_rns_corr_kept (gpu_rns *R, uint32_t *c, size_t sc, size_t oc,
+                       const uint32_t *bprep, const uint32_t *keepx,
+                       const uint32_t *keepy, size_t d, int nodes,
+                       const gpu_rns_add *add = NULL);
 
 /* Grow the scratch of the products to WORDS now (gpu_rns_scratch_words), so
    that the memory left free stays free. */

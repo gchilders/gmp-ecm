@@ -1,7 +1,12 @@
 /* rns_test.cu: check the RNS polynomial engine (gpu_rns.cu) against GMP.
 
    nvcc -O2 -arch=sm_86 -I.. -o rns_test rns_test.cu -lgmp
-   ./rns_test
+   ./rns_test [LG [TWIST [MAXBITS]]]
+
+   TWIST t > 0 (GMPECM_RNS_TWIST): primes of order at most 2^max (LG - t,
+   14), the transforms above that twisted (gpu_rns.cu); 0: no twisted
+   transforms (the old limit); -1: the default; MAXBITS: the largest
+   modulus (default 32768).
 
    For moduli of 512 to 32768 bits: the round trip Z/N -> RNS -> Z/N, forward
    then inverse transforms at lengths below, at and above the in-block
@@ -77,7 +82,8 @@ test_size (int bits, int lg_want)
   mpz_setbit (N, 0);
   gpu_rns *R = gpu_rns_create (N, lg_want, below_2n);
   const int nl = gpu_rns_limbs (R), P = gpu_rns_primes (R), K = gpu_rns_lg (R);
-  printf ("%6d bits: %4d limbs, %4d primes, K = %d%s\n", bits, nl, P, K,
+  printf ("%6d bits: %4d limbs, %4d primes, K = %d (primes' %d)%s\n", bits,
+          nl, P, K, gpu_rns_native_lg (R),
           below_2n ? " (inputs below 2N)" : "");
   fflush (stdout);
   char msg[256];
@@ -147,6 +153,20 @@ test_size (int bits, int lg_want)
       const size_t na = cs.na, nb = cs.nb, nc = na + nb - 1;
       if (nc > ((size_t) 1 << K))
         continue;
+      {
+        /* the product's scratch (two transforms of P rows) must fit */
+        size_t len = 1, free_mem, total_mem;
+        while (len < nc)
+          len *= 2;
+        CUDA_CHECK (cudaMemGetInfo (&free_mem, &total_mem));
+        const double need = 2.0 * P * len * 4 + 4.0 * (na + nb + nc) * nl;
+        if (need > 0.9 * free_mem)
+          {
+            printf ("   polymul %zu x %zu skipped (%.0f MB, %.0f MB free)\n",
+                    na, nb, need / 1048576, free_mem / 1048576.0);
+            continue;
+          }
+      }
       std::vector<uint32_t> ha, hb, hc (nc * nl);
       mpz_vec za (na), zb (nb);
       fill (ha, za, na, nl, N, 1);
@@ -198,9 +218,13 @@ main (int argc, char **argv)
   gmp_randinit_default (rs);
   gmp_randseed_ui (rs, 2026);
   const int lg = argc > 1 ? atoi (argv[1]) : 16;
+  if (argc > 2 && atoi (argv[2]) >= 0)   /* -1: the default */
+    setenv ("GMPECM_RNS_TWIST", argv[2], 1);
+  const int maxbits = argc > 3 ? atoi (argv[3]) : 32768;
   for (below_2n = 0; below_2n < 2; below_2n++)
     for (int bits : { 512, 1024, 2048, 4096, 8192, 16384, 32768 })
-      test_size (bits, lg);
+      if (bits <= maxbits)
+        test_size (bits, lg);
   printf ("%s (%d failures)\n", failures ? "FAILED" : "ALL OK", failures);
   return failures != 0;
 }

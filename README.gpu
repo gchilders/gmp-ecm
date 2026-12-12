@@ -23,9 +23,11 @@ no longer used, and that option is accepted but ignored.)
 This will configure the code for NVIDIA GPU for all compute capabilities
 between 3.5 and 9.0 known to the nvcc compiler.
 
-To enable only a single compute capability you can set '--enable-gpu=XX'
+To enable only a single compute capability you can set '--enable-gpu=XX',
+or a few with a comma-separated list (one binary for each of those GPUs):
 
   $ ./configure --enable-gpu=61 [other options]
+  $ ./configure --enable-gpu=75,80,90 [other options]
 
 By default, GMP-ECM will look for cuda.h in the default header directories,
 but you can specify another directory, such as /opt/cuda, with:
@@ -88,10 +90,24 @@ It will compute both step 1 and step 2 on the GPU.
 
 Step 2 on the GPU is GMP-ECM's own FFT continuation (the same polynomials and
 the same numbers as its step 2 on the CPU: the same "Product of G(f_i)" at
--v -v -v, the same factors), with its default B2 and Brent-Suyama polynomial,
-for inputs up to 98300 bits.  It always uses the parameters of GMP-ECM's NTT
-step 2 (dF a power of 2), lowered if needed to fit the GPU memory; to compare
-with the CPU above 1920 bits, give the CPU run "-ntt".
+-v -v -v, the same factors), for inputs up to 98300 bits.  It always uses
+the parameters of GMP-ECM's NTT step 2 (dF a power of 2), lowered if needed
+to fit the GPU memory (more blocks of a smaller dF, the same B2); to compare
+with the CPU above 1920 bits, give the CPU run "-ntt", and the B2, -k and
+-power/-dickson the GPU run printed (-v).
+
+Its default B2 and Brent-Suyama polynomial are its own, where the GPU finds
+factors faster than with GMP-ECM's (BigNumberGuy's measurements, in his
+gpu_dev/PERF_LOG.md, copied here): B2 is the end of 2 or 3 blocks (more at
+dF = 2^23) of the dF nearest to
+
+  T = 3e10 * (B1 / 1e7)^1.5 * (bits(N) / 665)^0.5,
+
+a function of B1 and N only, so the same command gives the same B2 on any
+GPU; the polynomial is GMP-ECM's below B2 - B2min = 1e9, then Dickson(3),
+and Dickson(6) from 5e11.  -v prints both.  GMP-ECM's default B2 instead:
+"-k k" (any k), -maxmem, -treefile, or GMPECM_GPU_B2=cpu in the
+environment; -power/-dickson set the polynomial.
 
 For B1 >= 1e6 (or B1 >= 1e5 when N has at most 1000 bits), step 2 on the
 GPU is EDS-BGS instead (see "9b. EDS-BGS stage 2" in README; gpu_eds.cu), if
@@ -100,8 +116,8 @@ memory.  At large B2 (above the default for B1 a little over 1e8) phi(D)
 can pass the longest transform the GPU's NTT primes allow; the final shift
 is then blocked into transforms of that length, with smaller D chosen if
 the GPU cannot hold at least 4 curves at a time.  It has
-no Brent-Suyama extension and covers [B2min, B2] as given (default B2 as
-above).  On a T4 it
+no Brent-Suyama extension and covers [B2min, B2] as given (default B2:
+GMP-ECM's, as on the CPU).  On a T4 it
 found factors 5% to 43% faster than the FFT continuation there, from 512 to
 12000 bits (gpu_dev/eds_plan.md, E6).  "-noeds" (or "-gpupoly") keeps the FFT
 continuation; "-eds" asks for EDS-BGS at any B1 (on the CPU, curve by curve,

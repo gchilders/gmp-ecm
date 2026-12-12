@@ -398,14 +398,21 @@ AC_DEFUN([CU_CHECK_CUDA],
 AC_ARG_ENABLE(gpu,
   AS_HELP_STRING([--enable-gpu@<:@=GPU_ARCH@:>@],
                  [Build with support for CUDA stage 1, by default builds with all possible compute capabilities
-                  to build with a single compute capability pass use --enable-gpu=XX [default=no]]),
+                  to build with a single compute capability pass use --enable-gpu=XX, for several a
+                  comma-separated list (--enable-gpu=75,80,90) [default=no]]),
   [ AS_IF([test "x$enableval" = "xno"],
     [ enable_gpu="no" ],
     [ enable_gpu="yes"
-      AS_CASE(["x$enableval"],
-        [ xyes ], [],
-        [ x[[2-9]][[0-9]] ], [ WANTED_GPU_ARCH="$enableval" ],
-        [ AC_MSG_ERROR([Didn't recognize GPU_ARCH="$enableval"]) ])
+      dnl a compute capability or a comma-separated list of them, each one
+      dnl of those the loop in CU_CHECK_CUDA tries (keep the two lists the
+      dnl same); a typo is an error, not a build without that architecture
+      AS_IF([test "x$enableval" != "xyes"],
+        [ WANTED_GPU_ARCH="$enableval"
+          for cc in `echo "$enableval" | tr ',' ' '`; do
+            AS_CASE([" 50 52 60 61 70 72 75 80 86 89 90 100 120 "],
+              [*" $cc "*], [],
+              [AC_MSG_ERROR([Didn't recognize compute capability "$cc" in GPU_ARCH="$enableval" (known: 50 52 60 61 70 72 75 80 86 89 90 100 120)])])
+          done ])
     ]) ])
 
 
@@ -566,7 +573,8 @@ AS_IF([test "x$enable_gpu" = "xyes" ],
     m4_foreach_w([compute_capability], [50 52 60 61 70 72 75 80 86 89 90 100 120],
       [
         testcc=compute_capability
-        AS_IF([test -z "$WANTED_GPU_ARCH" -o "$WANTED_GPU_ARCH" = "$testcc"],
+        AS_CASE([",$WANTED_GPU_ARCH,"], [",,"|*",$testcc,"*], [want_cc=yes], [want_cc=no])
+        AS_IF([test "$want_cc" = "yes"],
           [
             AC_MSG_CHECKING([that nvcc know compute capability $testcc])
             NEW="--generate-code arch=compute_$testcc,code=sm_$testcc"
@@ -580,6 +588,13 @@ AS_IF([test "x$enable_gpu" = "xyes" ],
               ])
           ])
       ])
+
+    dnl every compute capability asked for must have been built: one that
+    dnl this nvcc does not know is an error, not a binary without it
+    for cc in `echo "$WANTED_GPU_ARCH" | tr ',' ' '`; do
+      AS_CASE(["$GPU_ARCH "], [*"code=sm_$cc "*], [],
+        [AC_MSG_ERROR([nvcc cannot build compute capability $cc (--enable-gpu=$WANTED_GPU_ARCH)])])
+    done
 
     # Use JIT compilation of GPU code for forward compatibility
     AC_MSG_NOTICE([Setting MIN_CC=$MIN_CC  GPU_ARCH=$GPU_ARCH])

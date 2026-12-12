@@ -1,4 +1,5 @@
 #include "ecm-gpu.h"
+#include <math.h>   /* pow, log, fabs: the GPU's default B2 (gpu_rule_b2) */
 
 #ifdef WITH_GPU
 
@@ -229,6 +230,163 @@ gpu_eds_plan (eds_plan_t *pl, mpmod_t modulus, mpz_t n, mpz_t B2min,
 }
 
 
+/* The Brent-Suyama degree S of the polynomial GPU stage 2 when the user
+   gave none (-power / -dickson), for the stage-2 range [B2MIN, B2]: as
+   GMP-ECM's choose_S below 1e9 (x^1, x^2, Dickson(3)), then Dickson(3) up
+   to 5e11 and Dickson(6) above, where choose_S takes Dickson(6), (12) and
+   (30).  On the GPU the roots of F and G (which cost S Edwards additions
+   each) are a larger part of stage 2 than on the CPU, so the factors per
+   hour (GMP-ECM's probability model over the measured time per curve) are
+   best at a lower degree: measured at -param 2 for 60-300 digits, B1 =
+   3e6 .. 260e6, Dickson(3) gains 1-9 % per B1 level over choose_S, and
+   Dickson(6) another 0.8-0.9 % where B2 - B2min is 7.8e11 and 3.2e12
+   (B1 = 110e6, 260e6), but not at 2.4e11 (43e6, a tie) or below
+   (gpu_dev/PERF_LOG.md, entry E); the ranking followed B2 the same way at
+   every input size. */
+static int
+gpu_choose_S (const mpz_t B2, const mpz_t B2min)
+{
+  mpz_t t;
+  int S;
+  mpz_init (t);
+  mpz_sub (t, B2, B2min);
+  if (mpz_cmp_d (t, 1e9) < 0)
+    S = choose_S (t);     /* 1, 2 or -3 */
+  else if (mpz_cmp_d (t, 5e11) < 0)
+    S = -3;
+  else
+    S = -6;
+  mpz_clear (t);
+  return S;
+}
+
+/* The GPU's default B2 for the polynomial GPU stage 2 (no B2, no -k given;
+   gpu_dev/PERF_LOG.md, entry I, BigNumberGuy's, see gpu_dev/UPSTREAM.md
+   for how CAP differs here).  The stage 2 of GMP-ECM's NTT
+   parameters can only end at the end of k blocks of a power-of-2 dF level
+   (bestD), and each dF level covers about 4 times the B2 of the one below;
+   bestD's default (the smallest dF with at most 6 blocks) often lands on 4
+   to 6 blocks of a dF level, which the GPU does more slowly than 2 or 3
+   blocks of the next one.  Measured on an RTX 3070 (stage-1 cost linear in
+   B1, the stage-2 cost of every (dF, k) point, 155-300 digits, -param 4)
+   with GMP-ECM's probability model, the best stage 2 for a given B1 is 2
+   or 3 blocks of the level whose B2 is nearest to
+
+     T = GPU_B2_T0 * (B1 / 1e7)^GPU_B2_E * (bits (N) / 665)^GPU_B2_G
+
+   (fitted with gpu_dev/bench/b2rule_fit.py, which needs his research
+   branch's cost data, gpu_dev/UPSTREAM.md: over B1 = 1e6 .. 1e9 its
+   modelled expected time per factor is 0.4 % above the best point for
+   that B1 on average, against 1.5 % for GMP-ECM's default B2; T0 and the
+   exponent sit at the end of the model's plateau that measured best at
+   B1 = 2.6e8, where the model's dF = 2^19 costs are too high; T is
+   monotone in B1, and so is the choice).
+   So the candidates are the ends of K = 2 and 3 blocks of every dF level
+   up to CAP (the largest dF the polynomial GPU stage 2 can take for this
+   N, at most 2^23: a function of N, not of the GPU's memory), and at CAP
+   itself of any K >= 2; the one
+   nearest to T in log (B2) is taken.  B2 and K are returned (*K, B2), to
+   be given to set_stage_2_params, which then picks exactly that dF level
+   with K blocks (bestD's smallest level that holds B2 in K blocks).
+   Returns 0 if no candidate exists (CAP too small). */
+#define GPU_B2_T0 3.0e10
+#define GPU_B2_E 1.5
+#define GPU_B2_G 0.5
+
+static int
+gpu_rule_b2 (mpz_t B2, unsigned long *K, double B1, const mpz_t B2min,
+             size_t bits, unsigned long cap, mpmod_t modulus)
+{
+  root_params_t rp;
+  unsigned long kk, dF, Kc, k2 = 0;
+  double T, lT, best = 0;
+  int found = 0, cap_seen = 0;
+  mpz_t X, e2, e3, w;
+
+  /* bestD's largest power-of-2 level is dF = 2^23 (d1 = 96996900): with
+     a larger CAP the walk below would run off its table, and bestD would
+     report that with a spurious "Error: too large step 2 bound" for each
+     K (the caller passes at most 2^23; this keeps the function safe) */
+  if (cap > (1UL << 23))
+    cap = 1UL << 23;
+  T = GPU_B2_T0 * pow (B1 / 1e7, GPU_B2_E) * pow ((double) bits / 665.0,
+                                                  GPU_B2_G);
+  lT = log (T);
+  mpz_init (X);
+  mpz_init (e2);
+  mpz_init (e3);
+  mpz_init (w);
+  mpz_init (rp.i0);
+  /* every level up to CAP, K = 2 and 3: bestD with "-k K" and a B2 just
+     past the previous level's end gives the next level's end */
+  for (Kc = 2; Kc <= 3; Kc++)
+    {
+      mpz_add_ui (X, B2min, 1);
+      for (;;)
+        {
+          double l;
+          kk = Kc;
+          rp.d2 = 0;
+          if (bestD (&rp, &kk, &dF, (mpz_ptr) B2min, X, 1, 1, 0.0, 0,
+                     modulus) == ECM_ERROR || dF > cap)
+            break;
+          l = fabs (log (mpz_get_d (X)) - lT);
+          if (!found || l < best)
+            {
+              found = 1;
+              best = l;
+              mpz_set (B2, X);
+              *K = Kc;
+            }
+          if (dF == cap)
+            {
+              /* the ends of 2 and 3 blocks at CAP */
+              mpz_set (Kc == 2 ? e2 : e3, X);
+              cap_seen |= Kc - 1;
+              break;
+            }
+          mpz_add_ui (X, X, 1);
+        }
+    }
+  if (cap_seen == 3 && mpz_get_d (e3) < T)
+    {
+      /* beyond 3 blocks at CAP: the end of K blocks is about
+         e2 + (K - 2) w, w = e3 - e2; the two K around T, each made exact
+         by bestD with "-k K" and a B2 half a block below its end (above
+         what K blocks of the level below can hold) */
+      double ke;
+      mpz_sub (w, e3, e2);
+      ke = 2.0 + (T - mpz_get_d (e2)) / mpz_get_d (w);
+      for (k2 = (unsigned long) ke; k2 <= (unsigned long) ke + 1; k2++)
+        {
+          double l;
+          if (k2 < 4)
+            continue;
+          mpz_mul_ui (X, w, 2 * k2 - 5);
+          mpz_tdiv_q_2exp (X, X, 1);
+          mpz_add (X, X, e2);   /* e2 + (K - 2.5) w */
+          kk = k2;
+          rp.d2 = 0;
+          if (bestD (&rp, &kk, &dF, (mpz_ptr) B2min, X, 1, 1, 0.0, 0,
+                     modulus) == ECM_ERROR || dF != cap)
+            continue;
+          l = fabs (log (mpz_get_d (X)) - lT);
+          if (l < best)
+            {
+              best = l;
+              mpz_set (B2, X);
+              *K = k2;
+            }
+        }
+    }
+  mpz_clear (rp.i0);
+  mpz_clear (w);
+  mpz_clear (e3);
+  mpz_clear (e2);
+  mpz_clear (X);
+  return found;
+}
+
 /* -param 4: stage 1 on the GPU in twisted Edwards form (gpu_edw.h) for the
    curves (xE[i], yE[i], d[i]) with the exponent S, recoded once per call
    into the kernel's op stream.  Every curve whose skip[i] is 0 gets
@@ -339,8 +497,8 @@ gpu_edw_run_stage1 (mpz_t *factors, int *array_found, const int *skip,
   return youpi;
 }
 
-/* Special-form inputs for the Edwards stage 1 (PERF_LOG.md entry H): the
-   base2 exponent of N (as isbase2 and -base2: -nb for N | 2^nb - 1, +nb
+/* Special-form inputs for the Edwards stage 1 (gpu_dev/PERF_LOG.md entry
+   H): the base2 exponent of N (as isbase2 and -base2: -nb for N | 2^nb - 1, +nb
    for N | 2^nb + 1) for which gpu_edw_sp_choose has decided to run stage 1
    modulo 2^nb -/+ 1, or 0.  Detection as the CPU's mpmod_init: -nobase2
    (repr ECM_MOD_NOBASE2) turns it off, -base2 n (|repr| >= 16) forces
@@ -370,6 +528,33 @@ gpu_edw_special (const mpz_t n, int repr, int verbose)
     return 0;
   return gpu_edw_sp_choose (n, base2, force, verbose) ? base2 : 0;
 }
+
+/* a factor found by the polynomial GPU stage 2, announced when its
+   sub-batch's gcd (or a root) finds it rather than after the whole stage 2
+   (gpu_s2_found_hook): the same line that is printed otherwise; the final
+   loop skips the curves marked here */
+struct gpu_s2_found_ctx
+{
+  mpz_t *factors;
+  int param;
+  const uint32_t *sigmas;
+  unsigned int firstsigma;
+  char *reported;
+};
+
+static void
+gpu_s2_found_print (void *ctx, uint32_t i)
+{
+  struct gpu_s2_found_ctx *c = (struct gpu_s2_found_ctx *) ctx;
+  if (c->reported[i])
+    return;
+  c->reported[i] = 1;
+  outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 with curve %u "
+           "(-sigma %d:%u)\n", c->factors[i], i, c->param,
+           c->sigmas != NULL ? c->sigmas[i] : i + c->firstsigma);
+  fflush (stdout);
+}
+
 
 /* The -gpu default parametrization for N (neither -param nor -sigma i:s
    given): -param 4 where its Edwards kernels can run, else -param 3 (its
@@ -768,10 +953,54 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
      planner picks; a forced one without them gets stage 2 on the CPU. */
   if (gpu_poly && mpz_cmp (B2, B2min) >= 0)
     {
+      unsigned long fit;
+      const char *b2env = getenv ("GMPECM_GPU_B2");
+      /* No B2 and no -k given: the GPU's own default B2 (gpu_rule_b2),
+         a function of B1 and N only (not of the GPU or its free memory,
+         so that a run can be repeated on any GPU with the same B2).
+         GMPECM_GPU_B2=cpu keeps GMP-ECM's default B2 (the CPU's), as do
+         -treefile, -maxmem and Fermat numbers. */
+      if (ECM_IS_DEFAULT_B2 (params->B2) && k_parm == ECM_DEFAULT_K
+          && Fermat == 0 && params->TreeFilename == NULL
+          && params->maxmem == 0.
+          && !(b2env != NULL && strcmp (b2env, "cpu") == 0))
+        {
+          /* the rule's largest dF: bestD's largest power-of-2 level,
+             2^23, or below it the largest that has enough NTT primes for
+             this N (gpu_rns.cu), which depends on N alone.  Where the GPU
+             memory cannot hold the dF the rule picks, the fit below
+             lowers dF and keeps this B2 (more blocks of a smaller dF) */
+          unsigned long cap = 1UL << 23, kr = 0;
+          while (cap > 0 && !gpu_ecm_stage2_poly_supported (n, cap))
+            cap /= 2;
+          if (cap > 0 && gpu_rule_b2 (B2_parm, &kr, B1, B2min,
+                                      mpz_sizeinbase (n, 2), cap, modulus))
+            {
+              mpz_clear (root_params.i0);
+              k = kr;
+              youpi = set_stage_2_params (B2, B2_parm, B2min, params->B2min,
+                                          &root_params, B1, &k, params->S,
+                                          1, &po2, &dF, NULL, 0., Fermat,
+                                          modulus);
+              if (youpi == ECM_ERROR)
+                {
+                  mpz_clear (B2_parm);
+                  goto end_gpu_ecm;
+                }
+              outputf (OUTPUT_VERBOSE, "GPU: default B2 of the GPU stage 2: "
+                       "%Zd (dF=%lu, k=%lu; largest dF for this N %lu; "
+                       "GMPECM_GPU_B2=cpu gives GMP-ECM's default)\n",
+                       B2, dF, k, cap);
+            }
+        }
       /* the largest dF (a power of 2, as GMP-ECM's are with use_ntt) that
          fits the GPU; a smaller one means GMP-ECM's parameters again with
-         a memory limit */
-      unsigned long fit = gpu_ecm_stage2_poly_fit (n, dF);
+         a memory limit.  The memory model needs the Brent-Suyama degree
+         that stage 2 will use (below) */
+      int s_fit = root_params.S;
+      if (params->S == ECM_DEFAULT_S && Fermat == 0)
+        s_fit = gpu_choose_S (B2, B2min);
+      fit = gpu_ecm_stage2_poly_fit (n, dF, s_fit);
       if (fit == 0)
         {
           /* the baby-step giant-step stage 2 instead, with its own
@@ -830,11 +1059,25 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
               mpz_clear (B2_parm);
               goto end_gpu_ecm;
             }
-          outputf (OUTPUT_VERBOSE, "GPU: dF lowered to %lu to fit the GPU "
-                   "memory\n", dF);
+          /* what stopped the next larger dF: the device memory, or the
+             transform length (not enough NTT primes for products of
+             length 4 dF, gpu_rns.cu) */
+          if (gpu_ecm_stage2_poly_supported (n, 2 * fit))
+            outputf (OUTPUT_VERBOSE, "GPU: dF lowered to %lu to fit the GPU "
+                     "memory\n", dF);
+          else
+            outputf (OUTPUT_VERBOSE, "GPU: dF lowered to %lu: the longest "
+                     "polynomial products for this N (too few NTT primes "
+                     "for dF = %lu)\n", dF, 2 * fit);
         }
     }
   mpz_clear (B2_parm);
+
+  /* the polynomial GPU stage 2 has its own default Brent-Suyama degree
+     (-power / -dickson override it; for Fermat numbers it stays 1) */
+  if (gpu_poly && params->S == ECM_DEFAULT_S && Fermat == 0
+      && mpz_cmp (B2, B2min) >= 0)
+    root_params.S = gpu_choose_S (B2, B2min);
 
   if (edw && ((gpu_stage2 && !gpu_poly && mpz_cmp (B2, B2min) >= 0)
               || (resume && params->B1done < B1)))
@@ -903,8 +1146,14 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   firstsigma_ui = mpz_get_ui (params->sigma);
 #define CURVE_SIGMA(i) (sigmas != NULL ? sigmas[i] : (i) + firstsigma_ui)
 
+  /* the Brent-Suyama polynomial actually used by a polynomial stage 2
+     (GPU or CPU), as ecm () prints it; the GPU's baby-step giant-step
+     stage 2 and EDS-BGS (eds: GPU or CPU) have none */
   print_B1_B2_poly (OUTPUT_NORMAL, ECM_ECM, B1, params->B1done,  params->B2min, B2min,
-                    B2, params->S, params->sigma, params->sigma_is_A, ECM_EC_TYPE_MONTGOMERY,
+                    B2, (gpu_poly || (!gpu_stage2 && !eds))
+                        && mpz_cmp (B2, B2min) >= 0
+                        ? root_params.S : params->S,
+                    params->sigma, params->sigma_is_A, ECM_EC_TYPE_MONTGOMERY,
                     params->go, params->param, nb_curves);
   outputf (OUTPUT_VERBOSE, "dF=%lu, k=%lu, d=%lu, d2=%lu, i0=%Zd\n",
            dF, k, root_params.d1, root_params.d2, root_params.i0);
@@ -1185,25 +1434,40 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   if (gpu_stage2)
     {
       float gputime2 = 0;
+      struct gpu_s2_found_ctx fctx;
       st2 = cputime ();
+      fctx.factors = factors;
+      fctx.param = param;
+      fctx.sigmas = sigmas;
+      fctx.firstsigma = firstsigma_ui;
+      fctx.reported = (char *) calloc (nb_curves, 1);
+      ASSERT_ALWAYS (fctx.reported != NULL);
       if (gpu_poly)
-        youpi = gpu_ecm_stage2_poly (factors, array_found, As, n,
-                                     root_params.S, root_params.d1,
-                                     root_params.d2, root_params.i0, dF,
-                                     k, nb_curves, &gputime2,
-                                     params->verbose);
+        {
+          gpu_s2_found_hook (gpu_s2_found_print, &fctx);
+          youpi = gpu_ecm_stage2_poly (factors, array_found, As, n,
+                                       root_params.S, root_params.d1,
+                                       root_params.d2, root_params.i0, dF,
+                                       k, nb_curves, &gputime2,
+                                       params->verbose);
+          gpu_s2_found_hook (NULL, NULL);
+        }
       else
         youpi = gpu_ecm_stage2 (factors, array_found, n, B2min, B2,
                                 nb_curves, firstsigma_ui, sigmas,
                                 (const mpz_t *) a24s, param, gpu_config,
                                 &gputime2, params->verbose);
       if (youpi == ECM_ERROR)
-        goto end_gpu_ecm_factors;
+        {
+          free (fctx.reported);
+          goto end_gpu_ecm_factors;
+        }
       for (i = 0; i < nb_curves; i++)
-        if (array_found[i] != ECM_NO_FACTOR_FOUND)
+        if (array_found[i] != ECM_NO_FACTOR_FOUND && !fctx.reported[i])
           outputf (OUTPUT_NORMAL, "GPU: factor %Zd found in Step 2 with"
                    " curve %u (-sigma %d:%u)\n", factors[i], i,
                    param, CURVE_SIGMA (i));
+      free (fctx.reported);
       outputf (OUTPUT_NORMAL, "Computing %u Step 2 took %ldms of CPU time / "
                "%.0fms of GPU time\n", nb_curves, elltime (st2, cputime ()),
                gputime2);
