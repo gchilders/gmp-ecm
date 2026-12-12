@@ -81,10 +81,31 @@ Phase 2 done (2026-12-10):
 
   The model is right at 56 bits and conservative for param 4 at 40 bits.
 
-Next: phase 3 = his polynomial stage 2 under new names (cp.async guard),
-for the large-memory GPUs.
+Phase 3 done (f5789c6, 2026-12-11; EDS-BGS default B2 scaling 2026-12-12):
+- His polynomial stage 2 (gpu_s2poly, gpu_roots, gpu_polyalg, twisted
+  gpu_rns) merged, with its own default B2 (gpu_rule_b2) and S; cp.async
+  guarded for sm_75; the roots kernels' stack cut from ~15.6 GB to 273 MB
+  on the A100 (rt_add_lean_call, noinline), and counted in the memory model.
+- Folds in PR #3 (EDS unroll pragma, .gitignore).
+- Stage-2 selection measured on the A100 and T4 (section "Stage-2
+  selector: measurements"): EDS-BGS stays the default where it fits; its
+  default B2 on the GPU is now GMP-ECM's times 1-3 with N.
+- Builds sm75+80+90, no kernel stack frame above 4 KB; test.gpuecm,
+  test.eds, p4_s2.py (all five paths = CPU reference), rns_test (default,
+  twist 1-4), polyalg_test, roots_test (default, noteam, ntt) pass on the
+  A100 and T4.  The H200 is unmeasured for phase 3.
 
 ## What the H200 comparison established (job 523213, 2026-12-05)
+
+CORRECTION (2026-12-11): "ours" in this comparison never ran EDS-BGS.  The
+stage-2 legs were timed from B1 = 1000 residues, below the B1 at which -gpu
+picks EDS-BGS, so all 12 "rel" stage-2 runs used our old polynomial stage 2
+(574f0ef), which phase 3 replaced with his.  The stage-2 numbers below
+compare his polynomial stage 2 with our old one; the stage-1 and
+probability findings stand.  The memory conclusion drawn at the end does not
+follow from this data.  EDS-BGS against his polynomial stage 2, measured
+properly on an A100 and a T4: "Stage-2 selector: measurements" below.  No
+such data exists for the H200 yet.
 
 His binary (param 4 + polynomial stage 2) vs ours (param 3 + EDS-BGS), each
 at its own default B2, NVIDIA H200 (143771 MiB). Time per factor is the
@@ -205,6 +226,12 @@ Integrate by hand (both branches changed these; small, localized):
 
 ## Stage-2 selection (the new core)
 
+SUPERSEDED (2026-12-11): this design assumed the H200 comparison had
+measured EDS-BGS (it had not, see above).  Measured on an A100 and a T4,
+EDS-BGS ties or beats the polynomial stage 2 once its B2 grows with N, so
+the selector stays "EDS-BGS where it fits"; see "Stage-2 selector:
+measurements".  The original design, for the record:
+
 In cudawrapper.c, after stage 1, choose the stage-2 path per run:
 
     want_poly = (gpu_s2poly_fits (free_mem, n, B2, nb_curves)   /* dF fits */
@@ -227,6 +254,97 @@ In cudawrapper.c, after stage 1, choose the stage-2 path per run:
 Note B2 interacts with the choice: the two stage-2 cost models pick different
 optimal B2 (in the run, poly chose up to ~3x our B2 at equal B1). Decide B2
 from the SELECTED path's model, not a shared one, or you mis-cost the other.
+
+## Stage-2 selector: measurements (phase 3, 2026-12-11)
+
+Build f5789c6 (+ the EDS B2 scaling below), -param 4, CUDA 12.9.  For each
+(GPU, bits, B1) both stage-2 paths at their own default B2: EDS-BGS at
+GMP-ECM's default (then 2x and 3x it), the polynomial stage 2 at its rule
+(gpu_rule_b2).  Stage 2 timed over 1-2 whole memory batches from B1 1000
+residues with stage 2 on [B1, B2] (so dF matches the real run); stage 1
+timed at full occupancy at a small B1 and scaled linearly in B1 (checked:
+A100 1000 bits 12.99 ms/curve at 3e6, 47.59 at 11e6).  Metric: expected time
+per factor, curves(d) x (S1 + S2), each path's own table of expected curves
+(EDS-BGS has no Brent-Suyama, so its table is its own), at B1's usual
+factor size (1e6 p35, 3e6 p40, 11e6 p45, 43e6 p50, 110e6 p55, 260e6 p60).
+Numbers: ratio EDS/poly, below 1 = EDS-BGS faster.  Script
+gpu_dev/bench/s2_selector_grid.py, raw output
+gpu_dev/bench/s2_selector_grid.txt.
+
+EDS-BGS at GMP-ECM's default B2:
+
+    GPU   bits   1e6   3e6   11e6  43e6  110e6 260e6
+    A100   512   0.95  1.01  1.00  0.97  0.99  1.01
+    A100  1000   0.97  0.97  0.96  1.00  1.03  1.03
+    A100  2200   0.98  1.00  1.05  1.07  1.07  1.09
+    A100  4096   1.01  1.04  1.10  1.12  1.11  1.16
+    T4     512   0.86  0.92  0.90  0.93  0.95  0.93
+    T4    1000   0.93  0.91  0.91  0.90  0.92  0.96
+    T4    2200   0.92  0.96  0.98  0.99  1.02  1.06
+    T4    4096   0.97  1.01  1.02  1.06  1.08   -   (poly: no plan in 5 min)
+
+Where the polynomial stage 2 won, it won on B2, not speed: its default B2
+was 2-3x EDS-BGS's, and at 2200-4096 bits stage 1 costs 5-10x EDS-BGS's
+stage 2 per curve, so the larger B2 buys probability cheaply.  EDS-BGS's
+stage 2 per curve stayed 2-3x faster than the polynomial one at equal or
+smaller B2, and its time grows more slowly than B2 at large N (2200 bits,
+B1 43e6, A100: 143, 181, 228 ms/curve at 1x, 2x, 3x the B2).
+
+EDS-BGS at 2x / 3x GMP-ECM's default B2 (B1 3e6 up):
+
+    GPU   bits   mult  3e6   11e6  43e6  110e6 260e6
+    A100  1000   2x     -     -    0.95  1.00  1.05
+    A100  1000   3x     -     -    0.95  1.00  1.05
+    A100  2200   2x    0.95  0.98  0.98  1.00  1.03
+    A100  2200   3x    0.92  0.95  0.94  0.98  1.00
+    A100  4096   2x    0.99  1.03  1.02  1.04  1.09
+    A100  4096   3x    0.97  1.00  0.98  1.02  1.06
+    T4    2200   2x    0.91  0.93  0.91  0.96  0.99
+    T4    2200   3x    0.87  0.90  0.88  0.94  0.95
+    T4    4096   2x    0.94  0.96  0.98  1.01   -
+    T4    4096   3x    0.93  0.93  0.94  0.99   -
+
+The ratios were still falling at 3x for 2200-4096 bits.  At 1000 bits the
+best multiple depended on B1 (2-3x at 43e6, 1x at 260e6).
+
+Decision (user, 2026-12-11): scale EDS-BGS's default B2 on the GPU with N,
+capped at 3x: gpu_eds_b2_mult in cudawrapper.c, 1x up to 600 bits, linear
+in log(bits) to 3x at 2000 bits (1.85x at 1000), capped at 2^61 - 1
+(EDS-BGS's limit).  Applies to -gpu's default EDS-BGS and to -gpu -eds,
+and only where the GPU holds EDS-BGS with that B2 (checked once the GPU is
+set up): forced -eds that the GPU cannot hold runs on the CPU at GMP-ECM's
+default; the default path tries the larger B2, then GMP-ECM's, before
+falling back to the polynomial stage 2.  Not to -cpustage2, -k, -maxmem,
+-treefile, an explicit B2 or GMPECM_GPU_B2=cpu.  The selector stays: EDS-BGS wherever it
+fits the GPU (B1 >= 1e6, or 1e5 up to 1000 bits), else the polynomial
+stage 2.  Not done: a poly rule for the A100's large-B1 corner (4096 bits,
+B1 >= 1.1e8, poly 2-6% faster even at 3x) -- one card's data, and the H200
+(3.5x the memory, more favourable to poly) is unmeasured.  No
+GMPECM_GPU_S2 variable: -eds and -noeds already force either path.
+
+Validation of the final rule (build p9 = f5789c6 + gpu_eds_b2_mult, jobs
+525081-525083 A100, 525085 T4, 2026-12-12; the polynomial stage 2's
+numbers reused from the 1x grid: its B2 and code did not change).
+EDS-BGS at its new default B2 against the polynomial stage 2, ratio as
+above:
+
+    GPU   bits   mult  1e6   3e6   11e6  43e6  110e6 260e6
+    A100  1000   1.85  0.98  0.94  0.94  0.95  0.99  1.05
+    A100  2200   3     0.93   (3e6-260e6: the 3x row above)
+    A100  4096   3     0.95   (3e6-260e6: the 3x row above)
+    T4    1000   1.85  0.91  0.89  0.87  0.86  0.91  0.92
+    T4    2200   3     0.90   (3e6-260e6: the 3x row above)
+    T4    4096   3     0.91   (3e6-110e6: the 3x row above)
+
+On the T4 the rule improves on 1x everywhere (1000 bits at 1x: 0.93 0.91
+0.91 0.90 0.92 0.96).  On the A100 at 1000 bits it improves on 1x (0.97
+0.97 0.96 1.00 1.03 1.03) everywhere but B1 260e6, where 1.85x costs 2%
+against 1x (1.05 vs 1.03) and the polynomial stage 2 is 5% faster.  With
+the 4096-bit corner (B1 >= 1.1e8, 2-6%) these are the A100 cases where the
+polynomial stage 2 wins; both are left to -noeds for now.  Overall, with
+the rule: T4 EDS-BGS 1-14% faster from 512 to 4096 bits; A100 8% faster to
+1% slower for B1 up to 4.3e7, 2% faster to 6% slower from 1.1e8.  Raw
+output appended to gpu_dev/bench/s2_selector_grid.txt.
 
 ## The handoff, concretely (cudawrapper.c)
 

@@ -154,12 +154,12 @@ usage (void)
 #ifdef WITH_GPU
     printf ("  -gpu         Use the GPU for stage 1 and stage 2 (stage 2: EDS-BGS for\n"
             "               B1 >= 1e6, or 1e5 for N up to 1000 bits, where it fits\n"
-            "               the GPU, with the CPU's default B2; else the FFT\n"
-            "               continuation, with the GPU's own default B2 and\n"
-            "               polynomial, see README.gpu; GMPECM_GPU_B2=cpu or -k\n"
-            "               keep the CPU's B2).  Default -param 4 (Edwards\n"
-            "               curves); -param 3 where it cannot run (above 24572\n"
-            "               bits).\n");
+            "               the GPU, with the CPU's default B2 times 1 to 3,\n"
+            "               growing with N; else the FFT continuation, with the\n"
+            "               GPU's own default B2 and polynomial, see README.gpu;\n"
+            "               GMPECM_GPU_B2=cpu, -k, -maxmem or -treefile keep\n"
+            "               the CPU's B2).  Default -param 4 (Edwards curves);\n"
+            "               -param 3 where it cannot run (above 24572 bits).\n");
     printf ("  -gpubsgs     With -gpu, a baby-step giant-step stage 2 on the GPU\n"
             "               (default B2 = %d*B1).\n", GPU_STAGE2_DEFAULT_B2_FACTOR);
     printf ("  -cpustage2   With -gpu, do stage 2 on the CPU (FFT continuation).\n");

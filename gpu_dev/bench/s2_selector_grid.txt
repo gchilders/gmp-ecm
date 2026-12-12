@@ -1,0 +1,387 @@
+# EDS-BGS vs polynomial GPU stage 2, -param 4, CUDA 12.9 (gpu_dev/bench/s2_selector_grid.py, 2026-12-11)
+# 1. EDS at GMP-ECM default B2 (EDS_B2X 1)
+GPU NVIDIAA100-SXM4-40GB bits 512
+512 bits: S1 0.3746 ms/curve at B1 300000 (27648 curves) -> 1.249 ms per 1e6
+512_1e6 eds: B2 1.05e+09 - dF 4096 k 6, batch 2672, 5344 curves, S2 1.14 ms/curve
+512_1e6 poly: B2 2.14e+09 Dickson(3) dF 8192 k 3, batch 1106, 2240 curves, S2 1.77 ms/curve
+512_1e6 RATIO eds/poly expected time: 35:0.95 40:0.97 45:0.97 50:0.99 55:0.99 60:1.00 65:1.01 | at target p35: 0.95 | S1 1.2 ms, S2 eds 1.1 poly 1.8
+512_3e6 eds: B2 5.71e+09 - dF 16384 k 2, batch 1256, 2528 curves, S2 2.82 ms/curve
+512_3e6 poly: B2 5.71e+09 Dickson(3) dF 16384 k 2, batch 553, 1120 curves, S2 3.09 ms/curve
+512_3e6 RATIO eds/poly expected time: 35:1.00 40:1.01 45:1.01 50:1.01 55:1.01 60:0.99 65:1.01 | at target p40: 1.01 | S1 3.7 ms, S2 eds 2.8 poly 3.1
+512_11e6 eds: B2 3.51e+10 - dF 32768 k 3, batch 353, 736 curves, S2 7.53 ms/curve
+512_11e6 poly: B2 3.51e+10 Dickson(3) dF 32768 k 3, batch 274, 576 curves, S2 8.27 ms/curve
+512_11e6 RATIO eds/poly expected time: 35:1.01 40:1.00 45:1.00 50:1.00 55:1.01 60:1.01 65:1.00 | at target p45: 1.00 | S1 13.7 ms, S2 eds 7.5 poly 8.3
+512_43e6 eds: B2 2.4e+11 - dF 65536 k 5, batch 167, 192 curves, S2 19.13 ms/curve
+512_43e6 poly: B2 1.44e+11 Dickson(3) dF 65536 k 3, batch 136, 160 curves, S2 18.02 ms/curve
+512_43e6 RATIO eds/poly expected time: 35:0.98 40:0.97 45:0.96 50:0.97 55:0.96 60:0.96 65:0.96 | at target p50: 0.97 | S1 53.7 ms, S2 eds 19.1 poly 18.0
+512_110e6 eds: B2 7.76e+11 - dF 131072 k 4, batch 152, 160 curves, S2 36.21 ms/curve
+512_110e6 poly: B2 5.82e+11 Dickson(6) dF 131072 k 3, batch 66, 96 curves, S2 42.12 ms/curve
+512_110e6 RATIO eds/poly expected time: 35:0.99 40:0.97 45:0.98 50:0.98 55:0.99 60:0.98 65:0.98 | at target p55: 0.99 | S1 137.4 ms, S2 eds 36.2 poly 42.1
+512_260e6 eds: B2 3.18e+12 - dF 262144 k 4, batch 52, 64 curves, S2 98.58 ms/curve
+512_260e6 poly: B2 2.38e+12 Dickson(6) dF 262144 k 3, batch 32, 32 curves, S2 97.78 ms/curve
+512_260e6 RATIO eds/poly expected time: 35:1.04 40:1.01 45:1.02 50:1.02 55:1.02 60:1.01 65:1.01 | at target p60: 1.01 | S1 324.7 ms, S2 eds 98.6 poly 97.8
+GPU TeslaT4 bits 512
+512 bits: S1 1.175 ms/curve at B1 300000 (10240 curves) -> 3.918 ms per 1e6
+512_1e6 eds: B2 1.05e+09 - dF 4096 k 6, batch 950, 1920 curves, S2 3.61 ms/curve
+512_1e6 poly: B2 2.14e+09 Dickson(3) dF 8192 k 3, batch 394, 800 curves, S2 6.58 ms/curve
+512_1e6 RATIO eds/poly expected time: 35:0.86 40:0.88 45:0.88 50:0.89 55:0.90 60:0.90 65:0.91 | at target p35: 0.86 | S1 3.9 ms, S2 eds 3.6 poly 6.6
+512_3e6 eds: B2 5.71e+09 - dF 16384 k 2, batch 446, 896 curves, S2 8.58 ms/curve
+512_3e6 poly: B2 5.71e+09 Dickson(3) dF 16384 k 2, batch 197, 416 curves, S2 11.34 ms/curve
+512_3e6 RATIO eds/poly expected time: 35:0.91 40:0.92 45:0.92 50:0.93 55:0.93 60:0.91 65:0.93 | at target p40: 0.92 | S1 11.8 ms, S2 eds 8.6 poly 11.3
+512_11e6 eds: B2 3.51e+10 - dF 32768 k 3, batch 125, 256 curves, S2 22.30 ms/curve
+512_11e6 poly: B2 3.51e+10 Dickson(3) dF 32768 k 3, batch 98, 224 curves, S2 32.24 ms/curve
+512_11e6 RATIO eds/poly expected time: 35:0.90 40:0.90 45:0.90 50:0.90 55:0.91 60:0.91 65:0.90 | at target p45: 0.90 | S1 43.1 ms, S2 eds 22.3 poly 32.2
+512_43e6 eds: B2 2.4e+11 - dF 65536 k 5, batch 59, 64 curves, S2 63.94 ms/curve
+512_43e6 poly: B2 1.44e+11 Dickson(3) dF 65536 k 3, batch 48, 64 curves, S2 69.27 ms/curve
+512_43e6 RATIO eds/poly expected time: 35:0.94 40:0.93 45:0.93 50:0.93 55:0.93 60:0.92 65:0.93 | at target p50: 0.93 | S1 168.5 ms, S2 eds 63.9 poly 69.3
+512_110e6 eds: B2 7.76e+11 - dF 131072 k 4, batch 54, 64 curves, S2 118.70 ms/curve
+512_110e6 poly: B2 5.82e+11 Dickson(6) dF 131072 k 3, batch 23, 32 curves, S2 159.62 ms/curve
+512_110e6 RATIO eds/poly expected time: 35:0.96 40:0.94 45:0.94 50:0.95 55:0.95 60:0.94 65:0.95 | at target p55: 0.95 | S1 431.0 ms, S2 eds 118.7 poly 159.6
+512_260e6 eds: B2 3.18e+12 - dF 262144 k 4, batch 18, 32 curves, S2 267.09 ms/curve
+512_260e6 poly: B2 2.38e+12 Dickson(6) dF 262144 k 3, batch 11, 32 curves, S2 376.94 ms/curve
+512_260e6 RATIO eds/poly expected time: 35:0.96 40:0.93 45:0.93 50:0.94 55:0.94 60:0.93 65:0.93 | at target p60: 0.93 | S1 1018.8 ms, S2 eds 267.1 poly 376.9
+GPU NVIDIAA100-SXM4-40GB bits 1000
+1000 bits: S1 1.303 ms/curve at B1 300000 (27648 curves) -> 4.343 ms per 1e6
+1000_1e6 eds: B2 1.05e+09 - dF 4096 k 6, batch 1500, 3008 curves, S2 2.42 ms/curve
+1000_1e6 poly: B2 1.43e+09 Dickson(3) dF 8192 k 2, batch 643, 1312 curves, S2 3.45 ms/curve
+1000_1e6 RATIO eds/poly expected time: 35:0.97 40:0.97 45:0.98 50:0.99 55:0.96 60:1.02 65:1.01 | at target p35: 0.97 | S1 4.3 ms, S2 eds 2.4 poly 3.5
+1000_3e6 eds: B2 5.71e+09 - dF 16384 k 2, batch 705, 1440 curves, S2 5.68 ms/curve
+1000_3e6 poly: B2 5.71e+09 Dickson(3) dF 16384 k 2, batch 315, 640 curves, S2 7.15 ms/curve
+1000_3e6 RATIO eds/poly expected time: 35:0.96 40:0.97 45:0.97 50:0.98 55:0.98 60:0.96 65:0.97 | at target p40: 0.97 | S1 13.0 ms, S2 eds 5.7 poly 7.1
+1000_11e6 eds: B2 3.51e+10 - dF 32768 k 3, batch 361, 736 curves, S2 14.57 ms/curve
+1000_11e6 poly: B2 3.51e+10 Dickson(3) dF 32768 k 3, batch 156, 320 curves, S2 19.75 ms/curve
+1000_11e6 RATIO eds/poly expected time: 35:0.96 40:0.96 45:0.96 50:0.96 55:0.97 60:0.97 65:0.96 | at target p45: 0.96 | S1 47.8 ms, S2 eds 14.6 poly 19.7
+1000_43e6 eds: B2 2.4e+11 - dF 65536 k 5, batch 93, 96 curves, S2 44.36 ms/curve
+1000_43e6 poly: B2 3.88e+11 Dickson(3) dF 131072 k 2, batch 37, 64 curves, S2 72.70 ms/curve
+1000_43e6 RATIO eds/poly expected time: 35:0.98 40:0.99 45:1.00 50:1.00 55:1.01 60:1.01 65:1.02 | at target p50: 1.00 | S1 186.7 ms, S2 eds 44.4 poly 72.7
+1000_110e6 eds: B2 7.76e+11 - dF 131072 k 4, batch 90, 96 curves, S2 82.11 ms/curve
+1000_110e6 poly: B2 1.59e+12 Dickson(6) dF 262144 k 2, batch 18, 32 curves, S2 176.41 ms/curve
+1000_110e6 RATIO eds/poly expected time: 35:0.99 40:0.99 45:1.01 50:1.02 55:1.03 60:1.03 65:1.04 | at target p55: 1.03 | S1 477.7 ms, S2 eds 82.1 poly 176.4
+1000_260e6 eds: B2 3.18e+12 - dF 262144 k 4, batch 43, 64 curves, S2 191.73 ms/curve
+1000_260e6 poly: B2 6.36e+12 Dickson(6) dF 524288 k 2, batch 9, 32 curves, S2 388.00 ms/curve
+1000_260e6 RATIO eds/poly expected time: 35:0.99 40:1.00 45:1.01 50:1.02 55:1.03 60:1.03 65:1.04 | at target p60: 1.03 | S1 1129.2 ms, S2 eds 191.7 poly 388.0
+GPU TeslaT4 bits 1000
+1000 bits: S1 4.156 ms/curve at B1 300000 (10240 curves) -> 13.85 ms per 1e6
+1000_1e6 eds: B2 1.05e+09 - dF 4096 k 6, batch 533, 1088 curves, S2 8.41 ms/curve
+1000_1e6 poly: B2 1.43e+09 Dickson(3) dF 8192 k 2, batch 228, 480 curves, S2 12.98 ms/curve
+1000_1e6 RATIO eds/poly expected time: 35:0.93 40:0.93 45:0.94 50:0.95 55:0.92 60:0.97 65:0.96 | at target p35: 0.93 | S1 13.9 ms, S2 eds 8.4 poly 13.0
+1000_3e6 eds: B2 5.71e+09 - dF 16384 k 2, batch 250, 512 curves, S2 20.09 ms/curve
+1000_3e6 poly: B2 5.71e+09 Dickson(3) dF 16384 k 2, batch 112, 224 curves, S2 29.53 ms/curve
+1000_3e6 RATIO eds/poly expected time: 35:0.90 40:0.91 45:0.91 50:0.92 55:0.91 60:0.90 65:0.91 | at target p40: 0.91 | S1 41.6 ms, S2 eds 20.1 poly 29.5
+1000_11e6 eds: B2 3.51e+10 - dF 32768 k 3, batch 128, 256 curves, S2 50.86 ms/curve
+1000_11e6 poly: B2 3.51e+10 Dickson(3) dF 32768 k 3, batch 55, 128 curves, S2 79.66 ms/curve
+1000_11e6 RATIO eds/poly expected time: 35:0.91 40:0.91 45:0.91 50:0.91 55:0.92 60:0.92 65:0.91 | at target p45: 0.91 | S1 152.4 ms, S2 eds 50.9 poly 79.7
+1000_43e6 eds: B2 2.4e+11 - dF 65536 k 5, batch 33, 64 curves, S2 122.05 ms/curve
+1000_43e6 poly: B2 3.88e+11 Dickson(3) dF 131072 k 2, batch 13, 32 curves, S2 295.62 ms/curve
+1000_43e6 RATIO eds/poly expected time: 35:0.88 40:0.90 45:0.90 50:0.90 55:0.92 60:0.92 65:0.92 | at target p50: 0.90 | S1 595.7 ms, S2 eds 122.0 poly 295.6
+1000_110e6 eds: B2 7.76e+11 - dF 131072 k 4, batch 32, 32 curves, S2 244.97 ms/curve
+1000_110e6 poly: B2 1.59e+12 Dickson(6) dF 262144 k 2, batch 6, 32 curves, S2 787.78 ms/curve
+1000_110e6 RATIO eds/poly expected time: 35:0.88 40:0.89 45:0.90 50:0.91 55:0.92 60:0.92 65:0.93 | at target p55: 0.92 | S1 1524.0 ms, S2 eds 245.0 poly 787.8
+1000_260e6 eds: B2 3.18e+12 - dF 262144 k 4, batch 15, 32 curves, S2 654.72 ms/curve
+1000_260e6 poly: B2 6.36e+12 Dickson(6) dF 524288 k 2, batch 3, 32 curves, S2 1617.56 ms/curve
+1000_260e6 RATIO eds/poly expected time: 35:0.93 40:0.93 45:0.94 50:0.96 55:0.96 60:0.96 65:0.97 | at target p60: 0.96 | S1 3602.1 ms, S2 eds 654.7 poly 1617.6
+GPU NVIDIAA100-SXM4-40GB bits 2200
+2200 bits: S1 3.006 ms/curve at B1 100000 (6912 curves) -> 30.06 ms per 1e6
+2200_1e6 eds: B2 9.75e+08 - dF 6720 k 2, batch 676, 1376 curves, S2 8.73 ms/curve
+2200_1e6 poly: B2 1.43e+09 Dickson(3) dF 8192 k 2, batch 301, 608 curves, S2 14.72 ms/curve
+2200_1e6 RATIO eds/poly expected time: 35:0.98 40:0.99 45:1.00 50:1.01 55:1.01 60:1.02 65:1.02 | at target p35: 0.98 | S1 30.1 ms, S2 eds 8.7 poly 14.7
+2200_3e6 eds: B2 4.59e+09 - dF 14400 k 2, batch 347, 704 curves, S2 18.58 ms/curve
+2200_3e6 poly: B2 8.56e+09 Dickson(3) dF 16384 k 3, batch 151, 320 curves, S2 37.73 ms/curve
+2200_3e6 RATIO eds/poly expected time: 35:0.99 40:1.00 45:1.01 50:1.03 55:1.03 60:1.05 65:1.07 | at target p40: 1.00 | S1 90.2 ms, S2 eds 18.6 poly 37.7
+2200_11e6 eds: B2 3.01e+10 - dF 36864 k 2, batch 157, 320 curves, S2 51.84 ms/curve
+2200_11e6 poly: B2 9.62e+10 Dickson(3) dF 65536 k 2, batch 36, 96 curves, S2 136.12 ms/curve
+2200_11e6 RATIO eds/poly expected time: 35:1.01 40:1.03 45:1.05 50:1.06 55:1.08 60:1.09 65:1.07 | at target p45: 1.05 | S1 330.6 ms, S2 eds 51.8 poly 136.1
+2200_43e6 eds: B2 1.99e+11 - dF 92160 k 2, batch 44, 64 curves, S2 143.45 ms/curve
+2200_43e6 poly: B2 5.82e+11 Dickson(6) dF 131072 k 3, batch 18, 32 curves, S2 416.38 ms/curve
+2200_43e6 RATIO eds/poly expected time: 35:1.03 40:1.04 45:1.06 50:1.07 55:1.08 60:1.10 65:1.11 | at target p50: 1.07 | S1 1292.4 ms, S2 eds 143.5 poly 416.4
+2200_110e6 eds: B2 9.01e+11 - dF 199680 k 2, batch 40, 64 curves, S2 293.20 ms/curve
+2200_110e6 poly: B2 2.38e+12 Dickson(6) dF 262144 k 3, batch 8, 32 curves, S2 889.50 ms/curve
+2200_110e6 RATIO eds/poly expected time: 35:1.03 40:1.03 45:1.04 50:1.06 55:1.07 60:1.08 65:1.09 | at target p55: 1.07 | S1 3306.2 ms, S2 eds 293.2 poly 889.5
+2200_260e6 eds: B2 3.08e+12 - dF 362880 k 2, batch 36, 64 curves, S2 723.06 ms/curve
+2200_260e6 poly: B2 6.36e+12 Dickson(6) dF 524288 k 2, batch 4, 32 curves, S2 1494.06 ms/curve
+2200_260e6 RATIO eds/poly expected time: 35:1.04 40:1.05 45:1.07 50:1.08 55:1.09 60:1.09 65:1.10 | at target p60: 1.09 | S1 7814.7 ms, S2 eds 723.1 poly 1494.1
+GPU TeslaT4 bits 2200
+2200 bits: S1 8.928 ms/curve at B1 100000 (2560 curves) -> 89.28 ms per 1e6
+2200_1e6 eds: B2 9.75e+08 - dF 6720 k 2, batch 240, 480 curves, S2 27.13 ms/curve
+2200_1e6 poly: B2 1.43e+09 Dickson(3) dF 8192 k 2, batch 107, 224 curves, S2 53.97 ms/curve
+2200_1e6 RATIO eds/poly expected time: 35:0.92 40:0.93 45:0.94 50:0.95 55:0.95 60:0.95 65:0.96 | at target p35: 0.92 | S1 89.3 ms, S2 eds 27.1 poly 54.0
+2200_3e6 eds: B2 4.59e+09 - dF 14400 k 2, batch 123, 256 curves, S2 62.67 ms/curve
+2200_3e6 poly: B2 8.56e+09 Dickson(3) dF 16384 k 3, batch 54, 128 curves, S2 139.44 ms/curve
+2200_3e6 RATIO eds/poly expected time: 35:0.94 40:0.96 45:0.96 50:0.98 55:0.98 60:1.01 65:1.02 | at target p40: 0.96 | S1 267.8 ms, S2 eds 62.7 poly 139.4
+2200_11e6 eds: B2 3.01e+10 - dF 36864 k 2, batch 56, 128 curves, S2 168.29 ms/curve
+2200_11e6 poly: B2 9.62e+10 Dickson(3) dF 65536 k 2, batch 13, 32 curves, S2 515.16 ms/curve
+2200_11e6 RATIO eds/poly expected time: 35:0.95 40:0.97 45:0.98 50:0.99 55:1.01 60:1.02 65:1.00 | at target p45: 0.98 | S1 982.1 ms, S2 eds 168.3 poly 515.2
+2200_43e6 eds: B2 1.99e+11 - dF 92160 k 2, batch 15, 32 curves, S2 472.75 ms/curve
+2200_43e6 poly: B2 5.82e+11 Dickson(6) dF 131072 k 3, batch 6, 32 curves, S2 1707.66 ms/curve
+2200_43e6 RATIO eds/poly expected time: 35:0.96 40:0.96 45:0.98 50:0.99 55:1.00 60:1.02 65:1.02 | at target p50: 0.99 | S1 3839.1 ms, S2 eds 472.8 poly 1707.7
+2200_110e6 eds: B2 9.01e+11 - dF 199680 k 2, batch 13, 32 curves, S2 979.47 ms/curve
+2200_110e6 poly: B2 2.38e+12 Dickson(6) dF 262144 k 3, batch 3, 32 curves, S2 3393.91 ms/curve
+2200_110e6 RATIO eds/poly expected time: 35:0.98 40:0.98 45:0.99 50:1.01 55:1.02 60:1.03 65:1.04 | at target p55: 1.02 | S1 9820.9 ms, S2 eds 979.5 poly 3393.9
+2200_260e6 eds: B2 3.08e+12 - dF 362880 k 2, batch 12, 32 curves, S2 2345.38 ms/curve
+2200_260e6 poly: B2 6.36e+12 Dickson(6) dF 524288 k 2, batch 1, 32 curves, S2 5389.50 ms/curve
+2200_260e6 RATIO eds/poly expected time: 35:1.02 40:1.02 45:1.04 50:1.05 55:1.06 60:1.06 65:1.07 | at target p60: 1.06 | S1 23213.1 ms, S2 eds 2345.4 poly 5389.5
+GPU NVIDIAA100-SXM4-40GB bits 4096
+4096 bits: S1 10.62 ms/curve at B1 100000 (3456 curves) -> 106.2 ms per 1e6
+4096_1e6 eds: B2 9.75e+08 - dF 6720 k 2, batch 343, 704 curves, S2 29.32 ms/curve
+4096_1e6 poly: B2 2.14e+09 Dickson(3) dF 8192 k 3, batch 165, 352 curves, S2 58.28 ms/curve
+4096_1e6 RATIO eds/poly expected time: 35:1.01 40:1.03 45:1.03 50:1.05 55:1.08 60:1.04 65:1.07 | at target p35: 1.01 | S1 106.2 ms, S2 eds 29.3 poly 58.3
+4096_3e6 eds: B2 4.59e+09 - dF 14400 k 2, batch 176, 352 curves, S2 59.61 ms/curve
+4096_3e6 poly: B2 8.56e+09 Dickson(3) dF 16384 k 3, batch 83, 192 curves, S2 109.91 ms/curve
+4096_3e6 RATIO eds/poly expected time: 35:1.02 40:1.04 45:1.05 50:1.06 55:1.07 60:1.09 65:1.11 | at target p40: 1.04 | S1 318.6 ms, S2 eds 59.6 poly 109.9
+4096_11e6 eds: B2 3.01e+10 - dF 36864 k 2, batch 84, 192 curves, S2 165.60 ms/curve
+4096_11e6 poly: B2 9.62e+10 Dickson(3) dF 65536 k 2, batch 19, 64 curves, S2 378.48 ms/curve
+4096_11e6 RATIO eds/poly expected time: 35:1.07 40:1.09 45:1.10 50:1.11 55:1.13 60:1.14 65:1.12 | at target p45: 1.10 | S1 1168.0 ms, S2 eds 165.6 poly 378.5
+4096_43e6 eds: B2 1.99e+11 - dF 92160 k 2, batch 21, 32 curves, S2 496.84 ms/curve
+4096_43e6 poly: B2 5.82e+11 Dickson(6) dF 131072 k 3, batch 9, 32 curves, S2 1188.78 ms/curve
+4096_43e6 RATIO eds/poly expected time: 35:1.08 40:1.09 45:1.11 50:1.12 55:1.13 60:1.15 65:1.16 | at target p50: 1.12 | S1 4565.9 ms, S2 eds 496.8 poly 1188.8
+4096_110e6 eds: B2 9.01e+11 - dF 199680 k 2, batch 19, 32 curves, S2 1004.16 ms/curve
+4096_110e6 poly: B2 2.38e+12 Dickson(6) dF 262144 k 3, batch 4, 32 curves, S2 2497.50 ms/curve
+4096_110e6 RATIO eds/poly expected time: 35:1.07 40:1.08 45:1.09 50:1.10 55:1.11 60:1.13 65:1.14 | at target p55: 1.11 | S1 11680.2 ms, S2 eds 1004.2 poly 2497.5
+4096_260e6 eds: B2 3.08e+12 - dF 362880 k 2, batch 9, 32 curves, S2 2396.75 ms/curve
+4096_260e6 poly: B2 9.54e+12 Dickson(6) dF 524288 k 3, batch 2, 32 curves, S2 5236.09 ms/curve
+4096_260e6 RATIO eds/poly expected time: 35:1.09 40:1.10 45:1.12 50:1.14 55:1.15 60:1.16 65:1.17 | at target p60: 1.16 | S1 27607.7 ms, S2 eds 2396.8 poly 5236.1
+GPU TeslaT4 bits 4096
+4096 bits: S1 32.93 ms/curve at B1 100000 (1280 curves) -> 329.3 ms per 1e6
+4096_1e6 eds: B2 9.75e+08 - dF 6720 k 2, batch 122, 256 curves, S2 96.40 ms/curve
+4096_1e6 poly: B2 2.14e+09 Dickson(3) dF 8192 k 3, batch 59, 128 curves, S2 205.10 ms/curve
+4096_1e6 RATIO eds/poly expected time: 35:0.97 40:0.99 45:1.00 50:1.01 55:1.05 60:1.00 65:1.03 | at target p35: 0.97 | S1 329.3 ms, S2 eds 96.4 poly 205.1
+4096_3e6 eds: B2 4.59e+09 - dF 14400 k 2, batch 62, 128 curves, S2 210.16 ms/curve
+4096_3e6 poly: B2 8.56e+09 Dickson(3) dF 16384 k 3, batch 29, 64 curves, S2 416.70 ms/curve
+4096_3e6 RATIO eds/poly expected time: 35:0.99 40:1.01 45:1.01 50:1.03 55:1.03 60:1.06 65:1.07 | at target p40: 1.01 | S1 987.8 ms, S2 eds 210.2 poly 416.7
+4096_11e6 eds: B2 3.01e+10 - dF 36864 k 2, batch 30, 64 curves, S2 559.05 ms/curve
+4096_11e6 poly: B2 9.62e+10 Dickson(3) dF 65536 k 2, batch 7, 32 curves, S2 1590.88 ms/curve
+4096_11e6 RATIO eds/poly expected time: 35:0.99 40:1.01 45:1.02 50:1.04 55:1.06 60:1.06 65:1.05 | at target p45: 1.02 | S1 3621.8 ms, S2 eds 559.0 poly 1590.9
+4096_43e6 eds: B2 1.99e+11 - dF 92160 k 2, batch 7, 32 curves, S2 1470.06 ms/curve
+4096_43e6 poly: B2 5.82e+11 Dickson(6) dF 131072 k 3, batch 3, 32 curves, S2 4607.56 ms/curve
+4096_43e6 RATIO eds/poly expected time: 35:1.02 40:1.03 45:1.05 50:1.06 55:1.07 60:1.09 65:1.10 | at target p50: 1.06 | S1 14158.1 ms, S2 eds 1470.1 poly 4607.6
+4096_110e6 eds: B2 9.01e+11 - dF 199680 k 2, batch 6, 32 curves, S2 3250.72 ms/curve
+4096_110e6 poly: B2 2.38e+12 Dickson(6) dF 262144 k 3, batch 1, 32 curves, S2 9277.47 ms/curve
+4096_110e6 RATIO eds/poly expected time: 35:1.04 40:1.04 45:1.05 50:1.07 55:1.08 60:1.09 65:1.10 | at target p55: 1.08 | S1 36218.4 ms, S2 eds 3250.7 poly 9277.5
+4096_260e6 eds: B2 3.08e+12 - dF 362880 k 2, batch 5, 32 curves, S2 8075.94 ms/curve
+4096_260e6 poly: B2 9535348722916, no GPU batch (no plan line, rc -)
+# 2. EDS at 2x GMP-ECM default B2 (EDS_B2X 2; poly and stage 1 reused from 1)
+GPU NVIDIAA100-SXM4-40GB bits 1000
+1000 bits: S1 1.303 ms/curve at B1 300000 (27648 curves) -> 4.343 ms per 1e6
+1000_43e6 eds: B2 4.81e+11 - dF 65536 k 5, batch 90, 96 curves, S2 61.24 ms/curve
+1000_43e6 poly (reused): B2 3.88e+11 S2 72.70 ms/curve
+1000_43e6 RATIO eds/poly expected time: 35:0.96 40:0.96 45:0.96 50:0.95 55:0.96 60:0.96 65:0.96 | at target p50: 0.95 | S1 186.7 ms, S2 eds 61.2 poly 72.7
+1000_110e6 eds: B2 1.55e+12 - dF 131072 k 4, batch 85, 96 curves, S2 130.40 ms/curve
+1000_110e6 poly (reused): B2 1.59e+12 S2 176.41 ms/curve
+1000_110e6 RATIO eds/poly expected time: 35:0.96 40:0.98 45:0.99 50:0.99 55:1.00 60:0.99 65:1.00 | at target p55: 1.00 | S1 477.7 ms, S2 eds 130.4 poly 176.4
+1000_260e6 eds: B2 6.36e+12 - dF 262144 k 4, batch 29, 32 curves, S2 380.41 ms/curve
+1000_260e6 poly (reused): B2 6.36e+12 S2 388.00 ms/curve
+1000_260e6 RATIO eds/poly expected time: 35:1.04 40:1.03 45:1.05 50:1.05 55:1.06 60:1.05 65:1.06 | at target p60: 1.05 | S1 1129.2 ms, S2 eds 380.4 poly 388.0
+GPU NVIDIAA100-SXM4-40GB bits 2200
+2200 bits: S1 3.006 ms/curve at B1 100000 (6912 curves) -> 30.06 ms per 1e6
+2200_3e6 eds: B2 9.18e+09 - dF 14400 k 2, batch 329, 672 curves, S2 27.67 ms/curve
+2200_3e6 poly (reused): B2 8.56e+09 S2 37.73 ms/curve
+2200_3e6 RATIO eds/poly expected time: 35:0.95 40:0.95 45:0.95 50:0.96 55:0.96 60:0.96 65:0.97 | at target p40: 0.95 | S1 90.2 ms, S2 eds 27.7 poly 37.7
+2200_11e6 eds: B2 6.02e+10 - dF 36864 k 2, batch 155, 320 curves, S2 75.12 ms/curve
+2200_11e6 poly (reused): B2 9.62e+10 S2 136.12 ms/curve
+2200_11e6 RATIO eds/poly expected time: 35:0.96 40:0.97 45:0.98 50:0.98 55:1.00 60:1.00 65:0.98 | at target p45: 0.98 | S1 330.6 ms, S2 eds 75.1 poly 136.1
+2200_43e6 eds: B2 3.97e+11 - dF 92160 k 2, batch 41, 64 curves, S2 181.23 ms/curve
+2200_43e6 poly (reused): B2 5.82e+11 S2 416.38 ms/curve
+2200_43e6 RATIO eds/poly expected time: 35:0.95 40:0.96 45:0.97 50:0.98 55:0.98 60:0.99 65:1.00 | at target p50: 0.98 | S1 1292.4 ms, S2 eds 181.2 poly 416.4
+2200_110e6 eds: B2 1.8e+12 - dF 199680 k 2, batch 37, 64 curves, S2 461.31 ms/curve
+2200_110e6 poly (reused): B2 2.38e+12 S2 889.50 ms/curve
+2200_110e6 RATIO eds/poly expected time: 35:0.99 40:0.98 45:0.98 50:0.99 55:1.00 60:1.00 65:1.01 | at target p55: 1.00 | S1 3306.2 ms, S2 eds 461.3 poly 889.5
+2200_260e6 eds: B2 6.16e+12 - dF 362880 k 2, batch 13, 32 curves, S2 1169.06 ms/curve
+2200_260e6 poly (reused): B2 6.36e+12 S2 1494.06 ms/curve
+2200_260e6 RATIO eds/poly expected time: 35:1.01 40:1.02 45:1.02 50:1.03 55:1.03 60:1.03 65:1.03 | at target p60: 1.03 | S1 7814.7 ms, S2 eds 1169.1 poly 1494.1
+GPU TeslaT4 bits 2200
+2200 bits: S1 8.928 ms/curve at B1 100000 (2560 curves) -> 89.28 ms per 1e6
+2200_3e6 eds: B2 9.18e+09 - dF 14400 k 2, batch 117, 256 curves, S2 90.75 ms/curve
+2200_3e6 poly (reused): B2 8.56e+09 S2 139.44 ms/curve
+2200_3e6 RATIO eds/poly expected time: 35:0.90 40:0.91 45:0.91 50:0.92 55:0.91 60:0.92 65:0.93 | at target p40: 0.91 | S1 267.8 ms, S2 eds 90.8 poly 139.4
+2200_11e6 eds: B2 6.02e+10 - dF 36864 k 2, batch 55, 128 curves, S2 253.68 ms/curve
+2200_11e6 poly (reused): B2 9.62e+10 S2 515.16 ms/curve
+2200_11e6 RATIO eds/poly expected time: 35:0.91 40:0.92 45:0.93 50:0.93 55:0.95 60:0.95 65:0.93 | at target p45: 0.93 | S1 982.1 ms, S2 eds 253.7 poly 515.2
+2200_43e6 eds: B2 3.97e+11 - dF 92160 k 2, batch 14, 32 curves, S2 605.75 ms/curve
+2200_43e6 poly (reused): B2 5.82e+11 S2 1707.66 ms/curve
+2200_43e6 RATIO eds/poly expected time: 35:0.88 40:0.89 45:0.90 50:0.91 55:0.91 60:0.92 65:0.92 | at target p50: 0.91 | S1 3839.1 ms, S2 eds 605.8 poly 1707.7
+2200_110e6 eds: B2 1.8e+12 - dF 199680 k 2, batch 13, 32 curves, S2 1561.09 ms/curve
+2200_110e6 poly (reused): B2 2.38e+12 S2 3393.91 ms/curve
+2200_110e6 RATIO eds/poly expected time: 35:0.95 40:0.94 45:0.94 50:0.95 55:0.96 60:0.96 65:0.97 | at target p55: 0.96 | S1 9820.9 ms, S2 eds 1561.1 poly 3393.9
+2200_260e6 eds: B2 6.16e+12 - dF 362880 k 2, batch 4, 32 curves, S2 3357.19 ms/curve
+2200_260e6 poly (reused): B2 6.36e+12 S2 5389.50 ms/curve
+2200_260e6 RATIO eds/poly expected time: 35:0.97 40:0.98 45:0.98 50:0.99 55:0.99 60:0.99 65:0.99 | at target p60: 0.99 | S1 23213.1 ms, S2 eds 3357.2 poly 5389.5
+GPU NVIDIAA100-SXM4-40GB bits 4096
+4096 bits: S1 10.62 ms/curve at B1 100000 (3456 curves) -> 106.2 ms per 1e6
+4096_3e6 eds: B2 9.18e+09 - dF 14400 k 2, batch 167, 352 curves, S2 92.23 ms/curve
+4096_3e6 poly (reused): B2 8.56e+09 S2 109.91 ms/curve
+4096_3e6 RATIO eds/poly expected time: 35:0.98 40:0.99 45:0.99 50:1.00 55:1.00 60:1.00 65:1.01 | at target p40: 0.99 | S1 318.6 ms, S2 eds 92.2 poly 109.9
+4096_11e6 eds: B2 6.02e+10 - dF 36864 k 2, batch 79, 160 curves, S2 250.96 ms/curve
+4096_11e6 poly (reused): B2 9.62e+10 S2 378.48 ms/curve
+4096_11e6 RATIO eds/poly expected time: 35:1.01 40:1.03 45:1.03 50:1.04 55:1.05 60:1.06 65:1.04 | at target p45: 1.03 | S1 1168.0 ms, S2 eds 251.0 poly 378.5
+4096_43e6 eds: B2 3.97e+11 - dF 92160 k 2, batch 20, 32 curves, S2 619.47 ms/curve
+4096_43e6 poly (reused): B2 5.82e+11 S2 1188.78 ms/curve
+4096_43e6 RATIO eds/poly expected time: 35:0.99 40:1.01 45:1.02 50:1.02 55:1.03 60:1.04 65:1.04 | at target p50: 1.02 | S1 4565.9 ms, S2 eds 619.5 poly 1188.8
+4096_110e6 eds: B2 1.8e+12 - dF 199680 k 2, batch 18, 32 curves, S2 1545.16 ms/curve
+4096_110e6 poly (reused): B2 2.38e+12 S2 2497.50 ms/curve
+4096_110e6 RATIO eds/poly expected time: 35:1.03 40:1.02 45:1.02 50:1.03 55:1.04 60:1.04 65:1.05 | at target p55: 1.04 | S1 11680.2 ms, S2 eds 1545.2 poly 2497.5
+4096_260e6 eds: B2 6.16e+12 - dF 362880 k 2, batch 6, 32 curves, S2 3896.25 ms/curve
+4096_260e6 poly (reused): B2 9.54e+12 S2 5236.09 ms/curve
+4096_260e6 RATIO eds/poly expected time: 35:1.05 40:1.06 45:1.07 50:1.08 55:1.08 60:1.09 65:1.10 | at target p60: 1.09 | S1 27607.7 ms, S2 eds 3896.2 poly 5236.1
+GPU TeslaT4 bits 4096
+4096 bits: S1 32.93 ms/curve at B1 100000 (1280 curves) -> 329.3 ms per 1e6
+4096_3e6 eds: B2 9.18e+09 - dF 14400 k 2, batch 59, 128 curves, S2 295.45 ms/curve
+4096_3e6 poly (reused): B2 8.56e+09 S2 416.70 ms/curve
+4096_3e6 RATIO eds/poly expected time: 35:0.94 40:0.94 45:0.94 50:0.95 55:0.95 60:0.95 65:0.97 | at target p40: 0.94 | S1 987.8 ms, S2 eds 295.4 poly 416.7
+4096_11e6 eds: B2 6.02e+10 - dF 36864 k 2, batch 28, 64 curves, S2 824.00 ms/curve
+4096_11e6 poly (reused): B2 9.62e+10 S2 1590.88 ms/curve
+4096_11e6 RATIO eds/poly expected time: 35:0.94 40:0.95 45:0.96 50:0.96 55:0.98 60:0.98 65:0.96 | at target p45: 0.96 | S1 3621.8 ms, S2 eds 824.0 poly 1590.9
+4096_43e6 eds: B2 3.97e+11 - dF 92160 k 2, batch 6, 32 curves, S2 1984.47 ms/curve
+4096_43e6 poly (reused): B2 5.82e+11 S2 4607.56 ms/curve
+4096_43e6 RATIO eds/poly expected time: 35:0.95 40:0.96 45:0.97 50:0.98 55:0.98 60:0.99 65:0.99 | at target p50: 0.98 | S1 14158.1 ms, S2 eds 1984.5 poly 4607.6
+4096_110e6 eds: B2 1.8e+12 - dF 199680 k 2, batch 6, 32 curves, S2 5110.03 ms/curve
+4096_110e6 poly (reused): B2 2.38e+12 S2 9277.47 ms/curve
+4096_110e6 RATIO eds/poly expected time: 35:1.00 40:0.99 45:0.99 50:1.00 55:1.01 60:1.01 65:1.02 | at target p55: 1.01 | S1 36218.4 ms, S2 eds 5110.0 poly 9277.5
+4096_260e6 eds: B2 6.16e+12 - dF 362880 k 2, batch 5, 32 curves, S2 14231.19 ms/curve
+4096_260e6 poly: nothing to reuse
+# 3. EDS at 3x GMP-ECM default B2 (EDS_B2X 3)
+GPU NVIDIAA100-SXM4-40GB bits 1000
+1000 bits: S1 1.303 ms/curve at B1 300000 (27648 curves) -> 4.343 ms per 1e6
+1000_43e6 eds: B2 7.21e+11 - dF 65536 k 5, batch 90, 96 curves, S2 77.25 ms/curve
+1000_43e6 poly (reused): B2 3.88e+11 S2 72.70 ms/curve
+1000_43e6 RATIO eds/poly expected time: 35:0.96 40:0.96 45:0.96 50:0.95 55:0.95 60:0.95 65:0.94 | at target p50: 0.95 | S1 186.7 ms, S2 eds 77.2 poly 72.7
+1000_110e6 eds: B2 2.33e+12 - dF 131072 k 4, batch 85, 96 curves, S2 176.61 ms/curve
+1000_110e6 poly (reused): B2 1.59e+12 S2 176.41 ms/curve
+1000_110e6 RATIO eds/poly expected time: 35:1.00 40:1.00 45:1.00 50:1.00 55:1.00 60:1.00 65:1.00 | at target p55: 1.00 | S1 477.7 ms, S2 eds 176.6 poly 176.4
+1000_260e6 eds: B2 9.54e+12 - dF 262144 k 4, batch 28, 32 curves, S2 482.06 ms/curve
+1000_260e6 poly (reused): B2 6.36e+12 S2 388.00 ms/curve
+1000_260e6 RATIO eds/poly expected time: 35:1.06 40:1.05 45:1.06 50:1.06 55:1.06 60:1.05 65:1.05 | at target p60: 1.05 | S1 1129.2 ms, S2 eds 482.1 poly 388.0
+GPU NVIDIAA100-SXM4-40GB bits 2200
+2200 bits: S1 3.006 ms/curve at B1 100000 (6912 curves) -> 30.06 ms per 1e6
+2200_3e6 eds: B2 1.38e+10 - dF 14400 k 2, batch 180, 384 curves, S2 33.07 ms/curve
+2200_3e6 poly (reused): B2 8.56e+09 S2 37.73 ms/curve
+2200_3e6 RATIO eds/poly expected time: 35:0.92 40:0.92 45:0.92 50:0.92 55:0.92 60:0.93 65:0.94 | at target p40: 0.92 | S1 90.2 ms, S2 eds 33.1 poly 37.7
+2200_11e6 eds: B2 9.03e+10 - dF 36864 k 2, batch 86, 192 curves, S2 90.08 ms/curve
+2200_11e6 poly (reused): B2 9.62e+10 S2 136.12 ms/curve
+2200_11e6 RATIO eds/poly expected time: 35:0.94 40:0.94 45:0.95 50:0.95 55:0.96 60:0.96 65:0.94 | at target p45: 0.95 | S1 330.6 ms, S2 eds 90.1 poly 136.1
+2200_43e6 eds: B2 5.96e+11 - dF 92160 k 2, batch 41, 64 curves, S2 228.17 ms/curve
+2200_43e6 poly (reused): B2 5.82e+11 S2 416.38 ms/curve
+2200_43e6 RATIO eds/poly expected time: 35:0.93 40:0.94 45:0.94 50:0.94 55:0.94 60:0.95 65:0.95 | at target p50: 0.94 | S1 1292.4 ms, S2 eds 228.2 poly 416.4
+2200_110e6 eds: B2 2.7e+12 - dF 199680 k 2, batch 36, 64 curves, S2 644.77 ms/curve
+2200_110e6 poly (reused): B2 2.38e+12 S2 889.50 ms/curve
+2200_110e6 RATIO eds/poly expected time: 35:0.97 40:0.97 45:0.97 50:0.98 55:0.98 60:0.98 65:0.99 | at target p55: 0.98 | S1 3306.2 ms, S2 eds 644.8 poly 889.5
+2200_260e6 eds: B2 9.24e+12 - dF 362880 k 2, batch 12, 32 curves, S2 1476.78 ms/curve
+2200_260e6 poly (reused): B2 6.36e+12 S2 1494.06 ms/curve
+2200_260e6 RATIO eds/poly expected time: 35:1.00 40:1.00 45:1.00 50:1.00 55:1.00 60:1.00 65:1.00 | at target p60: 1.00 | S1 7814.7 ms, S2 eds 1476.8 poly 1494.1
+GPU TeslaT4 bits 2200
+2200 bits: S1 8.928 ms/curve at B1 100000 (2560 curves) -> 89.28 ms per 1e6
+2200_3e6 eds: B2 1.38e+10 - dF 14400 k 2, batch 64, 128 curves, S2 103.50 ms/curve
+2200_3e6 poly (reused): B2 8.56e+09 S2 139.44 ms/curve
+2200_3e6 RATIO eds/poly expected time: 35:0.87 40:0.87 45:0.87 50:0.87 55:0.87 60:0.88 65:0.89 | at target p40: 0.87 | S1 267.8 ms, S2 eds 103.5 poly 139.4
+2200_11e6 eds: B2 9.03e+10 - dF 36864 k 2, batch 30, 64 curves, S2 299.06 ms/curve
+2200_11e6 poly (reused): B2 9.62e+10 S2 515.16 ms/curve
+2200_11e6 RATIO eds/poly expected time: 35:0.89 40:0.89 45:0.90 50:0.90 55:0.91 60:0.91 65:0.89 | at target p45: 0.90 | S1 982.1 ms, S2 eds 299.1 poly 515.2
+2200_43e6 eds: B2 5.96e+11 - dF 92160 k 2, batch 14, 32 curves, S2 751.62 ms/curve
+2200_43e6 poly (reused): B2 5.82e+11 S2 1707.66 ms/curve
+2200_43e6 RATIO eds/poly expected time: 35:0.86 40:0.87 45:0.88 50:0.88 55:0.88 60:0.89 65:0.89 | at target p50: 0.88 | S1 3839.1 ms, S2 eds 751.6 poly 1707.7
+2200_110e6 eds: B2 2.7e+12 - dF 199680 k 2, batch 12, 32 curves, S2 2092.91 ms/curve
+2200_110e6 poly (reused): B2 2.38e+12 S2 3393.91 ms/curve
+2200_110e6 RATIO eds/poly expected time: 35:0.93 40:0.93 45:0.93 50:0.93 55:0.94 60:0.94 65:0.94 | at target p55: 0.94 | S1 9820.9 ms, S2 eds 2092.9 poly 3393.9
+2200_260e6 eds: B2 9.24e+12 - dF 362880 k 2, batch 4, 32 curves, S2 4084.94 ms/curve
+2200_260e6 poly (reused): B2 6.36e+12 S2 5389.50 ms/curve
+2200_260e6 RATIO eds/poly expected time: 35:0.95 40:0.95 45:0.95 50:0.96 55:0.96 60:0.95 65:0.95 | at target p60: 0.95 | S1 23213.1 ms, S2 eds 4084.9 poly 5389.5
+GPU NVIDIAA100-SXM4-40GB bits 4096
+4096 bits: S1 10.62 ms/curve at B1 100000 (3456 curves) -> 106.2 ms per 1e6
+4096_3e6 eds: B2 1.38e+10 - dF 14400 k 2, batch 155, 320 curves, S2 113.95 ms/curve
+4096_3e6 poly (reused): B2 8.56e+09 S2 109.91 ms/curve
+4096_3e6 RATIO eds/poly expected time: 35:0.97 40:0.97 45:0.96 50:0.96 55:0.96 60:0.97 65:0.98 | at target p40: 0.97 | S1 318.6 ms, S2 eds 113.9 poly 109.9
+4096_11e6 eds: B2 9.03e+10 - dF 36864 k 2, batch 43, 96 curves, S2 306.61 ms/curve
+4096_11e6 poly (reused): B2 9.62e+10 S2 378.48 ms/curve
+4096_11e6 RATIO eds/poly expected time: 35:0.99 40:1.00 45:1.00 50:1.00 55:1.01 60:1.01 65:0.99 | at target p45: 1.00 | S1 1168.0 ms, S2 eds 306.6 poly 378.5
+4096_43e6 eds: B2 5.96e+11 - dF 92160 k 2, batch 20, 32 curves, S2 778.78 ms/curve
+4096_43e6 poly (reused): B2 5.82e+11 S2 1188.78 ms/curve
+4096_43e6 RATIO eds/poly expected time: 35:0.97 40:0.98 45:0.98 50:0.98 55:0.99 60:0.99 65:0.99 | at target p50: 0.98 | S1 4565.9 ms, S2 eds 778.8 poly 1188.8
+4096_110e6 eds: B2 2.7e+12 - dF 199680 k 2, batch 9, 32 curves, S2 2166.50 ms/curve
+4096_110e6 poly (reused): B2 2.38e+12 S2 2497.50 ms/curve
+4096_110e6 RATIO eds/poly expected time: 35:1.01 40:1.01 45:1.01 50:1.01 55:1.02 60:1.02 65:1.02 | at target p55: 1.02 | S1 11680.2 ms, S2 eds 2166.5 poly 2497.5
+4096_260e6 eds: B2 9.24e+12 - dF 362880 k 2, batch 6, 32 curves, S2 4939.06 ms/curve
+4096_260e6 poly (reused): B2 9.54e+12 S2 5236.09 ms/curve
+4096_260e6 RATIO eds/poly expected time: 35:1.04 40:1.05 45:1.05 50:1.05 55:1.05 60:1.06 65:1.06 | at target p60: 1.06 | S1 27607.7 ms, S2 eds 4939.1 poly 5236.1
+GPU TeslaT4 bits 4096
+4096 bits: S1 32.93 ms/curve at B1 100000 (1280 curves) -> 329.3 ms per 1e6
+4096_3e6 eds: B2 1.38e+10 - dF 14400 k 2, batch 55, 128 curves, S2 370.51 ms/curve
+4096_3e6 poly (reused): B2 8.56e+09 S2 416.70 ms/curve
+4096_3e6 RATIO eds/poly expected time: 35:0.93 40:0.93 45:0.92 50:0.92 55:0.92 60:0.93 65:0.94 | at target p40: 0.93 | S1 987.8 ms, S2 eds 370.5 poly 416.7
+4096_11e6 eds: B2 9.03e+10 - dF 36864 k 2, batch 15, 32 curves, S2 999.12 ms/curve
+4096_11e6 poly (reused): B2 9.62e+10 S2 1590.88 ms/curve
+4096_11e6 RATIO eds/poly expected time: 35:0.92 40:0.93 45:0.93 50:0.93 55:0.94 60:0.94 65:0.93 | at target p45: 0.93 | S1 3621.8 ms, S2 eds 999.1 poly 1590.9
+4096_43e6 eds: B2 5.96e+11 - dF 92160 k 2, batch 6, 32 curves, S2 2481.84 ms/curve
+4096_43e6 poly (reused): B2 5.82e+11 S2 4607.56 ms/curve
+4096_43e6 RATIO eds/poly expected time: 35:0.92 40:0.93 45:0.94 50:0.94 55:0.94 60:0.95 65:0.95 | at target p50: 0.94 | S1 14158.1 ms, S2 eds 2481.8 poly 4607.6
+4096_110e6 eds: B2 2.7e+12 - dF 199680 k 2, batch 5, 32 curves, S2 7230.69 ms/curve
+4096_110e6 poly (reused): B2 2.38e+12 S2 9277.47 ms/curve
+4096_110e6 RATIO eds/poly expected time: 35:0.99 40:0.99 45:0.99 50:0.99 55:0.99 60:1.00 65:1.00 | at target p55: 0.99 | S1 36218.4 ms, S2 eds 7230.7 poly 9277.5
+4096_260e6 eds: B2 9.24e+12 - dF 362880 k 2, batch 5, 32 curves, S2 20372.34 ms/curve
+4096_260e6 poly: nothing to reuse
+=== p9v_525081.out (A100, EDS at the final rule: 1.85x at 1000 bits, 3x at 2200/4096)
+GPU NVIDIAA100-SXM4-40GB bits 1000
+Sat Dec 12 00:01:49 PST 2026
+1000 bits: S1 1.303 ms/curve at B1 300000 (27648 curves) -> 4.343 ms per 1e6
+1000_1e6 eds: B2 1.93e+09 - dF 4096 k 6, batch 1383, 2784 curves, S2 3.35 ms/curve
+1000_1e6 poly (reused): B2 1.43e+09 S2 3.45 ms/curve
+1000_1e6 RATIO eds/poly expected time: 35:0.98 40:0.97 45:0.97 50:0.98 55:0.93 60:0.99 65:0.97 | at target p35: 0.98 | S1 4.3 ms, S2 eds 3.3 poly 3.5
+1000_3e6 eds: B2 1.05e+10 - dF 16384 k 2, batch 720, 1440 curves, S2 7.33 ms/curve
+1000_3e6 poly (reused): B2 5.71e+09 S2 7.15 ms/curve
+1000_3e6 RATIO eds/poly expected time: 35:0.94 40:0.94 45:0.93 50:0.94 55:0.93 60:0.94 65:0.93 | at target p40: 0.94 | S1 13.0 ms, S2 eds 7.3 poly 7.1
+1000_11e6 eds: B2 6.49e+10 - dF 32768 k 3, batch 200, 416 curves, S2 20.43 ms/curve
+1000_11e6 poly (reused): B2 3.51e+10 S2 19.75 ms/curve
+1000_11e6 RATIO eds/poly expected time: 35:0.95 40:0.94 45:0.94 50:0.93 55:0.94 60:0.94 65:0.94 | at target p45: 0.94 | S1 47.8 ms, S2 eds 20.4 poly 19.7
+1000_43e6 eds: B2 4.44e+11 - dF 65536 k 5, batch 93, 96 curves, S2 57.68 ms/curve
+1000_43e6 poly (reused): B2 3.88e+11 S2 72.70 ms/curve
+1000_43e6 RATIO eds/poly expected time: 35:0.94 40:0.96 45:0.95 50:0.95 55:0.96 60:0.96 65:0.96 | at target p50: 0.95 | S1 186.7 ms, S2 eds 57.7 poly 72.7
+1000_110e6 eds: B2 1.43e+12 - dF 131072 k 4, batch 85, 96 curves, S2 120.73 ms/curve
+1000_110e6 poly (reused): B2 1.59e+12 S2 176.41 ms/curve
+1000_110e6 RATIO eds/poly expected time: 35:0.97 40:0.97 45:0.98 50:0.99 55:0.99 60:0.99 65:0.99 | at target p55: 0.99 | S1 477.7 ms, S2 eds 120.7 poly 176.4
+1000_260e6 eds: B2 5.87e+12 - dF 262144 k 4, batch 29, 32 curves, S2 360.19 ms/curve
+1000_260e6 poly (reused): B2 6.36e+12 S2 388.00 ms/curve
+1000_260e6 RATIO eds/poly expected time: 35:1.03 40:1.03 45:1.05 50:1.05 55:1.06 60:1.05 65:1.06 | at target p60: 1.05 | S1 1129.2 ms, S2 eds 360.2 poly 388.0
+Sat Dec 12 00:03:36 PST 2026
+=== p9v_525082.out (A100, EDS at the final rule: 1.85x at 1000 bits, 3x at 2200/4096)
+GPU NVIDIAA100-SXM4-40GB bits 2200
+Sat Dec 12 00:03:37 PST 2026
+2200 bits: S1 3.006 ms/curve at B1 100000 (6912 curves) -> 30.06 ms per 1e6
+2200_1e6 eds: B2 2.92e+09 - dF 6720 k 2, batch 623, 1248 curves, S2 15.39 ms/curve
+2200_1e6 poly (reused): B2 1.43e+09 S2 14.72 ms/curve
+2200_1e6 RATIO eds/poly expected time: 35:0.93 40:0.92 45:0.91 50:0.91 55:0.90 60:0.91 65:0.91 | at target p35: 0.93 | S1 30.1 ms, S2 eds 15.4 poly 14.7
+Sat Dec 12 00:04:05 PST 2026
+=== p9v_525083.out (A100, EDS at the final rule: 1.85x at 1000 bits, 3x at 2200/4096)
+GPU NVIDIAA100-SXM4-40GB bits 4096
+Sat Dec 12 00:04:06 PST 2026
+4096 bits: S1 10.62 ms/curve at B1 100000 (3456 curves) -> 106.2 ms per 1e6
+4096_1e6 eds: B2 2.92e+09 - dF 6720 k 2, batch 316, 640 curves, S2 52.10 ms/curve
+4096_1e6 poly (reused): B2 2.14e+09 S2 58.28 ms/curve
+4096_1e6 RATIO eds/poly expected time: 35:0.95 40:0.95 45:0.94 50:0.95 55:0.96 60:0.93 65:0.94 | at target p35: 0.95 | S1 106.2 ms, S2 eds 52.1 poly 58.3
+Sat Dec 12 00:04:49 PST 2026
+=== p9_test_525085.out, validation part (T4, final rule)
+1000 bits: S1 4.156 ms/curve at B1 300000 (10240 curves) -> 13.85 ms per 1e6
+1000_1e6 eds: B2 1.93e+09 - dF 4096 k 6, batch 492, 992 curves, S2 10.75 ms/curve
+1000_1e6 poly (reused): B2 1.43e+09 S2 12.98 ms/curve
+1000_1e6 RATIO eds/poly expected time: 35:0.91 40:0.90 45:0.90 50:0.91 55:0.87 60:0.92 65:0.90 | at target p35: 0.91 | S1 13.9 ms, S2 eds 10.8 poly 13.0
+1000_3e6 eds: B2 1.05e+10 - dF 16384 k 2, batch 256, 512 curves, S2 26.34 ms/curve
+1000_3e6 poly (reused): B2 5.71e+09 S2 29.53 ms/curve
+1000_3e6 RATIO eds/poly expected time: 35:0.89 40:0.89 45:0.88 50:0.89 55:0.88 60:0.89 65:0.88 | at target p40: 0.89 | S1 41.6 ms, S2 eds 26.3 poly 29.5
+1000_11e6 eds: B2 6.49e+10 - dF 32768 k 3, batch 71, 160 curves, S2 65.62 ms/curve
+1000_11e6 poly (reused): B2 3.51e+10 S2 79.66 ms/curve
+1000_11e6 RATIO eds/poly expected time: 35:0.89 40:0.88 45:0.87 50:0.87 55:0.87 60:0.87 65:0.87 | at target p45: 0.87 | S1 152.4 ms, S2 eds 65.6 poly 79.7
+1000_43e6 eds: B2 4.44e+11 - dF 65536 k 5, batch 33, 64 curves, S2 158.02 ms/curve
+1000_43e6 poly (reused): B2 3.88e+11 S2 295.62 ms/curve
+1000_43e6 RATIO eds/poly expected time: 35:0.85 40:0.86 45:0.86 50:0.86 55:0.86 60:0.86 65:0.86 | at target p50: 0.86 | S1 595.7 ms, S2 eds 158.0 poly 295.6
+1000_110e6 eds: B2 1.43e+12 - dF 131072 k 4, batch 30, 32 curves, S2 408.28 ms/curve
+1000_110e6 poly (reused): B2 1.59e+12 S2 787.78 ms/curve
+1000_110e6 RATIO eds/poly expected time: 35:0.89 40:0.89 45:0.90 50:0.90 55:0.91 60:0.90 65:0.91 | at target p55: 0.91 | S1 1524.0 ms, S2 eds 408.3 poly 787.8
+1000_260e6 eds: B2 5.87e+12 - dF 262144 k 4, batch 10, 32 curves, S2 882.94 ms/curve
+1000_260e6 poly (reused): B2 6.36e+12 S2 1617.56 ms/curve
+1000_260e6 RATIO eds/poly expected time: 35:0.90 40:0.90 45:0.91 50:0.92 55:0.92 60:0.92 65:0.92 | at target p60: 0.92 | S1 3602.1 ms, S2 eds 882.9 poly 1617.6
+2200 bits: S1 8.928 ms/curve at B1 100000 (2560 curves) -> 89.28 ms per 1e6
+2200_1e6 eds: B2 2.92e+09 - dF 6720 k 2, batch 221, 448 curves, S2 51.80 ms/curve
+2200_1e6 poly (reused): B2 1.43e+09 S2 53.97 ms/curve
+2200_1e6 RATIO eds/poly expected time: 35:0.90 40:0.89 45:0.89 50:0.89 55:0.88 60:0.88 65:0.88 | at target p35: 0.90 | S1 89.3 ms, S2 eds 51.8 poly 54.0
+4096 bits: S1 32.93 ms/curve at B1 100000 (1280 curves) -> 329.3 ms per 1e6
+4096_1e6 eds: B2 2.92e+09 - dF 6720 k 2, batch 112, 224 curves, S2 164.80 ms/curve
+4096_1e6 poly (reused): B2 2.14e+09 S2 205.10 ms/curve
+4096_1e6 RATIO eds/poly expected time: 35:0.91 40:0.91 45:0.91 50:0.91 55:0.92 60:0.89 65:0.91 | at target p35: 0.91 | S1 329.3 ms, S2 eds 164.8 poly 205.1
+Sat Dec 12 00:53:59 PST 2026

@@ -394,15 +394,73 @@ then
   echo "GPU EDS-BGS stage 2 did not run on the GPU"
   exit 1
 fi
+# the CPU is given the GPU's B2: the GPU's default for EDS-BGS can be
+# larger than GMP-ECM's (checked below)
+B2g=$(b2of test.gpuecm.out)
 rm -f test.gpuecm.out
-echo $N300 | $ECM -eds -cpustage2 -sigma 3:1000 -v -v -v -v 20000 | grep "EDS product" > test.gpuecm.p2
-if [ $(grep -c . test.gpuecm.p1) != 32 ] || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
+echo $N300 | $ECM -eds -cpustage2 -sigma 3:1000 -v -v -v -v 20000 $B2g | grep "EDS product" > test.gpuecm.p2
+if [ -z "$B2g" ] || [ $(grep -c . test.gpuecm.p1) != 32 ] \
+   || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
 then
   echo "############### ERROR ###############"
   echo "GPU EDS-BGS stage 2 values differ from the CPU's"
   exit 1
 fi
 rm -f test.gpuecm.p1 test.gpuecm.p2
+
+# the GPU's default B2 for EDS-BGS is GMP-ECM's (the CPU's) times 1 to 3,
+# growing with N (gpu_eds_b2_mult): 1 for N300 (300 bits, above), exactly
+# 3 from 2000 bits (here 2264); GMPECM_GPU_B2=cpu keeps GMP-ECM's.  The
+# stage-2 check reads stdout (the "D = " line goes to stderr)
+N2264="(2^2203-1)*(2^61-1)"
+echo "$N2264" | $ECM -eds -sigma 3:1000 -gpucurves 32 -v 1000 > test.gpuecm.o3
+echo "$N2264" | GMPECM_GPU_B2=cpu $ECM -eds -sigma 3:1000 -gpucurves 32 -v 1000 > test.gpuecm.o4
+B2g=$(b2of test.gpuecm.o3)
+B2c=$(b2of test.gpuecm.o4)
+if [ -z "$B2g" ] || [ -z "$B2c" ] || [ "$B2g" != $((3 * B2c)) ] \
+   || ! grep -q "Step 2 (EDS-BGS) on the GPU" test.gpuecm.o3
+then
+  echo "############### ERROR ###############"
+  echo "GPU EDS-BGS default B2 '$B2g' at 2264 bits is not 3 times GMP-ECM's '$B2c'"
+  exit 1
+fi
+# -maxmem keeps GMP-ECM's default B2
+echo "$N2264" | $ECM -eds -maxmem 4000 -sigma 3:1000 -gpucurves 32 -v 1000 > test.gpuecm.o3
+if [ "$(b2of test.gpuecm.o3)" != "$B2c" ]
+then
+  echo "############### ERROR ###############"
+  echo "-maxmem did not keep GMP-ECM's default B2 for EDS-BGS (B2 '$(b2of test.gpuecm.o3)', not '$B2c')"
+  exit 1
+fi
+# where the GPU cannot hold EDS-BGS (here: no memory left for a batch),
+# stage 2 runs on the CPU with GMP-ECM's default B2, not the GPU's
+echo "$N2264" | GMPECM_EDS_CONV_MB=1000000 $ECM -eds -sigma 3:1000 -gpucurves 32 -v 1000 > test.gpuecm.o3
+if [ "$(b2of test.gpuecm.o3)" != "$B2c" ] \
+   || grep -q "Step 2 (EDS-BGS) on the GPU" test.gpuecm.o3
+then
+  echo "############### ERROR ###############"
+  echo "EDS-BGS on the CPU (the GPU cannot hold it) did not keep GMP-ECM's default B2 (B2 '$(b2of test.gpuecm.o3)', not '$B2c')"
+  exit 1
+fi
+rm -f test.gpuecm.o3 test.gpuecm.o4
+# the default stage 2 (EDS-BGS where it fits, no -eds): B1 1e5 is enough
+# for N up to 1000 bits; at 841 bits gpu_eds_b2_mult is 1.561.  N is a
+# product of Mersenne primes, so that stage 1 finds no factor (which would
+# end the run before stage 2)
+N841="(2^107-1)*(2^127-1)*(2^607-1)"
+echo "$N841" | $ECM -sigma 3:1000 -gpucurves 32 -v 100000 > test.gpuecm.o3
+echo "$N841" | GMPECM_GPU_B2=cpu $ECM -sigma 3:1000 -gpucurves 32 -v 100000 > test.gpuecm.o4
+B2g=$(b2of test.gpuecm.o3)
+B2c=$(b2of test.gpuecm.o4)
+if [ -z "$B2g" ] || [ -z "$B2c" ] || [ "$B2g" != $((B2c * 1561 / 1000)) ] \
+   || ! grep -q "Step 2 (EDS-BGS) on the GPU" test.gpuecm.o3 \
+   || ! grep -q "Step 2 (EDS-BGS) on the GPU" test.gpuecm.o4
+then
+  echo "############### ERROR ###############"
+  echo "default GPU EDS-BGS B2 '$B2g' at 841 bits is not 1.561 times GMP-ECM's '$B2c' (or stage 2 did not run on the GPU)"
+  exit 1
+fi
+rm -f test.gpuecm.o3 test.gpuecm.o4
 # the same with a small forced D
 echo $N300 | $ECM -edsD 210 -sigma 3:1000 -v -v -v -v 20000 2000000 | grep "EDS product" > test.gpuecm.p1
 echo $N300 | $ECM -edsD 210 -cpustage2 -sigma 3:1000 -v -v -v -v 20000 2000000 | grep "EDS product" > test.gpuecm.p2

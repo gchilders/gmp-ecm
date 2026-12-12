@@ -1,5 +1,5 @@
 #include "ecm-gpu.h"
-#include <math.h>   /* pow, log, fabs: the GPU's default B2 (gpu_rule_b2) */
+#include <math.h>   /* pow, log, fabs: the GPU default B2s (gpu_rule_b2, gpu_eds_b2_mult) */
 
 #ifdef WITH_GPU
 
@@ -258,6 +258,49 @@ gpu_choose_S (const mpz_t B2, const mpz_t B2min)
     S = -6;
   mpz_clear (t);
   return S;
+}
+
+/* The default B2 of EDS-BGS on the GPU, as a multiple (in thousandths) of
+   GMP-ECM's default B2, for an N of BITS bits: 1 up to 600 bits, rising
+   linearly in log(bits) to 3 at 2000 bits and above (1.85 at 1000 bits,
+   2.52 at 1500).  GMP-ECM's default B2 is tuned for the CPU, where stage
+   2 costs about as much as stage 1.  On the GPU, from 2000 bits, stage 1
+   costs 5-10 times EDS-BGS's stage 2 per curve, and EDS-BGS's stage 2
+   time grows more slowly than B2 there (2200 bits, B1 43e6, A100: 3 times
+   the B2 for 1.6 times the time), so a larger B2 finds more factors per
+   hour.  Measured -param 4, expected time per factor at B1's usual
+   factor size (B1 1e6-260e6, p35-p60), against the GPU polynomial stage 2
+   at its own default B2 (gpu_dev/edw_eds_integration.md,
+   "Stage-2 selector: measurements"):
+   for B1 3e6-260e6, 3 times the B2 took 2200 bits from 1.00-1.09 of the
+   polynomial stage 2's time to 0.92-1.00 on an A100 and from 0.96-1.06
+   to 0.87-0.95 on a T4, and 4096 bits from 1.04-1.16 to 0.97-1.06 (A100)
+   and from 1.01-1.08 to 0.93-0.99 (T4); 1000 bits was best at 2 times
+   for B1 43e6 and 110e6, and at 1 time for 260e6.  The
+   ratios were still falling at 3 times for 2200-4096 bits; 3 is a chosen
+   cap, not a measured optimum. */
+static unsigned long
+gpu_eds_b2_mult (size_t bits)
+{
+  const double lo = 600., hi = 2000., max = 3.;
+  if (bits <= lo)
+    return 1000;
+  if (bits >= hi)
+    return (unsigned long) (max * 1000.);
+  return (unsigned long) (1000. * (1. + (max - 1.) * log (bits / lo)
+                                        / log (hi / lo)) + 0.5);
+}
+
+/* -v: say that EDS-BGS on the GPU takes the larger default B2 (called
+   where it is taken, so not when stage 2 goes elsewhere) */
+static void
+gpu_eds_b2_note (mpz_t n)
+{
+  size_t bits = mpz_sizeinbase (n, 2);
+  outputf (OUTPUT_VERBOSE, "GPU: default B2 of EDS-BGS on the GPU: %.2f "
+           "times GMP-ECM's for %u bits (GMPECM_GPU_B2=cpu, -k, -maxmem, "
+           "-treefile or a given B2 keep GMP-ECM's)\n",
+           gpu_eds_b2_mult (bits) / 1000., (unsigned int) bits);
 }
 
 /* The GPU's default B2 for the polynomial GPU stage 2 (no B2, no -k given;
@@ -615,6 +658,8 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   int eds_auto = 0;           /* EDS-BGS by default, if it fits the GPU? */
   long eds = params->eds > 0 ? params->eds : 0; /* EDS-BGS stage 2: D or 1 */
   mpz_t B2eds;                /* its B2 (as given, or the default) */
+  mpz_t B2edsg;               /* its default B2 where the GPU runs it
+                                 (B2eds times gpu_eds_b2_mult, below 2^61) */
   int stopped = 0;            /* stop_asap during the GPU EDS stage 2 */
   char *cpu_todo = NULL;      /* curves whose stage 2 runs on the CPU */
   mpz_t B2_parm;              /* B2 as given, or the GPU stage 2 default */
@@ -766,6 +811,7 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
   mpz_init (B2);
   mpz_init (B2min);
   mpz_init (B2eds);
+  mpz_init (B2edsg);
 
   /* params->gpu == 3 (the default with -gpu): the polynomial stage 2 on
      the GPU, with GMP-ECM's own parameters (the power-of-2 dF of its NTT
@@ -783,10 +829,12 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       gpu_poly = gpu_stage2 = 0;
     }
   /* With -gpu and no -eds or -noeds (params->eds 0), EDS-BGS is the
-     default stage 2 where gpu_dev/eds_plan.md (E6) found it faster than
-     the polynomial one: B1 >= 1e6, or B1 >= 1e5 for N up to 1000 bits;
-     measured from 512 to 12000 bits; the kernels' size limit (about 12280
-     bits) is part of the fit check.
+     default stage 2 for B1 >= 1e6, or B1 >= 1e5 for N up to 1000 bits
+     (gpu_dev/eds_plan.md, E6; against the merged polynomial stage 2, at
+     each one's default B2, EDS-BGS was 1-14% faster on a T4 and from 8%
+     faster to 6% slower on an A100, 512-4096 bits, B1 1e6-260e6:
+     gpu_dev/edw_eds_integration.md, "Stage-2 selector: measurements");
+     the kernels' size limit (about 12280 bits) is part of the fit check.
      It needs the GPU to hold it (checked once the GPU is set up); else,
      and with the polynomial stage 2's own options, that one stays
      (use_ntt is no such option: main() clears it for large N, and the GPU
@@ -824,15 +872,45 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
       mpz_clear (B2_parm);
       goto end_gpu_ecm;
     }
-  /* EDS-BGS's B2: as given, else the default (as with -eds) */
+  /* EDS-BGS's B2: as given, else the default (as with -eds).  B2EDSG is
+     its default where the GPU runs it: GMP-ECM's times gpu_eds_b2_mult,
+     capped below 2^61 (EDS-BGS's limit, eds_check_params), unless k, a
+     tree file, a memory limit or GMPECM_GPU_B2=cpu asks for GMP-ECM's own
+     (as for the polynomial stage 2's default B2 below).  It is taken only
+     once the GPU is known to hold EDS-BGS for these curves (eds_auto's fit
+     check, or forced -eds's after the GPU is set up): curves whose stage 2
+     runs on the CPU (-cpustage2, or EDS-BGS not fitting the GPU) keep
+     GMP-ECM's default, which is tuned for the CPU.  Equal to B2EDS when
+     there is no larger default. */
   mpz_set (B2eds, ECM_IS_DEFAULT_B2 (B2_parm) ? B2 : B2_parm);
+  mpz_set (B2edsg, B2eds);
+  {
+    const char *b2env = getenv ("GMPECM_GPU_B2");
+    unsigned long mult = gpu_eds_b2_mult (mpz_sizeinbase (n, 2));
+    if (ECM_IS_DEFAULT_B2 (params->B2) && k_parm == ECM_DEFAULT_K
+        && Fermat == 0 && params->TreeFilename == NULL
+        && params->maxmem == 0.
+        && !(b2env != NULL && strcmp (b2env, "cpu") == 0)
+        && (eds_auto || gpu_eds) && mult > 1000
+        && mpz_sizeinbase (B2eds, 2) <= 61)
+      {
+        mpz_mul_ui (B2edsg, B2eds, mult);
+        mpz_tdiv_q_ui (B2edsg, B2edsg, 1000);
+        if (mpz_sizeinbase (B2edsg, 2) > 61)
+          {
+            /* the largest B2 EDS-BGS takes: 2^61 - 1 (>= B2eds here) */
+            mpz_set_ui (B2edsg, 1);
+            mpz_mul_2exp (B2edsg, B2edsg, 61);
+            mpz_sub_ui (B2edsg, B2edsg, 1);
+          }
+      }
+  }
   if (params->eds > 0)
     {
       /* as in ecm(): no Brent-Suyama extension, a given B2 is covered as
          given, and D and B2 are checked before stage 1 */
       root_params.S = 1;
-      if (!ECM_IS_DEFAULT_B2 (B2_parm))
-        mpz_set (B2, B2_parm);
+      mpz_set (B2, B2eds);
       if (mpz_cmp (B2, B2min) >= 0
           && eds_check_params (params->eds, B2) != 0)
         {
@@ -927,19 +1005,52 @@ gpu_ecm (mpz_t f, const ecm_params params, ecm_params mutable_params, mpz_t n, d
     }
   mutable_params->gpu_number_of_curves = nb_curves;
 
+  /* forced -eds on the GPU: the GPU's larger default B2 (B2edsg) only if
+     the GPU holds EDS-BGS for these curves with it (gpu_eds_plan as in
+     stage 2, plus the fit an explicit -edsD skips there); else stage 2
+     runs on the CPU with GMP-ECM's default B2, set above.  (A failure
+     later, in gpu_eds_stage2 itself, leaves B2edsg for the CPU rerun:
+     correct, only slower.) */
+  if (gpu_eds && params->eds > 0 && mpz_cmp (B2edsg, B2) > 0
+      && mpz_cmp (B2, B2min) >= 0)
+    {
+      eds_plan_t pl[1];
+      if (gpu_eds_plan (pl, modulus, n, B2min, B2edsg, eds, params->maxmem,
+                        nb_curves, 1) == 0
+          && gpu_eds_check (n, pl->D, pl->l, nb_curves, 1))
+        {
+          mpz_set (B2, B2edsg);
+          gpu_eds_b2_note (n);
+        }
+    }
+
   /* the default EDS-BGS stage 2 if this GPU can run it for these curves
-     (phi, N, memory), else the polynomial one */
+     (phi, N, memory), at the GPU's default B2 (B2edsg) or, where only that
+     does not fit, at GMP-ECM's (B2eds); else the polynomial one */
   if (eds_auto && mpz_cmp (B2, B2min) >= 0)
     {
       eds_plan_t pl[1];
-      if (mpz_sizeinbase (B2eds, 2) <= 61
-          && gpu_eds_plan (pl, modulus, n, B2min, B2eds, 1, params->maxmem,
+      int fit = 0;
+      if (mpz_cmp (B2edsg, B2eds) > 0
+          && gpu_eds_plan (pl, modulus, n, B2min, B2edsg, 1, params->maxmem,
                            nb_curves, 32) == 0)
+        {
+          fit = 1;
+          mpz_set (B2, B2edsg);
+          gpu_eds_b2_note (n);
+        }
+      else if (mpz_sizeinbase (B2eds, 2) <= 61
+               && gpu_eds_plan (pl, modulus, n, B2min, B2eds, 1,
+                                params->maxmem, nb_curves, 32) == 0)
+        {
+          fit = 1;
+          mpz_set (B2, B2eds);
+        }
+      if (fit)
         {
           eds = 1;
           gpu_eds = 1;
           gpu_poly = gpu_stage2 = 0;
-          mpz_set (B2, B2eds);
           root_params.S = 1;
           outputf (OUTPUT_VERBOSE, "GPU: EDS-BGS stage 2 (-noeds for the "
                    "polynomial one)\n");
@@ -1763,6 +1874,7 @@ end_gpu_ecm:
   mpz_clear (B2);
   mpz_clear (B2min);
   mpz_clear (B2eds);
+  mpz_clear (B2edsg);
 
   return youpi;
 }
