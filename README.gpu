@@ -115,7 +115,11 @@ the GPU can hold it for these curves: N up to about 12280 bits and enough
 memory.  At large B2 (above the default for B1 a little over 1e8) phi(D)
 can pass the longest transform the GPU's NTT primes allow; the final shift
 is then blocked into transforms of that length, with smaller D chosen if
-the GPU cannot hold at least 4 curves at a time.  It has
+the GPU cannot hold at least 4 curves at a time.  The curves per batch
+come from the free GPU memory when step 2 starts; if the GPU runs out of
+memory later (for instance another program on the same GPU takes some),
+the batch is rerun with fewer curves, with a message on stderr, and if
+even one curve does not fit, step 2 runs on the CPU.  It has
 no Brent-Suyama extension and covers [B2min, B2] as given.  Its default B2
 on the GPU is GMP-ECM's (the CPU's) times a factor that grows with N: 1 up
 to 600 bits, 1.85 at 1000 bits, 3 from 2000 bits, and below 2^61 (EDS-BGS's

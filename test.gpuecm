@@ -470,7 +470,31 @@ then
   echo "GPU EDS-BGS stage 2 values differ from the CPU's (-edsD 210)"
   exit 1
 fi
-rm -f test.gpuecm.p1 test.gpuecm.p2
+# out of device memory in a batch (here forced at its 40th allocation,
+# GMPECM_EDS_OOM_AT): the batch is freed and its curves rerun in smaller
+# batches (32 -> 24 + 8), with the same products (p2: the CPU's, above)
+echo $N300 | GMPECM_EDS_OOM_AT=40 $ECM -edsD 210 -sigma 3:1000 -v -v -v -v 20000 2000000 > test.gpuecm.out 2>&1
+grep "EDS product" test.gpuecm.out > test.gpuecm.p1
+if ! grep -q "out of device memory with 32 curves per batch, retrying with 24" test.gpuecm.out \
+   || [ $(grep -c . test.gpuecm.p1) != 32 ] || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
+then
+  echo "############### ERROR ###############"
+  echo "GPU EDS-BGS stage 2 did not recover from running out of memory"
+  exit 1
+fi
+# ... and with one curve per batch (GMPECM_EDS_BATCH=1) there is no smaller
+# batch: every curve goes to the CPU, with the same products
+echo $N300 | GMPECM_EDS_BATCH=1 GMPECM_EDS_OOM_AT=40 $ECM -edsD 210 -sigma 3:1000 -v -v -v -v 20000 2000000 > test.gpuecm.out 2>&1
+grep "EDS product" test.gpuecm.out > test.gpuecm.p1
+if ! grep -q "out of device memory with one curve per batch" test.gpuecm.out \
+   || ! grep -q "cannot run on the GPU here, using the CPU" test.gpuecm.out \
+   || [ $(grep -c . test.gpuecm.p1) != 32 ] || ! cmp -s test.gpuecm.p1 test.gpuecm.p2
+then
+  echo "############### ERROR ###############"
+  echo "GPU EDS-BGS stage 2 out of memory with one curve: no CPU fallback"
+  exit 1
+fi
+rm -f test.gpuecm.out test.gpuecm.p1 test.gpuecm.p2
 # when the GPU cannot run (here: no memory left for a batch), every curve
 # goes to the CPU EDS-BGS stage 2, with the same factors
 echo "(2^40-87)*(2^521-1)" | GMPECM_EDS_CONV_MB=1000000 $ECM -eds -sigma 3:1224 4000 200000 > test.gpuecm.out

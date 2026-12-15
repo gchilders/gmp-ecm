@@ -2361,12 +2361,38 @@ shoup_pair (uint32_t w, uint32_t p)
   return make_uint2 (w, (uint32_t) (((uint64_t) w << 32) / p));
 }
 
+/* gpu_rns_oom_throw's switch (one process-wide flag: the GPU code runs on
+   one host thread) */
+static int rns_oom_throw = 0;
+
+void
+gpu_rns_oom_throw (int on)
+{
+  rns_oom_throw = on;
+}
+
+/* *P <- cudaMalloc (BYTES).  Out of memory with gpu_rns_oom_throw on:
+   clear the error (so that a later cudaGetLastError does not report it)
+   and throw gpu_oom; any other failure exits as CUDA_CHECK does. */
+static void
+rns_malloc (void **p, size_t bytes, int line)
+{
+  cudaError_t e = cudaMalloc (p, bytes);
+  if (e == cudaErrorMemoryAllocation && rns_oom_throw)
+    {
+      (void) cudaGetLastError ();
+      *p = NULL;
+      throw gpu_oom ();
+    }
+  cuda_check (e, "cudaMalloc", __FILE__, line);
+}
+
 template<class T>
 static T *
 upload (gpu_rns *R, const std::vector<T> &h)
 {
   T *d;
-  CUDA_CHECK (cudaMalloc ((void **) &d, h.size () * sizeof (T)));
+  rns_malloc ((void **) &d, h.size () * sizeof (T), __LINE__);
   CUDA_CHECK (cudaMemcpy (d, h.data (), h.size () * sizeof (T),
                           cudaMemcpyHostToDevice));
   R->dev.push_back (d);
@@ -2640,6 +2666,23 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n, int extra,
   }
   mpz_clears (Mi, t, R64, Pm, NULL);
 
+  /* if an upload throws gpu_oom (gpu_rns_oom_throw), free the tables
+     uploaded so far and R itself as the exception leaves; disarmed (R
+     NULL) once every table is there */
+  struct create_guard
+  {
+    gpu_rns *R;
+    ~create_guard ()
+    {
+      if (R != NULL)
+        {
+          for (void *d : R->dev)
+            cudaFree (d);
+          delete R;
+        }
+    }
+  } guard = { R };
+
   R->d_p = upload (R, R->p);
   R->d_pinv = upload (R, pinv);
   R->d_ws = upload (R, ws);
@@ -2712,6 +2755,7 @@ gpu_rns_create (const mpz_t N, int lg_want, int below_2n, int extra,
     R->d_B4 = upload (R, B4);
     R->d_N4 = upload (R, N4);
   }
+  guard.R = NULL;
   return R;
 }
 
@@ -3469,7 +3513,10 @@ scratch (gpu_rns *R, size_t words)
     {
       if (R->d_tmp != NULL)
         CUDA_CHECK (cudaFree (R->d_tmp));
-      CUDA_CHECK (cudaMalloc ((void **) &R->d_tmp, words * sizeof (uint32_t)));
+      /* no scratch until the new one is there (rns_malloc may throw) */
+      R->d_tmp = NULL;
+      R->tmp_words = 0;
+      rns_malloc ((void **) &R->d_tmp, words * sizeof (uint32_t), __LINE__);
       R->tmp_words = words;
     }
   return R->d_tmp;

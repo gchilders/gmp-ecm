@@ -52,6 +52,16 @@
 
 struct gpu_rns;
 
+/* Out of device memory.  While gpu_rns_oom_throw (1) is in effect,
+   gpu_rns's own allocations (a context's tables, the transform scratch)
+   throw this instead of exiting, so that a caller holding much memory of
+   its own can free it and retry with less (gpu_eds_stage2, which also
+   throws it from gpu_eds.cu's allocations).  A failed cudaMalloc does not
+   leave a sticky error: the CUDA context stays usable.  The default (0)
+   keeps the old behaviour (CUDA_CHECK: message and exit). */
+struct gpu_oom {};
+void gpu_rns_oom_throw (int on);
+
 /* Context for N with transforms up to 2^LG_WANT (fewer if there are not
    enough primes: see gpu_rns_lg).  BELOW_2N: every input to a product
    (gpu_rns_conv and the like) is below 2N (fewer primes); else they can be

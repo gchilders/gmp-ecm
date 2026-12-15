@@ -42,6 +42,7 @@ http://www.gnu.org/licenses/ or write to the Free Software Foundation, Inc.,
 #include <math.h>
 #include <vector>
 #include <map>
+#include <unordered_set>
 #include <algorithm>
 #include <chrono>
 
@@ -810,6 +811,9 @@ struct gpu_eds {
   int (*stop) (void);            /* stop_asap (or NULL), see ed_final */
   cudaMemPool_t mp;              /* ... from this pool (E's own) */
   cudaStream_t st;
+  /* every device allocation of ed_walloc not yet given to ed_free, so
+     that ed_release can free them all after a gpu_oom */
+  mutable std::unordered_set<void *> live;
 };
 
 /* GMPECM_EDS_PROF set: time each kind of work (synchronising), printed
@@ -858,6 +862,7 @@ ed_pe (const gpu_eds *E, int cat)
 static void
 ed_free (const gpu_eds *E, void *p)
 {
+  E->live.erase (p);
   ed_pb (E);
   if (E->pool)
     CUDA_CHECK (cudaFreeAsync (p, E->st));
@@ -905,20 +910,42 @@ ed_watch (void)
     }
 }
 
+/* set by gpu_eds_stage2 (with gpu_rns_oom_throw) while it runs its
+   batches: then ed_walloc throws gpu_oom when the device is out of memory,
+   and the batch is retried with fewer curves.  Off, as for the tests that
+   call gpu_eds_create directly, it exits (CUDA_CHECK) as before. */
+static bool ed_oom_throw = false;
+/* GMPECM_EDS_OOM_AT=K (development: tests of the retry): the K-th
+   allocation while ed_oom_throw is on fails as if the device were out of
+   memory, once per gpu_eds_stage2 */
+static long ed_oom_at = 0;
+
 /* WORDS 32-bit words of device memory: cudaMalloc, or with
    GMPECM_EDS_POOL stream-ordered from E's own pool (freed blocks are kept
    for reuse until ed_trim gives them back) */
 static uint32_t *
 ed_walloc (const gpu_eds *E, size_t words)
 {
-  uint32_t *p;
+  uint32_t *p = NULL;
+  if (ed_oom_throw && ed_oom_at > 0 && --ed_oom_at == 0)
+    throw gpu_oom ();
   ed_pb (E);
+  cudaError_t e;
   if (E->pool)
-    CUDA_CHECK (cudaMallocFromPoolAsync ((void **) &p,
-                                         (words ? words : 1) * 4, E->mp,
-                                         E->st));
+    e = cudaMallocFromPoolAsync ((void **) &p, (words ? words : 1) * 4,
+                                 E->mp, E->st);
   else
-    CUDA_CHECK (cudaMalloc (&p, (words ? words : 1) * 4));
+    e = cudaMalloc (&p, (words ? words : 1) * 4);
+  if (e == cudaErrorMemoryAllocation && ed_oom_throw)
+    {
+      /* not sticky: clear it so that the next kernel launch's
+         cudaGetLastError does not see it */
+      (void) cudaGetLastError ();
+      throw gpu_oom ();
+    }
+  cuda_check (e, E->pool ? "cudaMallocFromPoolAsync" : "cudaMalloc",
+              __FILE__, __LINE__);
+  E->live.insert (p);
   ed_pe (E, EP_ALLOC);
   ed_watch ();
   return p;
@@ -932,6 +959,30 @@ ed_trim (const gpu_eds *E)
   CUDA_CHECK (cudaStreamSynchronize (E->st));
   if (E->pool)
     CUDA_CHECK (cudaMemPoolTrimTo (E->mp, 0));
+}
+
+/* After a gpu_oom thrown from E's work: free every allocation E still
+   holds, its own (tables, the inversion tree, the curves) and those the
+   exception left behind in the functions it unwound, and clear E's
+   pointers to them, so that gpu_eds_destroy frees nothing twice.  The host
+   side of the unwound functions needs nothing: their mpz_t (ed_inv,
+   ed_upload) are initialised after their last device allocation. */
+static void
+ed_release (gpu_eds *E)
+{
+  CUDA_CHECK (cudaStreamSynchronize (E->st));
+  std::vector<void *> all (E->live.begin (), E->live.end ());
+  for (void *p : all)
+    ed_free (E, p);
+  E->coef.clear ();
+  E->d_N = E->d_one = E->d_cv = E->d_raw1 = NULL;
+  E->d_tree = NULL;
+  E->tree_cap = 0;
+  E->d_ks = NULL;
+  E->ks_cap = 0;
+  E->d_IF = NULL;
+  E->nIF = 0;
+  E->D = 0;
 }
 
 static uint32_t *
@@ -2334,20 +2385,32 @@ gpu_eds_create (const mpz_t N, int C, int verbose, uint32_t tpi, uint32_t L)
   mpz_invert (E->Rinv, E->R, N);
   E->np0 = gpu_find_np0 (N);
   std::vector<uint32_t> h (E->n);
-  E->d_N = ed_alloc (E, 1);
-  E->d_one = ed_alloc (E, 1);
-  gpu_to_limbs (h.data (), E->n, N);
-  CUDA_CHECK (cudaMemcpy (E->d_N, h.data (), E->n * 4,
-                          cudaMemcpyHostToDevice));
-  gpu_to_limbs (h.data (), E->n, E->R);
-  CUDA_CHECK (cudaMemcpy (E->d_one, h.data (), E->n * 4,
-                          cudaMemcpyHostToDevice));
-  E->d_cv = ed_alloc (E, (size_t) C * EC_COUNT);
-  E->d_raw1 = ed_alloc (E, 1);
-  memset (h.data (), 0, E->n * 4);
-  h[0] = 1;
-  CUDA_CHECK (cudaMemcpy (E->d_raw1, h.data (), E->n * 4,
-                          cudaMemcpyHostToDevice));
+  E->d_N = E->d_one = E->d_cv = E->d_raw1 = NULL;
+  try
+    {
+      E->d_N = ed_alloc (E, 1);
+      E->d_one = ed_alloc (E, 1);
+      gpu_to_limbs (h.data (), E->n, N);
+      CUDA_CHECK (cudaMemcpy (E->d_N, h.data (), E->n * 4,
+                              cudaMemcpyHostToDevice));
+      gpu_to_limbs (h.data (), E->n, E->R);
+      CUDA_CHECK (cudaMemcpy (E->d_one, h.data (), E->n * 4,
+                              cudaMemcpyHostToDevice));
+      E->d_cv = ed_alloc (E, (size_t) C * EC_COUNT);
+      E->d_raw1 = ed_alloc (E, 1);
+      memset (h.data (), 0, E->n * 4);
+      h[0] = 1;
+      CUDA_CHECK (cudaMemcpy (E->d_raw1, h.data (), E->n * 4,
+                              cudaMemcpyHostToDevice));
+    }
+  catch (gpu_oom &)
+    {
+      /* out of memory already (ed_oom_throw): give back what E has, then
+         E, and let gpu_eds_stage2 retry with fewer curves */
+      ed_release (E);
+      gpu_eds_destroy (E);
+      throw;
+    }
   if (verbose)
     fprintf (stderr, "GPU EDS: %d curves, %u limbs: vector ops %u x %u, "
              "psi_single %u x %u, recurrences %u x %u\n", C, E->n,
@@ -2730,7 +2793,19 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
   gpu_rns *rns = NULL;           /* shared by the batches (same N) */
   ed_memwatch = verbose != 0;
   ed_minfree = fr;
-  for (uint64_t c0 = 0; c0 < curves && ret == 0; c0 += Cb)
+  /* Out of device memory in a batch (ed_fit's estimate too low, or memory
+     taken by another process since it looked): the batch's allocations
+     throw gpu_oom instead of exiting.  Its memory is freed, with gpu_rns's
+     scratch, and the same curves are rerun in smaller batches (3/4 of the
+     curves, at least one fewer); below one curve, -1 (the CPU takes the
+     stage 2).  The products do not depend on the batch size. */
+  ed_oom_throw = true;
+  gpu_rns_oom_throw (1);
+  {
+    const char *ev = getenv ("GMPECM_EDS_OOM_AT");   /* development */
+    ed_oom_at = ev != NULL ? atol (ev) : 0;
+  }
+  for (uint64_t c0 = 0; c0 < curves && ret == 0; )
     {
       if (stop_asap != NULL && stop_asap ())
         {
@@ -2743,30 +2818,73 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
       for (int i = 0; i < EP_N; i++)
         pms += edp.ms[i];
       auto tb = std::chrono::steady_clock::now ();
-      gpu_eds *E = gpu_eds_create (N, (int) Cg, verbose && c0 == 0);
-      if (E == NULL)
+      gpu_eds *E = NULL;
+      bool oom = false;
+      try
         {
-          ret = -1;
-          break;
+          E = gpu_eds_create (N, (int) Cg, verbose && c0 == 0);
+          if (E == NULL)
+            {
+              ret = -1;
+              break;
+            }
+          E->rns = rns;
+          rns = NULL;            /* E's until the batch is done */
+          E->rns_extra = F.extra;
+          E->stop = stop_asap;
+          uint64_t lb = lg_;
+          if (lb > ((uint64_t) 1 << gpu_rns_lg (ed_rns (E))))
+            lb = (uint64_t) 1 << gpu_rns_lg (ed_rns (E));
+          if (lb < 4)
+            ret = -1;
+          else
+            {
+              gpu_eds_setup (E, x + c0, y + c0, a + c0);
+              uint32_t *acc = ed_alloc (E, Cg);
+              ret = ed_stage2 (E, D, m0, m1, lb, acc);
+              if (ret == 0)
+                ed_download (E, prod + c0, acc, 1, 1);
+              for (uint64_t c = 0; c < Cg; c++)
+                dead[c0 + c] = E->dead[c];
+              ed_free (E, acc);
+            }
         }
-      E->rns = rns;
-      E->rns_extra = F.extra;
-      E->stop = stop_asap;
-      uint64_t lb = lg_;
-      if (lb > ((uint64_t) 1 << gpu_rns_lg (ed_rns (E))))
-        lb = (uint64_t) 1 << gpu_rns_lg (ed_rns (E));
-      if (lb < 4)
-        ret = -1;
-      else
+      catch (gpu_oom &)
         {
-          gpu_eds_setup (E, x + c0, y + c0, a + c0);
-          uint32_t *acc = ed_alloc (E, Cg);
-          ret = ed_stage2 (E, D, m0, m1, lb, acc);
-          if (ret == 0)
-            ed_download (E, prod + c0, acc, 1, 1);
-          for (uint64_t c = 0; c < Cg; c++)
-            dead[c0 + c] = E->dead[c];
-          ed_free (E, acc);
+          oom = true;
+        }
+      if (oom)
+        {
+          /* E is NULL if gpu_eds_create gave up (it freed itself); else
+             free everything the batch held, gpu_rns (its scratch) too:
+             the next batch makes a new one */
+          if (E != NULL)
+            {
+              if (E->rns != NULL)
+                gpu_rns_destroy (E->rns);
+              E->rns = NULL;
+              ed_release (E);
+              gpu_eds_destroy (E);
+            }
+          if (rns != NULL)
+            gpu_rns_destroy (rns);
+          rns = NULL;
+          /* dead[] of these curves is written only by a batch that
+             finishes; the profile keeps the failed batch's time.  The
+             message is printed whatever the verbosity: the run is slower
+             from here on, and another process may be using the GPU. */
+          if (Cg <= 1)
+            {
+              fprintf (stderr, "GPU EDS stage 2: out of device memory "
+                       "with one curve per batch\n");
+              ret = -1;
+              break;
+            }
+          Cb = Cg - std::max ((uint64_t) 1, Cg / 4);
+          fprintf (stderr, "GPU EDS stage 2: out of device memory with %lu "
+                   "curves per batch, retrying with %lu\n",
+                   (unsigned long) Cg, (unsigned long) Cb);
+          continue;
         }
       if (edp.on > 0)
         {
@@ -2781,7 +2899,11 @@ gpu_eds_stage2 (mpz_t *prod, int *dead, mpz_t *x, mpz_t *y, mpz_t *a,
       rns = E->rns;
       E->rns = NULL;
       gpu_eds_destroy (E);
+      c0 += Cg;
     }
+  ed_oom_throw = false;
+  ed_oom_at = 0;
+  gpu_rns_oom_throw (0);
   if (rns != NULL)
     gpu_rns_destroy (rns);
   if (verbose)
